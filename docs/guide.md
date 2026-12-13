@@ -504,8 +504,9 @@ Privacy panel say whether it does). In the sandbox, commands:
 
 - can write only in the session's folder. One exception: a file in the folder that is a **hard link** (the same file
   is also somewhere else, as pnpm links `node_modules` into its store) is changed everywhere it is when a command
-  changes it. On Windows, Fieldbook keeps commands from changing such files (they can still read and remove them); on
-  Linux and macOS it cannot, and doctor says which folders have them. To keep a project's packages apart from pnpm's
+  changes it. On Windows, Fieldbook keeps commands from changing or removing such files (they can still read them, so
+  removing or reinstalling `node_modules` is a command to run outside the sandbox), and puts them back as they were when
+  you forget the folder; on Linux and macOS it cannot, and doctor says which folders have them. To keep a project's packages apart from pnpm's
   store, set `package-import-method=copy` in the project's `.npmrc` and install again;
 - cannot see Fieldbook's own files (the token among them) or your desktop session (the screen, keyboard and clipboard
   of the session you are logged in to);

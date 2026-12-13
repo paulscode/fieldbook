@@ -32,14 +32,17 @@
 // FILE_DELETE_CHILD would let its `.git` be renamed). Windows' permissions cannot refuse a name that is not there yet,
 // so a `.git` made later is covered from the next refresh on (before each turn: WindowsProjectAccess).
 //
-// On each file in the project that is a hard link (a file with more than one name: pnpm's node_modules link into its
-// store, outside the project), before the folder's own entries are carried down to it: writes, WRITE_DAC and
-// WRITE_OWNER denied to the group, on that file alone (SEC3, measured: the grant's inherited entries and Low label land
-// on the one file, which is the store's too, and a command then changed the store's copy through the project's name).
-// Reads stay (node_modules is read), and DELETE stays, so that a command may still remove or replace the project's name
-// for it (as an install does); the store's own name is in a folder the group cannot write in. This is looked for when
-// the folder's entries are about to be carried down (a first grant, a grant again, a refresh that must write the
-// folder's entries again), not before every turn: a hard link made later gets nothing carried to it.
+// Each file in the project that is a hard link (a file with more than one name: pnpm's node_modules link into its
+// store, outside the project) is protected before anything is carried down to it (SEC3, measured: the grant's
+// inherited entries and Low label landed on the one file, which is the store's too, and a command then changed the
+// store's copy through the project's name): its DACL protected (P: nothing is ever carried down to it), its entries as
+// they were kept as its own, writes, WRITE_DAC and WRITE_OWNER denied to the group and reads given to it, and an
+// explicit Medium label (so the project's Low label does not apply: a command can neither change nor delete it, by any
+// name). What it was is recorded (LinkedRecord: with its identity and its other names); at Forget, once the folder's
+// own entries are taken back, it is put back through another of its names where it still has one (what it inherits is
+// then worked out from its own folder, as before), unless another granted project still links it. Links are looked
+// for before every write that carries entries down: a first grant, a grant again, a refresh that writes the folder's
+// entries or a folder's in it (a new .git), and Forget. A look that is not whole keeps the folder's commands waiting.
 //
 // What is added is recorded (AccessRecord), so that it can all be taken back (removeProjectAccess): at uninstall, when
 // the person forgets the folder, and when setup's group was made anew (its SID changes, so the grants are made again).
@@ -464,6 +467,13 @@ export interface AclTarget {
   owner?(): Promise<string>
   /** Make a SID this opened object's owner, this object alone (nothing carried down). */
   setOwner?(sid: string): Promise<void>
+  /**
+   * Write this opened object's DACL and/or label exactly as given: nothing worked out from its folder, nothing carried
+   * down (a protected DACL, which inherits nothing). Where the backend has it.
+   */
+  writeExact?(change: { readonly dacl?: string | undefined; readonly label?: string | undefined }): Promise<void>
+  /** The opened object's identity (volume and file ID), where the backend can tell. */
+  identity?(): string
   /** Release the held handle(s). */
   close(): void
 }
@@ -492,6 +502,8 @@ export interface AclBackend {
    * once, not once for every file in it.
    */
   walk?<T>(root: string, body: (open: (path: string) => Promise<AclTarget>) => Promise<T>): Promise<T>
+  /** Every name of a file (its hard links), as absolute paths; where the backend can tell. */
+  names?(path: string): Promise<string[]>
 }
 
 async function withTarget<T>(backend: AclBackend, path: string, options: { readonly root?: string | undefined } | undefined, body: (target: AclTarget) => Promise<T>): Promise<T> {
@@ -537,7 +549,7 @@ export interface ProjectRecord {
    * The hard-linked files in it, and what each was given; `undefined` where they were never looked for (a record from
    * before SEC3: looked for at the next refresh).
    */
-  readonly linked?: readonly PathRecord[] | undefined
+  readonly linked?: readonly LinkedRecord[] | undefined
   /** One of them could not be given its entry: looked for again at the next refresh. */
   readonly linkedAgain?: boolean | undefined
   /** A grant under this group's SID was begun and not finished (the record before it is kept whole meanwhile). */
@@ -562,7 +574,7 @@ export const EMPTY_RECORD: AccessRecord = { v: 1, projects: [], reads: [] }
  * @returns the entries added (SDDL), and the label it had before, where one was set.
  * @throws where the path has no DACL (null DACL: everyone may do anything there; it is left as it is), or Windows refused.
  */
-export async function addToPath(backend: AclBackend, path: string, wanted: readonly Ace[], label?: Ace, { root }: { readonly root?: string | undefined } = {}): Promise<{ readonly added: readonly string[]; readonly labelBefore: string | undefined; readonly labelSet: boolean }> {
+export async function addToPath(backend: AclBackend, path: string, wanted: readonly Ace[], label?: Ace, { root, before }: { readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined } = {}): Promise<{ readonly added: readonly string[]; readonly labelBefore: string | undefined; readonly labelSet: boolean }> {
   return withTarget(backend, path, root === undefined ? undefined : { root }, async (target) => {
     const now = parseSddl(await target.read())
     if (now.dacl === null) throw new Error(`${path} has no access control list (anyone may do anything there): Fieldbook leaves it as it is`)
@@ -570,6 +582,8 @@ export async function addToPath(backend: AclBackend, path: string, wanted: reado
     const explicitLabel = now.label?.aces.find((entry) => entry.type === 'ML' && isExplicit(entry))
     const labelSet = label !== undefined && (explicitLabel === undefined || !sameAce(explicitLabel, label))
     if (merged.added.length === 0 && !labelSet) return { added: [], labelBefore: undefined, labelSet: false }
+    // What must be done before entries are carried down from here (the hard-linked files in it protected).
+    await before?.()
     await target.write({
       dacl: merged.added.length > 0 ? aclText('D', merged.acl) : undefined,
       label: labelSet && label !== undefined ? `S:${label.raw}` : undefined,
@@ -582,7 +596,7 @@ export async function addToPath(backend: AclBackend, path: string, wanted: reado
  * Take entries off a path's DACL: those named (SDDL, compared as grants), and any explicit entry for one of `sids`.
  * A path that is gone is left. @returns how many were taken off.
  */
-export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }, { rewrite = false, root }: { readonly rewrite?: boolean; readonly root?: string | undefined } = {}): Promise<number> {
+export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }, { rewrite = false, root, before }: { readonly rewrite?: boolean; readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined } = {}): Promise<number> {
   try {
     return await withTarget(backend, path, root === undefined ? undefined : { root }, async (target) => {
       const text = await target.read()
@@ -604,6 +618,7 @@ export async function removeFromPath(backend: AclBackend, path: string, named: r
       // (a grant cut short in its propagation leaves some of what is inside with entries the folder no longer has).
       // Written again, it says its entries are inherited the automatic way (AI), so that Windows carries them down anew.
       const written = acl !== null && rewrite && !acl.flags.includes('AI') && !acl.flags.includes('P') ? { ...acl, flags: `${acl.flags}AI` } : acl
+      await before?.()
       await target.write({ dacl: (removed.length > 0 || rewrite) && written !== null ? aclText('D', written) : undefined, label: labelText })
       return removed.length
     })
@@ -625,31 +640,198 @@ function isGone(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR' || code === 2 || code === 3 || code === 267
 }
 
+/** What Fieldbook did to one hard-linked file in a project (SEC3), to put it back. */
+export interface LinkedRecord {
+  /** Its name in the project. */
+  readonly path: string
+  /** Its identity (volume and file ID) when it was protected, where the backend can tell. */
+  readonly identity?: string | undefined
+  /** Its DACL and label before Fieldbook protected it (SDDL `D:…S:…`). */
+  readonly original: string
+  /** Its other names when it was protected (outside the project: pnpm's store), to put it back through. */
+  readonly names?: readonly string[] | undefined
+}
+
+/** The label Fieldbook gives a hard-linked file: Medium, explicit, so the project's inherited Low label does not apply. */
+export const LINKED_LABEL = 'S:(ML;;NW;;;S-1-16-8192)'
+
 /**
- * Deny the group writes to each hard-linked file in a project (linkedFileAce), before the folder's own entries are
- * carried down to it. Those recorded before stay recorded (taken back with the rest), whether or not still linked.
- * A file that could not be given its entry is named in `failed` by its path (so its folder is not marked ready), and
- * `whole` is false: the record then says to look again at the next refresh. Folders that
- * could not be looked in are said as a scan's are.
+ * A hard-linked file's DACL while its project is granted: protected (nothing is carried down to it), its entries as
+ * they were (those it inherited kept as its own), writes denied to the group, and reads given to it. With its Medium
+ * label (LINKED_LABEL), a command (Low) can neither change nor delete it, by any of its names: the project's name for
+ * it is removed or replaced (`rm -r node_modules`, a reinstall) outside the sandbox (measured: DELETE given in the DACL
+ * is still refused by the label, which also keeps the person's own Low programs from it).
  */
-export async function protectLinkedFiles(backend: AclBackend, real: string, groupSid: string, earlier: readonly PathRecord[], find: (path: string) => Promise<LinkedFiles> = findProjectLinkedFiles): Promise<{ readonly linked: PathRecord[]; readonly failed: string[]; readonly found: LinkedFiles; readonly whole: boolean }> {
-  const found = await find(real)
-  const failed = found.unreadable.map((line) => `could not look in ${line}`)
-  if (found.partial && found.unreadable.length === 0) failed.push(`${real} is too big to look through whole for hard links: those past the first files were not looked through`)
-  const linked = new Map(earlier.map((entry) => [entry.path.toLowerCase(), entry]))
-  let whole = true
-  for (const path of found.files) {
-    try {
-      const { added } = await addToPath(backend, path, [linkedFileAce(groupSid)], undefined, { root: real })
-      const was = linked.get(path.toLowerCase())
-      linked.set(path.toLowerCase(), { path, added: unique([...(was?.added ?? []), ...added]) })
-    } catch (error) {
-      if (isGone(error)) continue
-      whole = false
-      failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
+export function protectedLinkedDacl(original: string, groupSid: string): string | undefined {
+  const dacl = parseSddl(original).dacl
+  if (dacl === null) return undefined
+  const own = dacl.aces
+    .filter((entry) => !(entry.flags.includes('IO')))
+    .map((entry) => (isExplicit(entry) ? entry : parseAce(entry.raw.replace(/^\(([^;]*);([^;]*)/, (_all, type: string, flags: string) => `(${type};${flags.replace(/ID/g, '')}`))))
+  const { acl } = mergeAces({ flags: 'P', aces: own.filter((entry) => !(entry.sid === normalSid(groupSid) && (entry.type === 'A' || entry.type === 'D'))) }, [linkedFileAce(groupSid), ace('A', [], RIGHTS.readExecute, groupSid)])
+  return aclText('D', acl)
+}
+
+/** Whether a file is protected by Fieldbook for one of these groups (its explicit write deny), as linked files are. */
+function protectedFor(sddl: string, groupSids: readonly string[]): boolean {
+  const dacl = parseSddl(sddl).dacl
+  if (dacl === null || !dacl.flags.includes('P')) return false
+  const sids = new Set(groupSids.map(normalSid))
+  return dacl.aces.some((entry) => isExplicit(entry) && entry.type === 'D' && entry.mask === RIGHTS.linkedFile && sids.has(entry.sid))
+}
+
+/** What a protected file was before, worked out from it where no record says (a record lost): Fieldbook's entries off. */
+function unprotectedGuess(sddl: string, groupSids: readonly string[]): string {
+  const now = parseSddl(sddl)
+  const sids = new Set(groupSids.map(normalSid))
+  const aces = (now.dacl?.aces ?? []).filter((entry) => !sids.has(entry.sid))
+  return `D:AI${aces.map((entry) => entry.raw).join('')}`
+}
+
+/** A file's DACL and label as they were before (its explicit entries; what it inherits is worked out where it is written). */
+function originalWrite(original: string): { readonly dacl: string | undefined; readonly label: string } {
+  const was = parseSddl(original)
+  const label = `S:${(was.label?.aces ?? []).filter((entry) => entry.type === 'ML' && isExplicit(entry)).map((entry) => entry.raw).join('')}`
+  if (was.dacl === null) return { dacl: undefined, label }
+  const flags = was.dacl.flags.includes('P') ? was.dacl.flags : was.dacl.flags.includes('AI') ? was.dacl.flags : `${was.dacl.flags}AI`
+  return { dacl: `D:${flags}${was.dacl.aces.filter(isExplicit).map((entry) => entry.raw).join('')}`, label }
+}
+
+/** Open one path of a project, for a walk where the backend has none. */
+async function openIn(backend: AclBackend, path: string, root: string): Promise<AclTarget> {
+  if (backend.open !== undefined) return backend.open(path, { root })
+  return {
+    read: () => backend.read(path),
+    write: (change) => backend.write(path, change),
+    close: () => undefined,
+  }
+}
+
+/** Open an absolute path outside any project (another name of a linked file), never through a link at it. */
+async function openOutside(backend: AclBackend, path: string): Promise<AclTarget> {
+  if (backend.open !== undefined) return backend.open(path)
+  return { read: () => backend.read(path), write: (change) => backend.write(path, change), close: () => undefined }
+}
+
+/** What looking after a project's hard-linked files did. */
+export interface LinkedOutcome {
+  readonly linked: LinkedRecord[]
+  readonly failed: string[]
+  readonly found: LinkedFiles
+  /** Every file found was protected, and the folder looked through whole: no need to look again before the next write. */
+  readonly whole: boolean
+}
+
+/**
+ * Protect each hard-linked file in a project, or in one folder of it (`under`), before entries are carried down to it
+ * (protectedLinkedDacl, LINKED_LABEL), recording what it was (or, where another project protected it first, what that
+ * one recorded: `knownOriginal`). Opened through one walk (each folder once). With no `under` and a whole look, files
+ * recorded before and no longer linked are put back (restoreLinked) and dropped from the record.
+ *
+ * Fails closed: a folder or file that could not be looked at, a look cut short, or a file that could not be protected
+ * is named in `failed` with words that keep the folder's commands waiting (never "could not look in"), and `whole` is
+ * false (the record then says to look again).
+ */
+export async function protectLinkedFiles(backend: AclBackend, real: string, groupSid: string, earlier: readonly LinkedRecord[], find: (path: string) => Promise<LinkedFiles> = findProjectLinkedFiles, { under, knownOriginal, groupSids = [groupSid] }: { readonly under?: string | undefined; readonly knownOriginal?: ((identity: string) => string | undefined) | undefined; readonly groupSids?: readonly string[] } = {}): Promise<LinkedOutcome> {
+  const folder = under ?? real
+  const found = await find(folder)
+  const failed = found.unreadable.map((line) => `could not look for hard links in ${line}`)
+  if (found.partial && found.unreadable.length === 0) failed.push(`${folder} is too big to look through whole for hard links`)
+  let whole = !found.partial && found.unreadable.length === 0
+  const byPath = new Map(earlier.map((entry) => [entry.path.toLowerCase(), entry]))
+  const ours = unique([groupSid, ...groupSids])
+  const visit = async (open: (path: string) => Promise<AclTarget>): Promise<void> => {
+    for (const path of found.files) {
+      try {
+        const target = await open(path)
+        try {
+          const identity = target.identity?.()
+          const was = byPath.get(path.toLowerCase())
+          const same = was !== undefined && (was.identity === undefined || identity === undefined || was.identity === identity)
+          const now = await target.read()
+          if (same && protectedFor(now, [groupSid])) continue
+          const original = (same ? was.original : undefined) ?? (identity === undefined ? undefined : knownOriginal?.(identity)) ?? (protectedFor(now, ours) ? unprotectedGuess(now, ours) : now)
+          const dacl = protectedLinkedDacl(original, groupSid)
+          if (dacl === undefined) throw new Error('it has no access control list (anyone may do anything to it): Fieldbook cannot keep commands from it')
+          // Exactly as given where the backend can (it inherits nothing, so nothing need be worked out: quicker).
+          await (target.writeExact ?? target.write)({ dacl, label: LINKED_LABEL })
+          const names = ((await backend.names?.(path)) ?? []).filter((name) => name.toLowerCase() !== path.toLowerCase()).slice(0, 8)
+          byPath.set(path.toLowerCase(), { path, identity, original, names })
+        } finally {
+          target.close()
+        }
+      } catch (error) {
+        if (isGone(error)) continue
+        whole = false
+        failed.push(`${path}: a hard link that could not be kept from commands: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
   }
-  return { linked: [...linked.values()], failed, found, whole }
+  if (found.files.length > 0) {
+    if (backend.walk !== undefined) await backend.walk(real, visit)
+    else await visit((path) => openIn(backend, path, real))
+  }
+  // Files no longer linked (their other name gone, or the project's): put back, and dropped from the record.
+  if (under === undefined && whole) {
+    const now = new Set(found.files.map((path) => path.toLowerCase()))
+    for (const entry of [...byPath.values()]) {
+      if (now.has(entry.path.toLowerCase())) continue
+      try {
+        await restoreLinked(backend, entry, real, ours)
+        byPath.delete(entry.path.toLowerCase())
+      } catch {
+        // Kept, and tried again at the next whole look (or at Forget).
+      }
+    }
+  }
+  return { linked: [...byPath.values()], failed, found, whole }
+}
+
+/**
+ * Put a hard-linked file back as it was: its own entries and label, unprotected as before, written through another of
+ * its names where one is still it (pnpm's store: what it inherits is then worked out from its own folder there, as
+ * before), else through the project's name; nothing where it is gone or no longer Fieldbook's.
+ * @throws where it is there and could not be written.
+ */
+export async function restoreLinked(backend: AclBackend, entry: LinkedRecord, real: string, groupSids: readonly string[]): Promise<void> {
+  const { dacl, label } = originalWrite(entry.original)
+  const put = async (target: AclTarget): Promise<'done' | 'other'> => {
+    if (entry.identity !== undefined && target.identity !== undefined && target.identity() !== entry.identity) return 'other'
+    if (!protectedFor(await target.read(), groupSids)) return 'done'
+    await target.write({ dacl, label })
+    return 'done'
+  }
+  for (const name of entry.names ?? []) {
+    let target: AclTarget
+    try {
+      target = await openOutside(backend, name)
+    } catch {
+      continue
+    }
+    try {
+      if ((await put(target)) === 'done') return
+    } finally {
+      target.close()
+    }
+  }
+  try {
+    const target = await openIn(backend, entry.path, real)
+    try {
+      await put(target)
+    } finally {
+      target.close()
+    }
+  } catch (error) {
+    if (isGone(error)) return
+    throw error
+  }
+}
+
+/** How a grant or refresh finds hard-linked files, and what another project recorded of one (by identity). */
+export interface LinkedOptions {
+  readonly linked?: ((path: string) => Promise<LinkedFiles>) | undefined
+  /** What a file another granted project protected first was before (its record): never Fieldbook's own protection. */
+  readonly knownOriginal?: ((identity: string) => string | undefined) | undefined
 }
 
 /** What granting or refreshing a project did. */
@@ -668,11 +850,18 @@ export interface GrantOutcome {
  * the entry this grant gives them (measured on the test machine: taking that entry off first left the person unable
  * to give such a file its new entries).
  */
-export async function grantProject(backend: AclBackend, { folder, real, ids, earlier, now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles }: { folder: string; real: string; ids: AccessIds; earlier?: ProjectRecord | undefined; now?: number; scan?: (path: string) => Promise<ProjectScan>; linked?: (path: string) => Promise<LinkedFiles> }): Promise<GrantOutcome> {
+export async function grantProject(backend: AclBackend, { folder, real, ids, earlier, now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles, knownOriginal }: { folder: string; real: string; ids: AccessIds; earlier?: ProjectRecord | undefined; now?: number; scan?: (path: string) => Promise<ProjectScan> } & LinkedOptions): Promise<GrantOutcome> {
   const wanted = projectAces(ids)
   const changed = earlier !== undefined && !sameIds(earlier.ids, ids)
   // The hard-linked files first: the folder's entries are carried down to everything in it as soon as it has them.
-  const links = await protectLinkedFiles(backend, real, ids.groupSid, changed ? [] : (earlier?.linked ?? []), findLinked)
+  // Under a new group they are protected anew for it, from what they were before (their records kept).
+  const groupSids = unique([ids.groupSid, ...(earlier === undefined ? [] : [earlier.ids.groupSid])])
+  const links = await protectLinkedFiles(backend, real, ids.groupSid, earlier?.linked ?? [], findLinked, { knownOriginal, groupSids })
+  if (!links.whole) {
+    // Nothing is granted while they are not all kept from commands: the folder's commands wait, and it is tried again.
+    const kept: ProjectRecord = earlier ?? { folder, real, ids, root: [], label: undefined, protected: [], grantedAt: now, refreshedAt: 0 }
+    return { record: { ...kept, linked: links.linked, linkedAgain: true }, failed: [...links.failed, `${real}: not granted while hard links in it are not all kept from commands`], scan: { paths: [], folders: 0, partial: true, unreadable: [] } }
+  }
   const root = await addToPath(backend, real, wanted, projectLabel(), { root: real })
   // What the earlier grant added that this one asks for too stays Fieldbook's (the person's entry, OWNER RIGHTS', and
   // the label, when only the group changed); the rest of it goes once the new grant is on.
@@ -688,22 +877,14 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
     label,
     protected: changed ? [] : (earlier?.protected ?? []),
     linked: links.linked,
-    linkedAgain: !links.whole,
+    linkedAgain: false,
     grantedAt: changed ? now : (earlier?.grantedAt ?? now),
     refreshedAt: now,
   }
-  const refreshed = await refreshProject(backend, base, { now, scan, linked: findLinked })
-  // (A hard-linked file that could not be protected is tried again by that refresh, and said once.)
+  const refreshed = await refreshProject(backend, base, { now, scan, linked: findLinked, knownOriginal })
   const outcome = { ...refreshed, failed: unique([...links.failed, ...refreshed.failed]) }
   if (!changed) return outcome
   const failed = [...outcome.failed]
-  for (const entry of earlier.linked ?? []) {
-    try {
-      await removeFromPath(backend, entry.path, [], [earlier.ids.groupSid].filter((sid) => sid !== ids.groupSid), undefined, { root: real })
-    } catch (error) {
-      failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
-    }
-  }
   for (const entry of earlier.protected) {
     try {
       await removeFromPath(backend, entry.path, entry.added.filter((text) => !text.endsWith(`;${ids.groupSid})`)), [earlier.ids.groupSid].filter((sid) => sid !== ids.groupSid), undefined, { root: real })
@@ -739,24 +920,31 @@ export async function plannedGrant(backend: AclBackend, real: string, ids: Acces
  * not found now has its entries taken off where it still is (it was renamed, or is no longer a repository), and stays
  * in the record where that fails or the folder could not be looked through whole.
  */
-export async function refreshProject(backend: AclBackend, record: ProjectRecord, { now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles }: { now?: number; scan?: (path: string) => Promise<ProjectScan>; linked?: (path: string) => Promise<LinkedFiles> } = {}): Promise<GrantOutcome> {
+export async function refreshProject(backend: AclBackend, record: ProjectRecord, { now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles, knownOriginal }: { now?: number; scan?: (path: string) => Promise<ProjectScan> } & LinkedOptions = {}): Promise<GrantOutcome> {
   const failed: string[] = []
   let root = record.root
   let label = record.label
   let linked = record.linked
   let linkedAgain = record.linkedAgain
+  // The hard-linked files in a folder, kept from commands before anything is carried down through it (a write to a
+  // folder carries its inheritable entries to all in it, a link made since the grant included). Where they could not
+  // all be, the write is not made (and the folder's commands wait): it throws.
+  const linkedUnder = async (folder: string | undefined): Promise<void> => {
+    const links = await protectLinkedFiles(backend, record.real, record.ids.groupSid, linked ?? [], findLinked, { under: folder, knownOriginal })
+    linked = links.linked
+    failed.push(...links.failed)
+    if (folder === undefined || !links.whole) linkedAgain = !links.whole
+    if (!links.whole) throw new Error(`${folder ?? record.real}: not written while hard links in it are not all kept from commands`)
+  }
   try {
     // The folder's entries are about to be written again (and so carried down again), or its hard-linked files were
-    // never looked for (a grant from before SEC3): they are looked for, and kept from commands, first.
+    // never looked for (a grant from before SEC3), or could not all be kept from commands last time: looked for first.
     const planned = linked === undefined || linkedAgain === true ? undefined : await plannedGrant(backend, record.real, record.ids)
-    if (planned === undefined || planned.root.length > 0 || planned.label !== undefined) {
-      const links = await protectLinkedFiles(backend, record.real, record.ids.groupSid, linked ?? [], findLinked)
-      linked = links.linked
-      linkedAgain = !links.whole
-      failed.push(...links.failed)
-    }
+    if (planned === undefined || planned.root.length > 0 || planned.label !== undefined) await linkedUnder(undefined)
   } catch (error) {
     failed.push(`${record.real}: ${error instanceof Error ? error.message : String(error)}`)
+    // Nothing is carried down while they are not: the record as it was, the folder's commands waiting.
+    return { record: { ...record, linked, linkedAgain: true, refreshedAt: now }, failed: unique(failed), scan: { paths: [], folders: 0, partial: true, unreadable: [] } }
   }
   try {
     const again = await addToPath(backend, record.real, projectAces(record.ids), projectLabel(), { root: record.real })
@@ -775,7 +963,7 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
     const earlier = before.get(entry.path.toLowerCase())
     seen.add(entry.path.toLowerCase())
     try {
-      const { added } = await addToPath(backend, entry.path, protectedAces(entry, record.ids.groupSid), undefined, { root: record.real })
+      const { added } = await addToPath(backend, entry.path, protectedAces(entry, record.ids.groupSid), undefined, { root: record.real, before: entry.directory ? () => linkedUnder(entry.path) : undefined })
       paths.push({ path: entry.path, added: unique([...(earlier?.added ?? []), ...added]) })
     } catch (error) {
       if (earlier !== undefined) paths.push(earlier)
@@ -790,13 +978,13 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
       continue
     }
     try {
-      await removeFromPath(backend, earlier.path, earlier.added, [], undefined, { root: record.real })
+      await removeFromPath(backend, earlier.path, earlier.added, [], undefined, { root: record.real, before: () => linkedUnder(earlier.path) })
     } catch (error) {
       paths.push(earlier)
       failed.push(`${earlier.path}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
-  return { record: { ...record, root, label, protected: paths, linked, linkedAgain, refreshedAt: now }, failed, scan: found }
+  return { record: { ...record, root, label, protected: paths, linked, linkedAgain, refreshedAt: now }, failed: unique(failed), scan: found }
 }
 
 /**
@@ -882,10 +1070,20 @@ export async function returnOwnership(backend: AclBackend, folder: string, owner
  * paths go whatever the record says. With `owners` (the sandbox accounts' SIDs), what they own there is the person's
  * first (returnOwnership). @returns what could not be taken back.
  */
-export async function removeProjectAccess(backend: AclBackend, record: ProjectRecord, groupSids: readonly string[] = [record.ids.groupSid], owners: readonly string[] = []): Promise<string[]> {
+export async function removeProjectAccess(backend: AclBackend, record: ProjectRecord, groupSids: readonly string[] = [record.ids.groupSid], owners: readonly string[] = [], { linked: findLinked = findProjectLinkedFiles, keep, knownOriginal }: LinkedOptions & { readonly keep?: ((identity: string) => boolean) | undefined } = {}): Promise<string[]> {
   const failed: string[] = []
   if (owners.length > 0) failed.push(...(await returnOwnership(backend, record.real, owners, record.ids.personSid, { strip: [...groupSids, record.ids.projectSid] })).failed)
-  for (const entry of [...record.protected, ...(record.linked ?? [])]) {
+  // Taking entries back carries the folder's entries down again: hard links made since the grant are protected (and
+  // recorded) first, so that they too are put back as they were, never left with entries worked out from the project.
+  let linked = [...(record.linked ?? [])]
+  try {
+    const links = await protectLinkedFiles(backend, record.real, record.ids.groupSid, linked, findLinked, { knownOriginal, groupSids })
+    linked = links.linked
+    failed.push(...links.failed)
+  } catch (error) {
+    if (!isGone(error)) failed.push(`${record.real}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  for (const entry of record.protected) {
     try {
       await removeFromPath(backend, entry.path, entry.added, groupSids, undefined, { root: record.real })
     } catch (error) {
@@ -897,6 +1095,16 @@ export async function removeProjectAccess(backend: AclBackend, record: ProjectRe
     await removeFromPath(backend, record.real, record.root, [], record.label, { rewrite: record.refreshedAt === 0 || record.pendingGroupSid !== undefined, root: record.real })
   } catch (error) {
     failed.push(`${record.real}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  // Last, once nothing more is carried down: each hard-linked file as it was, but one another granted project still
+  // links (it stays protected for that one).
+  for (const entry of linked) {
+    if (entry.identity !== undefined && keep?.(entry.identity) === true) continue
+    try {
+      await restoreLinked(backend, entry, record.real, groupSids)
+    } catch (error) {
+      failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
   return failed
 }

@@ -105,6 +105,9 @@ interface Native {
   readonly NtQueryVolumeInformationFile: KoffiFunction
   readonly NtSetSecurityObject: KoffiFunction
   readonly RtlNtStatusToDosError: KoffiFunction
+  readonly FindFirstFileNameW: KoffiFunction
+  readonly FindNextFileNameW: KoffiFunction
+  readonly FindClose: KoffiFunction
   readonly dontReparse: number
 }
 
@@ -225,6 +228,9 @@ function bindings(koffiFolder: string): Native {
     NtQueryVolumeInformationFile: fn(ntdll, 'NtQueryVolumeInformationFile', U, [P, P, P, U, U]),
     NtSetSecurityObject: fn(ntdll, 'NtSetSecurityObject', U, [P, U, P]),
     RtlNtStatusToDosError: fn(ntdll, 'RtlNtStatusToDosError', U, [U]),
+    FindFirstFileNameW: fn(kernel32, 'FindFirstFileNameW', 'uintptr_t', [S, U, P, P]),
+    FindNextFileNameW: fn(kernel32, 'FindNextFileNameW', I, ['uintptr_t', P, P]),
+    FindClose: fn(kernel32, 'FindClose', I, ['uintptr_t']),
   }
   // Probe whether this Windows supports OBJ_DONT_REPARSE (Win10 1709+ does); one name at a time with
   // FILE_OPEN_REPARSE_POINT and tag/path verification never follows links either way.
@@ -397,6 +403,10 @@ export interface HandleSecurityOps<H = bigint> {
   readOwner(handle: H): Promise<string>
   writeSecurity(handle: H, info: number, sddl: string): Promise<number>
   writeOwner(handle: H, sid: string): Promise<number>
+  /** Write a DACL and/or label exactly as given (NtSetSecurityObject: nothing worked out, nothing carried down). */
+  writeExact?(handle: H, info: number, sddl: string): Promise<number>
+  /** Every name of the file at a path (its hard links), as absolute paths on its volume; [] where none can be read. */
+  names?(path: string): string[]
   close(handle: H): void
 }
 
@@ -573,6 +583,7 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
       }
 
       return {
+        identity: () => `${identity.volume.toString(16)}:${identity.fileId.toString(16)}`,
         read: async () => {
           open()
           return ops.readSecurity(targetHandle)
@@ -620,6 +631,27 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
           }
           if (status !== 0) throw new WindowsCallError(`SetSecurityInfo (${path})`, status)
         },
+        writeExact: ops.writeExact === undefined ? undefined : async (change) => {
+          let info = 0
+          let text = ''
+          if (change.dacl !== undefined) {
+            info |= DACL_SECURITY_INFORMATION
+            text += change.dacl
+          }
+          if (change.label !== undefined) {
+            info |= LABEL_SECURITY_INFORMATION
+            text += change.label
+          }
+          if (info === 0) return
+          const handle = await reopenVerified(READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE | ((info & DACL_SECURITY_INFORMATION) !== 0 ? WRITE_DAC : 0) | ((info & LABEL_SECURITY_INFORMATION) !== 0 ? WRITE_OWNER : 0))
+          if (typeof handle === 'number') throw new WindowsCallError(`NtCreateFile (${path})`, handle)
+          try {
+            const status = await (ops.writeExact as NonNullable<HandleSecurityOps<H>['writeExact']>)(handle, info, text)
+            if (status !== 0) throw new WindowsCallError(`NtSetSecurityObject (${path})`, status)
+          } finally {
+            ops.close(handle)
+          }
+        },
         close() {
           if (closed) return
           closed = true
@@ -645,15 +677,18 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
     open: (path, options) => openTarget(path, options?.root),
     async walk(root, body) {
       const held: H[] = []
-      const opened = await openRoot(root, held)
-      const walk: Walk = { root, rootHandle: opened.handle, rootFinal: opened.final, chain: [] }
+      const chain: Held[] = []
       try {
+        // Opened inside the try: a root that is a link, or cannot be verified, is closed again too.
+        const opened = await openRoot(root, held)
+        const walk: Walk = { root, rootHandle: opened.handle, rootFinal: opened.final, chain }
         return await body((path) => openTarget(path, root, walk))
       } finally {
-        while (walk.chain.length > 0) ops.close((walk.chain.pop() as Held).handle)
+        while (chain.length > 0) ops.close((chain.pop() as Held).handle)
         while (held.length > 0) ops.close(held.pop() as H)
       }
     },
+    names: ops.names === undefined ? undefined : async (path) => (ops.names as (one: string) => string[])(path),
     read: (path) => withOpened(path, (target) => target.read()),
     owner: (path) => withOpened(path, (target) => (target.owner as () => Promise<string>)()),
     setOwner: (path, sid) => withOpened(path, (target) => (target.setOwner as (ownerSid: string) => Promise<void>)(sid)),
@@ -756,6 +791,17 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
         native.LocalFree(descriptor)
       }
     },
+    async writeExact(handle, info, sddl) {
+      const out = Buffer.alloc(8)
+      check(native, 'ConvertStringSecurityDescriptorToSecurityDescriptorW', native.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, out, null))
+      const descriptor = pointerAt(out)
+      try {
+        const status = ((await callAsync(native.NtSetSecurityObject, [handle, info >>> 0, descriptor])) as number) >>> 0
+        return status === STATUS_SUCCESS ? 0 : ntToDos(native, status)
+      } finally {
+        native.LocalFree(descriptor)
+      }
+    },
     async writeOwner(handle, sid) {
       const out = Buffer.alloc(8)
       check(native, 'ConvertStringSecurityDescriptorToSecurityDescriptorW', native.ConvertStringSecurityDescriptorToSecurityDescriptorW(`O:${sid}`, SDDL_REVISION_1, out, null))
@@ -766,6 +812,28 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
       } finally {
         native.LocalFree(descriptor)
       }
+    },
+    names(path) {
+      // Names come relative to the volume (`\Users\…`): put on the drive (or share) the path is on.
+      const volume = /^([A-Za-z]:|\\\\[^\\]+\\[^\\]+)/.exec(path)?.[1]
+      if (volume === undefined) return []
+      const found: string[] = []
+      const length = Buffer.alloc(4)
+      let buffer = Buffer.alloc(2 * 1024)
+      length.writeUInt32LE(1024, 0)
+      const search = native.FindFirstFileNameW(path.replace(/\//g, '\\'), 0, length, buffer) as bigint | number
+      if (BigInt(search) === 0xffffffffffffffffn || BigInt(search) === 0n) return found
+      try {
+        for (let more = true; more && found.length < 64; ) {
+          found.push(`${volume}${buffer.toString('utf16le', 0, Math.max(0, length.readUInt32LE(0) - 1) * 2)}`)
+          length.writeUInt32LE(1024, 0)
+          buffer = Buffer.alloc(2 * 1024)
+          more = (native.FindNextFileNameW(search, length, buffer) as number) !== 0
+        }
+      } finally {
+        native.FindClose(search)
+      }
+      return found
     },
     close(handle) {
       native.NtClose(handle)

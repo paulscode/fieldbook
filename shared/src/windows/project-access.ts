@@ -19,11 +19,11 @@
 // with a new install), every recorded folder is granted again under the new SID and the old entries taken off
 // (reapplyAccess), at setup and when the supervisor finds the SID changed.
 import { readdir, readFile, rm } from 'node:fs/promises'
-import { join, win32 } from 'node:path'
+import { dirname, join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
 import { EMPTY_RECORD, grantProject, grantReads, plannedGrant, readPlan, refreshProject, removeProjectAccess, removeReads } from './acl.ts'
-import type { AccessIds, AccessRecord, AclBackend, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
+import type { AccessIds, AccessRecord, AclBackend, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import { projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
 import { WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
 
@@ -58,20 +58,92 @@ export function markerText(state: MarkerState): string {
   return `failed ${state.failed.replace(/[\r\n]+/g, ' ').slice(0, 1000)}\n`
 }
 
+/** The folder, next to the record, of each project's hard-linked files' records (a pnpm project has 100,000). */
+export const LINKED_RECORDS_NAME = 'windows-linked'
+
+/** A project's hard-linked files as kept in their own file: what each was, once for all that were the same. */
+interface LinkedFileRecord {
+  readonly v: 1
+  readonly originals: readonly string[]
+  /** Each file: its path, its original's index, its identity, its other names. */
+  readonly files: readonly (readonly [string, number, string | null, readonly string[]])[]
+}
+
+/** The file a project's hard-linked files are kept in, by its project's SID (one per folder). */
+function linkedRecordFile(recordFile: string, project: ProjectRecord): string {
+  return join(dirname(recordFile), LINKED_RECORDS_NAME, `${project.ids.projectSid}.json`)
+}
+
+/** What was last written to each such file, so that one not changed is not written again. */
+const linkedWritten = new Map<string, string>()
+
 /** The record, as kept; an empty one when there is none or it cannot be read. */
 export async function readAccessRecord(file: string): Promise<AccessRecord> {
   try {
     const value = JSON.parse(await readFile(file, 'utf8')) as Partial<AccessRecord>
     if (value.v !== 1 || !Array.isArray(value.projects) || !Array.isArray(value.reads)) return EMPTY_RECORD
-    return value as AccessRecord
+    const projects: ProjectRecord[] = []
+    for (const project of value.projects as (ProjectRecord & { readonly linkedIn?: true })[]) {
+      const { linkedIn, ...rest } = project
+      if (linkedIn !== true) {
+        projects.push(rest)
+        continue
+      }
+      try {
+        const kept = JSON.parse(await readFile(linkedRecordFile(file, rest), 'utf8')) as LinkedFileRecord
+        const linked: LinkedRecord[] = kept.files.map(([path, original, identity, names]) => ({ path, original: kept.originals[original] ?? '', ...(identity === null ? {} : { identity }), ...(names.length === 0 ? {} : { names }) }))
+        projects.push({ ...rest, linked })
+      } catch {
+        // Its hard-linked files' record is gone: looked for again at the next refresh (what each was is then guessed).
+        projects.push({ ...rest, linked: undefined, linkedAgain: true })
+      }
+    }
+    return { ...(value as AccessRecord), projects }
   } catch {
     return EMPTY_RECORD
   }
 }
 
-/** Keep the record. */
+/** Keep the record: each project's hard-linked files in a file of their own (written first), the rest in one. */
 export async function writeAccessRecord(file: string, record: AccessRecord): Promise<void> {
-  await writeFileAtomic(file, `${JSON.stringify(record, null, 1)}\n`, { mode: 0o600, dirMode: 0o700 })
+  const projects: (ProjectRecord & { readonly linkedIn?: true })[] = []
+  const kept = new Set<string>()
+  for (const project of record.projects) {
+    if (project.linked === undefined || project.linked.length === 0) {
+      projects.push(project)
+      continue
+    }
+    const originals = [...new Set(project.linked.map((entry) => entry.original))]
+    const index = new Map(originals.map((original, at) => [original, at]))
+    const content = JSON.stringify({ v: 1, originals, files: project.linked.map((entry) => [entry.path, index.get(entry.original) ?? 0, entry.identity ?? null, entry.names ?? []]) } satisfies LinkedFileRecord)
+    const target = linkedRecordFile(file, project)
+    kept.add(target)
+    if (linkedWritten.get(target) !== content) {
+      await writeFileAtomic(target, `${content}\n`, { mode: 0o600, dirMode: 0o700 })
+      linkedWritten.set(target, content)
+    }
+    const { linked: _linked, ...rest } = project
+    projects.push({ ...rest, linkedIn: true })
+  }
+  await writeFileAtomic(file, `${JSON.stringify({ ...record, projects }, null, 1)}\n`, { mode: 0o600, dirMode: 0o700 })
+  // Those of projects no longer recorded go.
+  const folder = join(dirname(file), LINKED_RECORDS_NAME)
+  for (const name of await readdir(folder).catch(() => [] as string[])) {
+    const path = join(folder, name)
+    if (kept.has(path)) continue
+    await rm(path, { force: true })
+    linkedWritten.delete(path)
+  }
+}
+
+/**
+ * What the other projects of a record say of a hard-linked file, by its identity: what it was before (the first
+ * project to protect it recorded it), and whether one still links it (so that it stays protected when one is forgotten).
+ */
+export function linkedLookups(projects: readonly ProjectRecord[]): { readonly knownOriginal: (identity: string) => string | undefined; readonly keep: (identity: string) => boolean } {
+  const byIdentity = new Map<string, string>()
+  for (const project of projects) for (const entry of project.linked ?? []) if (entry.identity !== undefined && !byIdentity.has(entry.identity)) byIdentity.set(entry.identity, entry.original)
+  return { knownOriginal: (identity) => byIdentity.get(identity), keep: (identity) => byIdentity.has(identity) }
 }
 
 /** Every group SID the record names: an earlier setup's too. */
@@ -98,7 +170,7 @@ export async function reapplyAccess(backend: AclBackend, record: AccessRecord, {
   for (const project of record.projects) {
     const ids: AccessIds = { groupSid, personSid, projectSid: project.ids.projectSid }
     try {
-      const outcome = await grantProject(backend, { folder: project.folder, real: project.real, ids, earlier: project, now, scan })
+      const outcome = await grantProject(backend, { folder: project.folder, real: project.real, ids, earlier: project, now, scan, knownOriginal: linkedLookups(record.projects.filter((other) => other !== project)).knownOriginal })
       projects.push(outcome.record)
       failed.push(...outcome.failed)
     } catch (error) {
@@ -118,8 +190,10 @@ export async function removeAllAccess(backend: AclBackend, record: AccessRecord,
   const groups = recordedGroupSids(record)
   const failed: string[] = []
   const left: ProjectRecord[] = []
-  for (const project of record.projects) {
-    const problems = await removeProjectAccess(backend, project, groups, owners)
+  for (const [at, project] of record.projects.entries()) {
+    // A file another project links stays protected until that one's turn (or for good, where it is left).
+    const { keep } = linkedLookups([...record.projects.slice(at + 1), ...left])
+    const problems = await removeProjectAccess(backend, project, groups, owners, { keep })
     if (problems.length > 0) left.push(project)
     failed.push(...problems)
   }
@@ -268,7 +342,8 @@ export class WindowsProjectAccess {
             const left: ProjectRecord[] = []
             for (const project of here) {
               folders.push(project.real)
-              const problems = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record), owners)
+              const { keep } = linkedLookups(this.#record.projects.filter((each) => !here.includes(each) || left.includes(each)))
+              const problems = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record), owners, { keep })
               if (problems.length > 0) left.push(project)
               failed.push(...problems)
               await rm(this.#markerFile(project.real), { force: true })
@@ -310,6 +385,11 @@ export class WindowsProjectAccess {
     }
     if (more > 0) this.#options.log(`windows runner: and ${String(more)} more commands did not run, not said one by one`)
     return said
+  }
+
+  /** What another recorded project says a hard-linked file was before it was protected. */
+  #knownOriginal(real: string): (identity: string) => string | undefined {
+    return linkedLookups(this.#record.projects.filter((project) => keyOf(project.real) !== keyOf(real))).knownOriginal
   }
 
   /** What doctor should say: folders whose permissions could not all be set, or not all looked through. */
@@ -394,8 +474,8 @@ export class WindowsProjectAccess {
       }
       const outcome =
         first || earlier === undefined
-          ? await grantProject(this.#options.backend, { folder, real, ids, earlier, now, scan: this.#options.scan })
-          : await refreshProject(this.#options.backend, earlier, { now, scan: this.#options.scan })
+          ? await grantProject(this.#options.backend, { folder, real, ids, earlier, now, scan: this.#options.scan, knownOriginal: this.#knownOriginal(real) })
+          : await refreshProject(this.#options.backend, earlier, { now, scan: this.#options.scan, knownOriginal: this.#knownOriginal(real) })
       const others = this.#record.projects.filter((project) => keyOf(project.real) !== keyOf(real))
       await this.#save({ ...this.#record, projects: [...others, outcome.record] })
       if (first) this.#options.log(`windows access: ${real}: granted to the sandbox in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths, ${String(outcome.record.linked?.length ?? 0)} hard-linked files kept from being changed)`)

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { aclText, parseSddl } from '../src/windows/acl.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
-import { accessMarkersDir, accessRecordFile, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess } from '../src/windows/project-access.ts'
+import { accessMarkersDir, accessRecordFile, linkedLookups, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
 import { readAccess } from '../windows/fieldbook-sandbox.mjs'
 import { testFolder } from './test-folder.ts'
@@ -326,5 +326,35 @@ describe("the review's cases", () => {
     backend.state.clear()
     expect(await access.forget(PROJECT)).toEqual([])
     expect(access.record.projects).toEqual([])
+  })
+})
+
+describe("a project's hard-linked files' records (SEC3)", () => {
+  it('are kept in a file of their own, each original once, read back whole, and gone with their project', async () => {
+    const stateDir = mkdtempSync(join(testFolder(), 'linked-record-'))
+    try {
+      const file = accessRecordFile(stateDir)
+      const ids = { groupSid: 'S-1-5-21-1-2-3-1010', projectSid: 'S-1-4-5-6-2', personSid: 'S-1-5-21-1-2-3-1003' }
+      const original = 'D:AI(A;ID;FA;;;SY)'
+      const linked = Array.from({ length: 3 }, (_, at) => ({ path: `C:\\p\\node_modules\\f${String(at)}.js`, original, identity: `1:${String(at)}`, names: [`C:\\store\\f${String(at)}.js`] }))
+      const project = { folder: 'C:\\p', real: 'C:\\p', ids, root: [], label: undefined, protected: [], linked, grantedAt: 1, refreshedAt: 1 }
+      await writeAccessRecord(file, { v: 1, projects: [project], reads: [] })
+      expect(readFileSync(file, 'utf8')).not.toContain('node_modules')
+      const side = join(stateDir, LINKED_RECORDS_NAME, `${ids.projectSid}.json`)
+      expect(JSON.parse(readFileSync(side, 'utf8')).originals).toEqual([original])
+      const back = await readAccessRecord(file)
+      expect(back.projects[0]?.linked).toEqual(linked)
+      const { knownOriginal, keep } = linkedLookups(back.projects)
+      expect(knownOriginal('1:2')).toBe(original)
+      expect(keep('1:9')).toBe(false)
+      // Its file lost: looked for again (never taken as "none").
+      rmSync(side)
+      expect((await readAccessRecord(file)).projects[0]).toMatchObject({ linked: undefined, linkedAgain: true })
+      await writeAccessRecord(file, { v: 1, projects: [project], reads: [] })
+      await writeAccessRecord(file, { v: 1, projects: [], reads: [] })
+      expect(existsSync(side)).toBe(false)
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true })
+    }
   })
 })
