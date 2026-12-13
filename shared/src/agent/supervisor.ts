@@ -96,6 +96,9 @@ import { AgentNetwork, networkHandlers } from '../proxy/network.ts'
 import type { AgentNetworkOptions } from '../proxy/network.ts'
 import { makeOwnFolder } from '../own-folders.ts'
 
+/** The most entries the supervisor reads looking for hard-linked files in a session's folder (Linux and macOS). */
+const LINKED_FILES_MAX_ENTRIES = 500_000
+
 export interface ServeAgentOptions {
   readonly paths: FieldbookPaths
   /** Fieldbook's version: it goes into the patch (the server's Requests page names it) and the status answer. */
@@ -319,6 +322,7 @@ class Supervisor {
   #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[]; readonly nestedGit: readonly CheckFinding[]; readonly windowsAccess: readonly CheckFinding[]; readonly network: readonly CheckFinding[]; readonly linkedFiles: readonly CheckFinding[] } = { home: [], running: [], nestedGit: [], windowsAccess: [], network: [], linkedFiles: [] }
   /** Linux and macOS: what each folder a session began in was found to hold of hard-linked files (SEC3), by folder. */
   readonly #linkedFiles = new Map<string, CheckFinding | undefined>()
+  readonly #linkedLooking = new Set<string>()
   /** Undo's snapshots of each session's folder, taken as its turns begin and end (PLAN §4.6). */
   readonly #checkpoints: AgentCheckpoints
   /** The network proxy for the commands, with "Ask per site" and "Every site"; kept from one start of dsh to the next. */
@@ -766,13 +770,19 @@ class Supervisor {
    * any, for doctor and the panel. In the background: a big node_modules takes a second or so.
    */
   async #lookForLinkedFiles(folder: string): Promise<void> {
+    if (this.#linkedLooking.has(folder)) return
+    this.#linkedLooking.add(folder)
     let finding: CheckFinding | undefined
     try {
-      const found = await findLinkedFiles(folder, { limit: 3 })
+      // .git is read-only to commands on Linux and macOS: its hard links (a `git clone --local`'s objects) are safe.
+      // At most half a million entries: a session in a home folder is not walked whole.
+      const found = await findLinkedFiles(folder, { limit: 3, maxEntries: LINKED_FILES_MAX_ENTRIES, skip: (name) => name.toLowerCase() === '.git' })
       if (found.count > 0) finding = { code: LINKED_FILES_CODE, row: folder, message: linkedFilesMessage(folder, found), warning: true }
     } catch (error) {
       this.#log.note(`hard links: could not look through ${folder}: ${messageOf(error)}`)
       return
+    } finally {
+      this.#linkedLooking.delete(folder)
     }
     this.#linkedFiles.set(folder, finding)
     this.#takeWarnings('linkedFiles', [...this.#linkedFiles.values()].filter((one) => one !== undefined))

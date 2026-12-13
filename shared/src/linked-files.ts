@@ -48,8 +48,9 @@ const nodeLinkFs: LinkFs = {
  * The regular files in a folder (at any depth, links not followed) that have more than one name.
  * @param join - how paths are put together (win32's on Windows).
  * @param limit - how many to list (all are counted).
+ * @param skip - names (of files or folders, at any depth) not looked at.
  */
-export async function findLinkedFiles(folder: string, { fs = nodeLinkFs, join = posixJoin, limit = 1000, maxEntries = MAX_LINK_ENTRIES }: { fs?: LinkFs; join?: (...parts: string[]) => string; limit?: number; maxEntries?: number } = {}): Promise<LinkedFiles> {
+export async function findLinkedFiles(folder: string, { fs = nodeLinkFs, join = posixJoin, limit = 1000, maxEntries = MAX_LINK_ENTRIES, skip = () => false }: { fs?: LinkFs; join?: (...parts: string[]) => string; limit?: number; maxEntries?: number; skip?: (name: string) => boolean } = {}): Promise<LinkedFiles> {
   const files: string[] = []
   const unreadable: string[] = []
   const queue = [folder]
@@ -74,7 +75,7 @@ export async function findLinkedFiles(folder: string, { fs = nodeLinkFs, join = 
     const plain: string[] = []
     for (const entry of entries) {
       entriesRead += 1
-      if (entry.link) continue
+      if (entry.link || skip(entry.name)) continue
       const path = join(next, entry.name)
       if (entry.directory) queue.push(path)
       else plain.push(path)
