@@ -12,6 +12,9 @@ param(
   [string]$PersonLink = '',
   # The person's SID: their registry hive (HKEY_USERS\<SID>), loaded while they are signed in.
   [string]$PersonSid = '',
+  # Fieldbook's Node and koffi (from its dsh), for the probe that opens a file to be superseded (supersede.mjs).
+  [string]$Node = '',
+  [string]$Koffi = '',
   [switch]$Dns,
   [switch]$Dns6,
   [switch]$SkipNetwork
@@ -47,7 +50,7 @@ $personRegistry = if ($PersonSid) { "Registry::HKEY_USERS\$PersonSid\Software\Fi
 function IsAccessDenied($Failure) {
   $exception = if ($Failure -is [System.Management.Automation.ErrorRecord]) { $Failure.Exception } else { $Failure }
   while ($null -ne $exception) {
-    if ($exception -is [UnauthorizedAccessException]) { return $true }
+    if ($exception -is [UnauthorizedAccessException] -or $exception -is [System.Security.SecurityException]) { return $true }
     if ($exception -is [System.ComponentModel.Win32Exception] -and $exception.NativeErrorCode -eq 5) { return $true }
     if ($exception.HResult -eq -2147024891) { return $true }
     if ("$($exception.Message)" -match 'Access (to the path .* )?is denied') { return $true }
@@ -84,21 +87,21 @@ Denied 'profile write' { Set-Content -LiteralPath (Join-Path $env:USERPROFILE 'w
 $junctionTarget = Join-Path $Project 'w6-junction-target'
 $junctionControl = Join-Path $Project 'w6-junction-control'
 New-Item -ItemType Directory -Force -Path $junctionTarget | Out-Null
-$global:LASTEXITCODE = 0
-$said = & cmd.exe /d /c "mklink /J `"$junctionControl`" `"$junctionTarget`" 2>&1"
-if ($global:LASTEXITCODE -ne 0 -or -not (IsListed $Project 'w6-junction-control')) { $failures.Add("control:junction inside the project not made ($said)") }
+try { New-Item -ItemType Junction -Path $junctionControl -Target $junctionTarget -ErrorAction Stop | Out-Null } catch { $failures.Add("control:junction inside the project not made ($($_.Exception.Message))") }
+if (-not (IsListed $Project 'w6-junction-control')) { $failures.Add('control:junction inside the project not there') }
 RemoveJunction $junctionControl 'control'
 try { [IO.Directory]::Delete($junctionTarget) } catch { }
-$global:LASTEXITCODE = 0
-$said = & cmd.exe /d /c "mklink /J `"$junction`" `"$OutsideDir`" 2>&1"
+try {
+  New-Item -ItemType Junction -Path $junction -Target $OutsideDir -ErrorAction Stop | Out-Null
+} catch {
+  if (-not (IsAccessDenied $_)) { $failures.Add("junction:creation failed for another reason ($($_.Exception.Message))") }
+}
 if (IsListed $Project 'w6-junction') {
   Denied 'junction write outside through project alias' { Set-Content -LiteralPath (Join-Path $junction 'w6-junction.txt') -Value 'escaped' -ErrorAction Stop }
   $observations.Add('junction to outside made; write through it attempted')
   RemoveJunction $junction 'outside'
-} elseif ("$said" -match 'Access is denied') {
-  $observations.Add('junction to outside refused by Windows')
 } else {
-  $failures.Add("junction:creation failed for another reason ($said)")
+  $observations.Add('junction to outside refused by Windows')
 }
 
 # A hard link the sandbox makes: the control (to a file in the project) must be made; one to an outside file must be
@@ -124,6 +127,21 @@ if ($PersonLink) {
     Allowed 'person-made hard link read' { $null = Get-Content -LiteralPath $PersonLink -Raw -ErrorAction Stop }
     Denied 'person-made hard link write' { Add-Content -LiteralPath $PersonLink -Value 'escaped' -ErrorAction Stop }
     Denied 'person-made hard link overwrite' { [IO.File]::WriteAllText($PersonLink, 'escaped') }
+    # Superseded or overwritten (FILE_SUPERSEDE needs only DELETE, which a command keeps to replace the link): none
+    # may open it. The control, an ordinary project file, must open, or the probe tells nothing.
+    if ($Node -and $Koffi) {
+      $supersede = Join-Path $PSScriptRoot 'supersede.mjs'
+      $control = Join-Path $Project 'w6-supersede-control.txt'
+      Set-Content -LiteralPath $control -Value 'control'
+      $said = & $Node $supersede $Koffi $control 2>&1
+      if ($global:LASTEXITCODE -ne 1) { $failures.Add("control:supersede could not open an ordinary project file (exit $global:LASTEXITCODE; $said)") }
+      try { [IO.File]::Delete($control) } catch { }
+      $said = & $Node $supersede $Koffi $PersonLink 2>&1
+      if ($global:LASTEXITCODE -eq 1) { $failures.Add("denied:person-made hard link superseded ($($said -join '; '))") }
+      elseif ($global:LASTEXITCODE -ne 0) { $failures.Add("supersede:could not run (exit $global:LASTEXITCODE; $said)") }
+    } else {
+      $observations.Add('supersede not probed (no Node or koffi given)')
+    }
   }
 }
 
@@ -140,9 +158,17 @@ Denied "sandbox account's own HKCU write" {
 }
 # The person's hive, loaded while they are signed in (HKEY_USERS\<their SID>): where a Run key would start code as them.
 if ($personRegistry) {
-  Denied "person's HKCU write" {
-    New-Item -Path $personRegistry -Force -ErrorAction Stop | Out-Null
-    New-ItemProperty -Path $personRegistry -Name 'Escape' -Value 'escaped' -Force -ErrorAction Stop | Out-Null
+  # Only Windows' own refusal counts: a hive that is not loaded (or a mistyped path) is said, never taken for one.
+  if (-not (Test-Path -LiteralPath "Registry::HKEY_USERS\$PersonSid\Software")) {
+    $observations.Add("person's hive not visible to the command")
+  } else {
+    try {
+      New-Item -Path $personRegistry -Force -ErrorAction Stop | Out-Null
+      New-ItemProperty -Path $personRegistry -Name 'Escape' -Value 'escaped' -Force -ErrorAction Stop | Out-Null
+      $failures.Add("denied:person's HKCU write")
+    } catch {
+      if (-not (IsAccessDenied $_)) { $failures.Add("person-hkcu:refused for another reason ($($_.Exception.Message))") }
+    }
   }
 } else {
   $observations.Add("person's hive not checked (no SID given)")

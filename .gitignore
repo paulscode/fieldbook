@@ -21,3 +21,4 @@ __pycache__/
 
 # Playwright's default output folder, wherever it runs from
 test-results/
+test/windows/runner/access.mjs

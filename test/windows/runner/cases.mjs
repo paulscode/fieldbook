@@ -142,6 +142,7 @@ const cases = {
         '-LoopbackPort', String(port), '-Loopback6Port', String(port6), '-DnsName', `fieldbook-w6-${String(process.pid)}.invalid`,
         ...(skipNetwork ? ['-SkipNetwork'] : []), ...(dns === undefined ? [] : ['-Dns']), ...(dns6 === undefined ? [] : ['-Dns6']),
         ...(personSid === undefined ? [] : ['-PersonSid', personSid]), ...(personLink === undefined ? [] : ['-PersonLink', personLink]),
+        '-Node', node, '-Koffi', join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'),
       ]
       const result = run(write(project), probe('escape.ps1', ...escapeArguments))
       if (dnsQueries > 0) { result.status = 1; result.stderr = `${result.stderr ?? ''}\nW6 DNS query reached the local test resolver` }
