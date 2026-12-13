@@ -30,7 +30,8 @@ describe('which files a command runs, of those this session changed', () => {
     for (const command of ['dotnet build', 'dotnet run --project App', 'dotnet restore', 'dotnet pack', 'dotnet publish -c Release', 'msbuild App.sln', 'nuget restore']) {
       expect(changedFilesItRuns(command, dotnet), command).toEqual(built)
     }
-    expect(changedFilesItRuns('dotnet test', ['App.Tests/CalcTests.cs', 'App/Calc.cs', 'App.Tests/App.Tests.csproj'])).toEqual(['App.Tests/App.Tests.csproj', 'App.Tests/CalcTests.cs'])
+    expect(changedFilesItRuns('dotnet test', ['App.Tests/CalcTests.cs', 'App/Calc.cs', 'App.Tests/App.Tests.csproj', 'latest/notes.md', 'docs/latest.cs'])).toEqual(['App.Tests/App.Tests.csproj', 'App.Tests/CalcTests.cs'])
+    expect(changedFilesItRuns('dotnet test', ['tests/Unit/A.cs', 'src/App_Specs/B.cs', 'CalcSpec.fs'])).toEqual(['CalcSpec.fs', 'src/App_Specs/B.cs', 'tests/Unit/A.cs'])
     // On Windows, by PowerShell's names (MSBuild.exe, dotnet.exe) and without case.
     expect(changedFilesItRuns('& C:\\BuildTools\\MSBuild.exe /restore', ['app.vcxproj', 'main.cpp'], 'pwsh')).toEqual(['app.vcxproj'])
     expect(changedFilesItRuns('dotnet.exe build', ['APP.CSPROJ', 'nuget.config'], 'pwsh')).toEqual(['APP.CSPROJ', 'nuget.config'])
@@ -277,6 +278,68 @@ describe('the changed files a PowerShell command runs (Windows, the pwsh tool)',
     ]) {
       expect(changedFilesItRuns(command, changed, 'pwsh'), command).toEqual(changed)
     }
+  })
+
+  it('names nothing new for harmless commands that only mention process starts, in quotes or as data', () => {
+    // (Not package.json: git's hook managers are configured there, so git names it.)
+    const changed = ['README.md', 'src/app.ts']
+    for (const command of [
+      'git commit -m "Use Process.Start()"',
+      "git commit -m 'Call $p.Start() and [Diagnostics.Process]::Start once'",
+      'rg -F "Process.Start("',
+      'git grep ProcessStartInfo',
+      'Get-CimInstance Win32_Process | Select Name',
+      'Get-WmiObject Win32_Process | Select-Object ProcessId',
+      '$cred = New-Object System.Management.Automation.PSCredential("me", $pw)',
+      'Get-Content x.json | python -m json.tool',
+      'Get-Content data.csv | node scripts/count.js',
+      'Get-Content x.ps1 | pwsh -File lint.ps1',
+      'git log --grep cmd HEAD^',
+      'cd cmd; git diff HEAD^',
+      'node -e "require(\'./x\').start()"',
+      'Write-Output "a & $b; c"',
+      'Select-String -Pattern "cmd /c start" -Path notes.md',
+    ]) {
+      expect(changedFilesItRuns(command, changed, 'pwsh'), command).toEqual([])
+    }
+    // What a quoted argument is given to and runs is still read.
+    changed.push('package.json')
+    expect(changedFilesItRuns('"npm install" | cmd', changed, 'pwsh')).toEqual([...changed].sort())
+    expect(changedFilesItRuns('Get-Content steps.txt | python', changed, 'pwsh')).toEqual([...changed].sort())
+    expect(changedFilesItRuns('"$(npm install)"', changed, 'pwsh')).toEqual(['package.json'])
+    expect(changedFilesItRuns("pwsh -c '$p = New-Object Diagnostics.Process; $p.Start()'", ['README.md'], 'pwsh')).toEqual(['README.md'])
+  })
+
+  it('reads a command line handed to cmd whole, its if, switches run together, and quoted program paths with spaces', () => {
+    const changed = ['package.json', 'src/app.ts']
+    for (const command of [
+      'cmd /c "cd /d sub && call npm i"',
+      'cmd /c if exist node_modules npm test',
+      'cmd /c if not exist node_modules npm install',
+      'cmd /c if /i "%x%"=="y" npm i',
+      'cmd /s/c npm i',
+      'cmd /s /c "npm i"',
+      '& "C:\\Program Files\\nodejs\\npm.cmd" install',
+      'Start-Process "C:\\Program Files\\nodejs\\npm.cmd" -ArgumentList install',
+      'Start-Process -FilePath "C:\\Program Files\\nodejs\\npm.cmd" -ArgumentList "install"',
+    ]) {
+      expect(changedFilesItRuns(command, changed, 'pwsh'), command).toContain('package.json')
+    }
+    expect(changedFilesItRuns('cmd /c "cd /d sub && call npm i"', changed, 'pwsh')).toEqual(['package.json'])
+    expect(changedFilesItRuns('& "C:\\Program Files\\nodejs\\npm.cmd" install', changed, 'pwsh')).toEqual(['package.json'])
+    expect(programsOf('cmd /c if exist node_modules npm test', 0, 'pwsh')).toEqual(['cmd', 'npm'])
+  })
+
+  it('reads a long command line in time, and names every changed file past what it reads', () => {
+    const changed = ['package.json', 'src/app.ts']
+    for (const unit of ['new-object ', 'start -f ', '& "', '& x', '|x/', 'cmd ', '"$(', 'start ']) {
+      const command = unit.repeat(Math.floor(16 * 1024 / unit.length) - 1)
+      const started = performance.now()
+      changedFilesItRuns(command, changed, 'pwsh')
+      expect(performance.now() - started, unit).toBeLessThan(1000)
+    }
+    expect(changedFilesItRuns(`echo ${'x'.repeat(20 * 1024)}`, changed, 'pwsh')).toEqual(changed)
+    expect(changedFilesItRuns(`echo ${'x'.repeat(20 * 1024)}`, changed)).toEqual(changed)
   })
 
   it('keeps static Start-Process, cmd and wsl commands precise', () => {

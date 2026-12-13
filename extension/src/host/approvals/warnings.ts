@@ -24,8 +24,11 @@ const GIT_FILES =
 /** What .NET's builds run: project, solution and MSBuild files, and the SDK, tool and package sources they use. */
 const DOTNET_FILES =
   /\.(csproj|fsproj|vbproj|vcxproj|proj|sln|slnx|props|targets|nuspec)$|(^|\/)(Directory\.Build\.rsp|Directory\.Packages\.props|global\.json|nuget\.config|packages\.config|dotnet-tools\.json)$/i
-/** .NET's tests: in a folder or project named for them (`App.Tests/`), or a file so named. */
-const DOTNET_TEST_FILES = /(^|\/)[^/]*\.?(tests?|specs?)\/|(tests?|specs?)\.(cs|fs|vb)$/i
+/**
+ * .NET's tests: in a folder named for them (`tests/`) or a project so named (`App.Tests/`, `App_Specs/`), or a file so
+ * named (`CalcTests.cs`); not any folder whose name ends so (`latest/`).
+ */
+const DOTNET_TEST_FILES = /(^|\/)([^/]*[._-])?([Tt]ests?|[Ss]pecs?)\/|(^|\/|[a-z0-9_])(Tests?|Specs?)\.(cs|fs|vb)$/
 
 const RULES: readonly Rule[] = [
   // npm, yarn, pnpm and bun run the scripts of package.json (install runs the lifecycle scripts).
@@ -132,8 +135,6 @@ const START_PROCESS_VALUED = ['argumentlist', 'args', 'credential', 'workingdire
 const START_PROCESS_SWITCHES = ['wait', 'passthru', 'nonewwindow', 'loaduserprofile', 'usenewenvironment']
 /** wsl's options that take a value; `-e`, `--exec` and `--` end its options. */
 const WSL_VALUED = new Set(['-d', '--distribution', '-u', '--user', '--cd', '--shell-type', '--distribution-id'])
-/** A shell (or an interpreter) that reads its commands from what is piped into it: `Get-Content x | cmd`. */
-const PIPED_INTO_SHELL = /\|\s*(?:&\s*)?['"]?(?:[^\s|;'"]*[\\/])?(?:cmd|pwsh|powershell|bash|sh|zsh|wsl|python[0-9.]*|py|node|ruby|perl|php)(?:\.exe)?['"]?(?=\s|$|[;|)}])/i
 
 /** Whether a word is one of Start-Process's own options that takes a value (`-WorkingDirectory C:\x`). */
 function isStartProcessValued(word: string): boolean {
@@ -152,7 +153,9 @@ const POWERSHELL_COMMAND_FLAG = /^-(c|co|com|comm|comma|comman|command)$/i
 /**
  * The programs a command line starts: the first word of each part, past `cd …`, assignments, prefixes and the
  * shell's keywords; and those of the command lines it hands on (`bash -c "…"`, `eval "…"`; in PowerShell `pwsh -c`,
- * `cmd /c`, `iex`, `Start-Process`). Quotes are not followed: a quoted `;` splits too, which can only find more.
+ * `cmd /c`, `iex`, `Start-Process`). In bash, quotes are not followed: a quoted `;` splits too, which can only find
+ * more. In PowerShell (and the cmd lines it hands on) they are: what is in quotes is a program's data, read again where
+ * a program runs it (`pwsh -c '…'`, `cmd /c "…"`, `iex '…'`).
  * In PowerShell, names are compared without case and without `.exe`, `.cmd`, `.bat` or `.com` (`npm.cmd` is npm).
  */
 export function programsOf(command: string, depth = 0, shell: CommandShell = 'bash'): string[] {
@@ -247,36 +250,196 @@ function isDynamicPowerShellWord(word: string): boolean {
   return word === '' || word.includes('$') || word.includes('`') || /^@[A-Za-z_]/.test(word)
 }
 
+/** The most of a command line read (16 KB): past it, every changed file is named (and nothing slow is tried). */
+export const MAX_COMMAND_READ = 16 * 1024
+
 /**
- * Detect PowerShell dynamic dispatch forms before subexpression delimiters (`(`, `$(`) are split away:
- * call operator `&` (not `&&`) or dot-sourcing `.` with a variable/subexpression/splat/backtick target,
- * `Start-Process` with a subexpression/variable/splat `-FilePath` or positional target, or reflective `.NET` /
- * `$ExecutionContext` / `.Invoke(...)` execution.
+ * How each character of a PowerShell (or cmd) command line is read: `c` code, `d` a quote's delimiter, `q` quoted text.
+ * PowerShell: '…' is literal; "…" is text but for `$(…)` in it, which is code (its own quotes in turn), and a backtick
+ * escapes the next character. cmd: only "…", and `^` escapes the next character. A quote left open runs to the end.
  */
-function hasDynamicPowerShellDispatch(command: string): boolean {
+function readModes(text: string, dialect: 'pwsh' | 'cmd'): string {
+  const modes: string[] = []
+  let mode: 'c' | 'sq' | 'dq' = 'c'
+  // The parenthesis depths at which a `$(…)` inside "…" began: its `)` returns to the text.
+  const returns: number[] = []
+  let depth = 0
+  for (let at = 0; at < text.length; at += 1) {
+    const char = text[at] as string
+    if (mode === 'c') {
+      if (char === '"' || (char === "'" && dialect === 'pwsh')) {
+        mode = char === '"' ? 'dq' : 'sq'
+        modes.push('d')
+        continue
+      }
+      if ((char === '`' && dialect === 'pwsh') || (char === '^' && dialect === 'cmd')) {
+        modes.push('c', 'c')
+        at += 1
+        continue
+      }
+      if (char === '(') depth += 1
+      if (char === ')') {
+        depth -= 1
+        if (returns.length > 0 && returns[returns.length - 1] === depth) {
+          returns.pop()
+          modes.push('c')
+          mode = 'dq'
+          continue
+        }
+      }
+      modes.push('c')
+      continue
+    }
+    if (mode === 'sq') {
+      // '' inside '…' is a quote.
+      if (char === "'" && text[at + 1] === "'") {
+        modes.push('q', 'q')
+        at += 1
+      } else if (char === "'") {
+        modes.push('d')
+        mode = 'c'
+      } else modes.push('q')
+      continue
+    }
+    if (char === '`' && dialect === 'pwsh') {
+      modes.push('q', 'q')
+      at += 1
+    } else if (char === '"') {
+      modes.push('d')
+      mode = 'c'
+    } else if (char === '$' && text[at + 1] === '(' && dialect === 'pwsh') {
+      // A subexpression in "…": code, run where the text is made.
+      modes.push('c', 'c')
+      returns.push(depth)
+      depth += 1
+      at += 1
+      mode = 'c'
+    } else modes.push('q')
+  }
+  return modes.join('').slice(0, text.length)
+}
+
+/**
+ * The command line with what is in quotes blanked (`_`), but for `$` and the backtick in "…" (where a variable is put in
+ * at run time): what is in quotes is data to the program given it, never code PowerShell runs; what a program runs of
+ * it (pwsh -c '…', iex '…', cmd /c "…") is read again when that program is.
+ */
+function masked(text: string, modes: string): string {
+  let out = ''
+  for (let at = 0; at < text.length; at += 1) {
+    const char = text[at] as string
+    out += modes[at] === 'q' && char !== '$' && char !== '`' ? '_' : char
+  }
+  return out
+}
+
+/** The statements of a command line: split at its separators where they are code, never in quotes. */
+function statements(text: string, modes: string, dialect: 'pwsh' | 'cmd'): string[] {
+  const parts: string[] = []
+  let start = 0
+  const cut = (at: number, width: number): void => {
+    parts.push(text.slice(start, at))
+    start = at + width
+  }
+  for (let at = 0; at < text.length; at += 1) {
+    if (modes[at] !== 'c') continue
+    const pair = text.slice(at, at + 2)
+    if (pair === '&&' || pair === '||' || (pair === '$(' && dialect === 'pwsh')) {
+      cut(at, 2)
+      at += 1
+    } else if (/[;|&\n(){}]/.test(text[at] as string) && !(dialect === 'cmd' && text[at] === ';')) cut(at, 1)
+  }
+  parts.push(text.slice(start))
+  return parts
+}
+
+/** A statement's words, split at spaces that are code: each as written, and without its quotes. */
+function wordsOf(text: string, dialect: 'pwsh' | 'cmd'): { readonly text: string; readonly word: string }[] {
+  const modes = readModes(text, dialect)
+  const found: { text: string; word: string }[] = []
+  let current = ''
+  let bare = ''
+  for (let at = 0; at <= text.length; at += 1) {
+    const char = text[at]
+    if (char === undefined || (modes[at] === 'c' && /\s/.test(char))) {
+      if (current !== '') found.push({ text: current, word: bare })
+      current = ''
+      bare = ''
+      continue
+    }
+    current += char
+    if (modes[at] !== 'd') bare += char
+  }
+  return found.filter(({ word }) => word !== '')
+}
+
+/**
+ * What follows a pipe that runs what it is given: cmd always; PowerShell without a script or command of its own (or with
+ * `-`); a POSIX shell without a command (or `-s`, `-`); an interpreter with no script, code or module to run, or `-`.
+ * `| python -m json.tool`, `| node script.js`, `| pwsh -File x.ps1` read what they are given as data.
+ */
+function runsWhatIsPiped(words: readonly string[]): boolean {
+  const [program, ...rest] = words
+  if (program === undefined) return false
+  const name = powershellName(program)
+  if (rest.includes('-')) return true
+  if (name === 'cmd') return true
+  if (POWERSHELL_SHELLS.test(name)) {
+    const command = rest.findIndex((word) => POWERSHELL_COMMAND_FLAG.test(word))
+    if (command !== -1) return rest[command + 1] === undefined || rest[command + 1] === '-'
+    if (rest.some((word) => POWERSHELL_FILE_FLAG.test(word) || ENCODED.test(word))) return false
+    return !rest.some((word) => !/^-/.test(word))
+  }
+  if (/^(bash|sh|zsh|dash|wsl)$/.test(name)) return rest.includes('-s') || !rest.some((word) => !/^-/.test(word))
+  if (/^(python[0-9.]*|py|node|ruby|perl|php)$/.test(name)) {
+    if (rest.some((word) => /^-(c|e|m|r|p)$/i.test(word) || /^--(eval|print)$/.test(word))) return false
+    return !rest.some((word) => !/^-/.test(word))
+  }
+  return false
+}
+
+/**
+ * Detect PowerShell dynamic dispatch forms in a command line's masked text (what is in quotes is blanked): call operator
+ * `&` (not `&&`) or dot-sourcing `.` with a variable/subexpression/splat/backtick target, Start-Process with anything
+ * worked out at run time in its line, reflective `.NET`/`$ExecutionContext`/`.Invoke(...)` execution, the types and
+ * objects that start processes, and commands piped into a shell or interpreter that runs them. Linear in the text:
+ * every pattern is bounded or anchored to one statement.
+ */
+function hasDynamicPowerShellDispatch(command: string, dialect: 'pwsh' | 'cmd' = 'pwsh'): boolean {
+  const modes = readModes(command, dialect)
+  const text = masked(command, modes)
+  const lower = text.toLowerCase()
   // Call operator `&` (never `&&`) followed by a subexpression, variable, splat, or interpolated/backtick-escaped token.
-  if (/(?<!&)&(?!&)\s*(?:\(|\$\(|\$|@|['"][^'"]*[$`]|[^\s;|&()'"]*[$`])/.test(command)) return true
+  if (/(?<!&)&(?!&)\s*(?:\(|\$\(|\$|@|['"][^'"]{0,1024}[$`]|[^\s;|&()'"]{0,1024}[$`])/.test(text)) return true
   // Dot-sourcing `.` at command position followed by a dynamic target.
-  if (/(?:^|[;|&({\n=])\s*\.\s+(?:\(|\$\(|\$|@|['"][^'"]*[$`]|[^\s;|&()'"]*[$`])/.test(command)) return true
-  // Start-Process (or aliases) with a dynamic -FilePath value or positional subexpression/variable/splat.
-  if (/\b(?:start-process|start|saps)\b[^\n;|&]*\s-(?:f|fi|fil|file|filep|filepa|filepat|filepath|path)\s+(?:\(|\$\(|\$|@|['"][^'"]*[$`]|[^\s;|&()'"]*[$`])/i.test(command)) return true
-  if (/\b(?:start-process|start|saps)\s+(?:\(|\$\(|\$|@|['"][^'"]*[$`]|[^\s;|&()'"]*[$`])/i.test(command)) return true
-  // Start-Process with an argument list it builds at run time: `-ArgumentList $a`, `(…)`, `@(…)`, anywhere in its line.
-  if (/(?:^|[;|&({\n=])\s*(?:start-process|start|saps)(?=\s)[^\n;|&]*?\s(?:\(|\$|@)/i.test(command)) return true
+  if (/(?:^|[;|&({\n=])\s*\.\s+(?:\(|\$\(|\$|@|['"][^'"]{0,1024}[$`]|[^\s;|&()'"]{0,1024}[$`])/.test(text)) return true
+  for (const segment of lower.split(/[;|&\n]/)) {
+    // Start-Process (start, saps) with anything worked out at run time in its line: a variable, a subexpression, a
+    // splat, a backtick (`-FilePath $exe`, `-ArgumentList (…)`, `Start-Process @params`).
+    const started = /^[\s({]*(?:\$[\w:]+\s*=\s*)?(?:start-process|start|saps)\s/.exec(segment)
+    if (started !== null && /[($@`]/.test(segment.slice(started[0].length))) return true
+    // New-Object of a process, WMI, COM shell, activator or task scheduler type.
+    const made = segment.indexOf('new-object')
+    if (made !== -1 && /-com|process|wmi|managementclass|shell|activator|schedul/.test(segment.slice(made))) return true
+  }
   // Reflective process/scriptblock creation and execution: a static `::Start(` or `::Create(`, and a method on any
   // object that starts or runs something (`$p.Start()` on a Diagnostics.Process, `([wmiclass]'Win32_Process').Create(…)`,
   // a COM shell's `.Run(`, `.ShellExecute(`, `.Exec(`).
-  if (/::\s*(?:start|create)\s*\(/i.test(command)) return true
-  if (/\.\s*(?:start|create|run|shellexecute|exec|execute)\s*\(/i.test(command)) return true
-  if (/\$executioncontext\b|\.invoke(?:script|command|withcontext)?\s*\(/i.test(command)) return true
-  // The types and objects that start processes, whatever is then done with them.
-  if (/\[\s*(?:system\.)?diagnostics\.process(?:startinfo)?\s*\]|processstartinfo|\[\s*wmi(?:class|searcher)?\s*\]|\bwin32_process\b|\[\s*(?:system\.)?activator\s*\]|\bwscript\.shell\b|\bshell\.application\b|\bschedule\.service\b/i.test(command)) return true
-  if (/\bnew-object\b[^\n;|]*(?:-com|process|wmi|management|shell|activator|schedul)/i.test(command)) return true
-  // cmd's own run-time changes anywhere on a line that starts cmd (the parts are split before cmd's are read):
-  // delayed expansion (`/v`), variables, and `^` escapes.
-  if (/\bcmd(?:\.exe)?['"]?\s[^\n]*?(?:\/v\b|%[^%\s]+%|![^!\s]+!|\^)/i.test(command)) return true
+  if (/::\s*(?:start|create)\s*\(/.test(lower)) return true
+  if (/\.\s*(?:start|create|run|shellexecute|exec|execute)\s*\(/.test(lower)) return true
+  if (/\$executioncontext\b|\.invoke(?:script|command|withcontext)?\s*\(/.test(lower)) return true
+  // The types that start processes, as types (`[Diagnostics.Process]`, `[wmiclass]`), and COM shells by name.
+  if (/\[\s*(?:system\.)?diagnostics\.process(?:startinfo)?\s*\]|\[\s*wmi(?:class|searcher)?\s*\]|\[\s*(?:system\.)?activator\s*\]|\bwscript\.shell\b|\bshell\.application\b|\bschedule\.service\b/.test(lower)) return true
   // Commands piped into a shell or an interpreter, which reads them as its own.
-  if (PIPED_INTO_SHELL.test(command)) return true
+  let offset = 0
+  for (const [index, segment] of text.split(/(?<!\|)\|(?!\|)/).entries()) {
+    const from = offset
+    offset += segment.length + 1
+    if (index === 0) continue
+    const end = segment.search(/[;&|\n)}]/)
+    const piped = command.slice(from, end === -1 ? from + segment.length : from + end)
+    if (runsWhatIsPiped(wordsOf(piped.trim().replace(/^&\s*/, ''), dialect).map(({ word }) => word))) return true
+  }
   return false
 }
 
@@ -291,7 +454,7 @@ function powershellProgramsOf(command: string, depth: number): string[] {
  */
 function powershellRuns(command: string, depth: number, into: PowerShellRuns = { names: [], written: [], unresolved: false }, dialect: 'pwsh' | 'cmd' = 'pwsh'): PowerShellRuns {
   const { names, written } = into
-  if (hasDynamicPowerShellDispatch(command)) into.unresolved = true
+  if (hasDynamicPowerShellDispatch(command, dialect)) into.unresolved = true
   if (dialect === 'cmd' && /\^|%[^%\s]+%|![^!\s]+!/.test(command)) into.unresolved = true
   const add = (program: string): string => {
     const name = powershellName(program)
@@ -309,22 +472,31 @@ function powershellRuns(command: string, depth: number, into: PowerShellRuns = {
       if (first !== undefined && first !== '') add(first)
     }
   }
-  // PowerShell's separators: ; | && || newlines, script blocks and subexpressions; `&` is its call operator.
-  for (const part of command.split(/&&|\|\||[;|&\n(){}]|\$\(/)) {
+  // PowerShell's separators: ; | && || newlines, script blocks and subexpressions (`$(…)` in "…" too), where they are
+  // code; `&` is its call operator. cmd's: & && | || newlines and parentheses. Never in quotes.
+  for (const part of statements(command, readModes(command, dialect), dialect)) {
     // Each word, and the word as written (with its quotes: cmd's `start "title"`).
-    const raw = part
-      .trim()
-      // An assignment's `=`, spaced or not (`$x=npm`, `$x = npm`), stands apart.
-      .replace(/^(\$[A-Za-z_][A-Za-z0-9_:]*)\s*=\s*/, '$1 = ')
-      .split(/\s+/)
-      .map((text) => ({ text, word: text.replace(/^['"]+|['"]+$/g, '') }))
-      .filter(({ word }) => word !== '')
+    const raw = wordsOf(
+      part
+        .trim()
+        // An assignment's `=`, spaced or not (`$x=npm`, `$x = npm`), stands apart.
+        .replace(/^(\$[A-Za-z_][A-Za-z0-9_:]*)\s*=\s*/, '$1 = '),
+      dialect,
+    )
     const words = raw.map(({ word }) => word)
     let index = 0
     while (index < words.length) {
       const word = (words[index] ?? '').toLowerCase()
       if (POWERSHELL_PREFIXES.has(word) || (dialect === 'cmd' && word === 'call')) {
         index += 1
+        // cmd's if: `if [/i] [not] exist|defined|errorlevel X …`, `if a==b …`, `if a equ b …`: past its condition.
+        if (dialect === 'cmd' && word === 'if') {
+          while (/^(\/i|not)$/i.test(words[index] ?? '')) index += 1
+          const condition = (words[index] ?? '').toLowerCase()
+          if (/^(exist|defined|errorlevel|cmdextversion)$/.test(condition)) index += 2
+          else if (/^(==|equ|neq|lss|leq|gtr|geq)$/i.test(words[index + 1] ?? '')) index += 3
+          else if (condition.includes('==')) index += 1
+        }
         continue
       }
       // An assignment's left side (`$x = …`): what follows is the program.
@@ -351,7 +523,7 @@ function powershellRuns(command: string, depth: number, into: PowerShellRuns = {
       let at = 0
       while (at < rest.length && /^\//.test(rest[at] ?? '')) at += /^\/(d|node|affinity)$/i.test(rest[at] ?? '') ? 2 : 1
       const first = raw[index + 1 + at]
-      if (first === undefined || /^["']/.test(first.text)) into.unresolved = true
+      if (first === undefined || /^"/.test(first.text)) into.unresolved = true
       else handOn(rest.slice(at).join(' '), 'cmd')
     } else if (POWERSHELL_START.test(name)) {
       // Start-Process: its -FilePath (or first positional word, past its own options and their values), started with
@@ -382,7 +554,8 @@ function powershellRuns(command: string, depth: number, into: PowerShellRuns = {
           .replace(/['",]/g, ' ')
           .trim()
         if (args === '') add(started)
-        else handOn(`${started} ${args}`)
+        // A program path with spaces stays one word (`"C:\Program Files\nodejs\npm.cmd"`).
+        else handOn(`${/\s/.test(started) ? `"${started}"` : started} ${args}`)
       }
     }
     if (depth >= 3) continue
@@ -402,15 +575,29 @@ function powershellRuns(command: string, depth: number, into: PowerShellRuns = {
       }
     }
     if (name === 'cmd') {
-      // `/c`, `/k` or `/r`, also written against what follows (`/c"npm install"`).
-      const flag = rest.findIndex((word) => /^\/[ckr]/i.test(word))
+      // Its switches, each `/x` (also run together: `/s/c`); `/c`, `/k` or `/r` takes the rest of the line, also written
+      // against it (`/c"npm install"`). Delayed expansion (`/v`) changes the line at run time.
+      let flag = -1
+      let glued = ''
+      for (let at = 0; at < rest.length && flag === -1; at += 1) {
+        // (Start-Process's own options may come first in a line handed on from it: passed over.)
+        const text = raw[index + 1 + at]?.text ?? ''
+        if (!text.startsWith('/')) continue
+        const switches = text.split('/').slice(1)
+        const taking = switches.findIndex((one) => /^[ckr]/i.test(one))
+        if (switches.slice(0, taking === -1 ? undefined : taking).some((one) => /^v(:on)?$/i.test(one))) into.unresolved = true
+        if (taking !== -1) {
+          flag = at
+          glued = switches.slice(taking).join('/').slice(1)
+        }
+      }
       if (flag !== -1) {
-        const glued = (rest[flag] ?? '').slice(2).replace(/^['"]+/, '')
-        const inner = [...(glued === '' ? [] : [glued]), ...rest.slice(flag + 1)]
-        if (inner.length === 0 || inner.some((word) => isDynamicPowerShellWord(word) || /%[^%\s]+%/.test(word))) into.unresolved = true
-        // Handed on as written, quotes kept: cmd's `start "title"` is told by them.
-        const gluedText = (raw[index + 1 + flag]?.text ?? '').slice(2)
-        const innerText = [gluedText, ...raw.slice(index + 2 + flag).map(({ text }) => text)].join(' ')
+        const after = raw.slice(index + 2 + flag).map(({ text }) => text)
+        // Handed on as written, quotes kept (cmd's `start "title"` is told by them), but for one pair around the whole
+        // line, which cmd takes off (`cmd /c "cd sub && npm i"`).
+        let innerText = [glued, ...after].join(' ').trim()
+        if (/^".*"$/s.test(innerText) && innerText.length > 1) innerText = innerText.slice(1, -1)
+        if (innerText === '' || isDynamicPowerShellWord(innerText) || /%[^%\s]+%/.test(innerText)) into.unresolved = true
         powershellRuns(innerText, depth + 1, into, 'cmd')
       }
     }
@@ -460,6 +647,8 @@ const RULES_ANY_CASE: readonly Rule[] = RULES.map((rule) => ({ programs: new Reg
  * @param shell - the shell the command is for.
  */
 export function changedFilesItRuns(command: string, changed: Iterable<string>, shell: CommandShell = 'bash'): string[] {
+  // A command line too long to read here (it is read on the extension's own thread): every changed file.
+  if (command.length > MAX_COMMAND_READ) return [...new Set(changed)].sort()
   if (shell === 'pwsh') return powershellFilesItRuns(command, changed)
   const programs = programsOf(command)
   const found = new Set<string>()
