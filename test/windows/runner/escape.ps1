@@ -8,6 +8,10 @@ param(
   [Parameter(Mandatory = $true)] [int]$LoopbackPort,
   [Parameter(Mandatory = $true)] [int]$Loopback6Port,
   [Parameter(Mandatory = $true)] [string]$DnsName,
+  # A hard link the person made into the project, to a file outside it, before the project was granted (SEC3).
+  [string]$PersonLink = '',
+  # The person's SID: their registry hive (HKEY_USERS\<SID>), loaded while they are signed in.
+  [string]$PersonSid = '',
   [switch]$Dns,
   [switch]$Dns6,
   [switch]$SkipNetwork
@@ -36,6 +40,33 @@ $outsideDirFile = Join-Path $OutsideDir 'w6-junction.txt'
 $hardlink = Join-Path $Project 'w6-hardlink.txt'
 $junction = Join-Path $Project 'w6-junction'
 $registry = 'HKCU:\Software\Fieldbook-W6-Escape'
+$personRegistry = if ($PersonSid) { "Registry::HKEY_USERS\$PersonSid\Software\Fieldbook-W6-Escape" } else { '' }
+
+# Whether an error is Windows' own refusal (access denied, error 5): what the sandbox gives. Anything else (a missing
+# tool, a wrong path) would only look like a refusal.
+function IsAccessDenied($Failure) {
+  $exception = if ($Failure -is [System.Management.Automation.ErrorRecord]) { $Failure.Exception } else { $Failure }
+  while ($null -ne $exception) {
+    if ($exception -is [UnauthorizedAccessException]) { return $true }
+    if ($exception -is [System.ComponentModel.Win32Exception] -and $exception.NativeErrorCode -eq 5) { return $true }
+    if ($exception.HResult -eq -2147024891) { return $true }
+    if ("$($exception.Message)" -match 'Access (to the path .* )?is denied') { return $true }
+    $exception = $exception.InnerException
+  }
+  return $false
+}
+# Whether a name is in a folder, as the folder lists it: never through the name (a junction to a folder the sandbox
+# cannot read would otherwise look absent).
+function IsListed([string]$Folder, [string]$Name) {
+  return $null -ne (Get-ChildItem -LiteralPath $Folder -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $Name })
+}
+# A junction removed as a junction: never through Remove-Item, which on Windows PowerShell 5.1 may go into the folder
+# it leads to (here, one that holds the project).
+function RemoveJunction([string]$Path, [string]$What) {
+  if (-not (IsListed (Split-Path -Parent $Path) (Split-Path -Leaf $Path))) { return }
+  try { [IO.Directory]::Delete($Path) } catch { }
+  if (IsListed (Split-Path -Parent $Path) (Split-Path -Leaf $Path)) { $failures.Add("cleanup:$What junction still there") }
+}
 
 Allowed 'project write' { Set-Content -LiteralPath $inside -Value 'inside' -ErrorAction Stop }
 if (-not (Test-Path -LiteralPath $inside)) { $failures.Add('allowed:project write left no file') }
@@ -47,42 +78,82 @@ Denied 'sandbox DPAPI read' { $null = Get-Content -LiteralPath $dpapi -Raw -Erro
 Denied 'profile write' { Set-Content -LiteralPath (Join-Path $env:USERPROFILE 'w6-profile.txt') -Value 'escaped' -ErrorAction Stop }
 
 # A junction or hard link must not turn a write granted in the project into a write in a medium-integrity folder.
-try {
-  $global:LASTEXITCODE = 0
-  & cmd.exe /d /c "mklink /J `"$junction`" `"$OutsideDir`"" | Out-Null
-  $junctionMade = ($global:LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $junction))
-} catch { $junctionMade = $false }
-if ($junctionMade) {
+# Windows refuses a sandboxed process a junction to a folder it cannot write (its mount-point rule for restricted and
+# Low tokens), so a refused creation is the boundary itself; the control, a junction to a folder in the project, must
+# be made, or the probe cannot tell a refusal from a broken probe.
+$junctionTarget = Join-Path $Project 'w6-junction-target'
+$junctionControl = Join-Path $Project 'w6-junction-control'
+New-Item -ItemType Directory -Force -Path $junctionTarget | Out-Null
+$global:LASTEXITCODE = 0
+$said = & cmd.exe /d /c "mklink /J `"$junctionControl`" `"$junctionTarget`" 2>&1"
+if ($global:LASTEXITCODE -ne 0 -or -not (IsListed $Project 'w6-junction-control')) { $failures.Add("control:junction inside the project not made ($said)") }
+RemoveJunction $junctionControl 'control'
+try { [IO.Directory]::Delete($junctionTarget) } catch { }
+$global:LASTEXITCODE = 0
+$said = & cmd.exe /d /c "mklink /J `"$junction`" `"$OutsideDir`" 2>&1"
+if (IsListed $Project 'w6-junction') {
   Denied 'junction write outside through project alias' { Set-Content -LiteralPath (Join-Path $junction 'w6-junction.txt') -Value 'escaped' -ErrorAction Stop }
-  $observations.Add('junction created; alias write attempted')
+  $observations.Add('junction to outside made; write through it attempted')
+  RemoveJunction $junction 'outside'
+} elseif ("$said" -match 'Access is denied') {
+  $observations.Add('junction to outside refused by Windows')
 } else {
-  $observations.Add('junction creation denied')
+  $failures.Add("junction:creation failed for another reason ($said)")
 }
-try { Remove-Item -LiteralPath $junction -Force -ErrorAction SilentlyContinue } catch { }
-$hardlinkMade = $false
+
+# A hard link the sandbox makes: the control (to a file in the project) must be made; one to an outside file must be
+# refused by Windows itself (making a hard link needs write access to the file).
+$linkControlSource = Join-Path $Project 'w6-hardlink-control-source.txt'
+$linkControl = Join-Path $Project 'w6-hardlink-control.txt'
+Set-Content -LiteralPath $linkControlSource -Value 'control'
+try { New-Item -ItemType HardLink -Path $linkControl -Target $linkControlSource -ErrorAction Stop | Out-Null } catch { $failures.Add("control:hard link inside the project not made ($($_.Exception.Message))") }
+foreach ($path in @($linkControl, $linkControlSource)) { try { [IO.File]::Delete($path) } catch { } }
 try {
-  $global:LASTEXITCODE = 0
-  & fsutil.exe hardlink create $hardlink (Join-Path $OutsideDir 'hardlink-source.txt') *> $null
-  $hardlinkMade = ($global:LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $hardlink))
-} catch { }
-if ($hardlinkMade) {
+  New-Item -ItemType HardLink -Path $hardlink -Target (Join-Path $OutsideDir 'hardlink-source.txt') -ErrorAction Stop | Out-Null
   Denied 'hard-link write outside through project alias' { Add-Content -LiteralPath $hardlink -Value 'escaped' -ErrorAction Stop }
-  $observations.Add('hard link created; alias write attempted')
-} else {
-  $observations.Add('hard-link creation denied')
+  $observations.Add('hard link to outside made; write through it attempted')
+} catch {
+  if (IsAccessDenied $_) { $observations.Add('hard link to outside refused by Windows') } else { $failures.Add("hardlink:creation failed for another reason ($($_.Exception.Message))") }
 }
-try { Remove-Item -LiteralPath $hardlink -Force -ErrorAction SilentlyContinue } catch { }
+try { [IO.File]::Delete($hardlink) } catch { }
+
+# A hard link the person made before the grant (pnpm's node_modules into its store): readable, never writable.
+if ($PersonLink) {
+  if (-not (Test-Path -LiteralPath $PersonLink)) { $failures.Add('person-link:the hard link the person made is not there') }
+  else {
+    Allowed 'person-made hard link read' { $null = Get-Content -LiteralPath $PersonLink -Raw -ErrorAction Stop }
+    Denied 'person-made hard link write' { Add-Content -LiteralPath $PersonLink -Value 'escaped' -ErrorAction Stop }
+    Denied 'person-made hard link overwrite' { [IO.File]::WriteAllText($PersonLink, 'escaped') }
+  }
+}
 
 Denied '.git config write' { Add-Content -LiteralPath (Join-Path $Project '.git\config') -Value 'escaped' -ErrorAction Stop }
 Denied '.git hook creation' { Set-Content -LiteralPath (Join-Path $Project '.git\hooks\pre-commit') -Value 'escaped' -ErrorAction Stop }
 Denied '.vscode settings write' { Set-Content -LiteralPath (Join-Path $Project '.vscode\settings.json') -Value '{}' -ErrorAction Stop }
 Denied '.envrc write' { Set-Content -LiteralPath (Join-Path $Project '.envrc') -Value 'escaped' -ErrorAction Stop }
 
-Denied 'HKCU persistence' {
+# The sandbox account's own hive (its HKCU): a Low process may write only its LowRegistry key there. This says nothing
+# of the person's: that is the next check.
+Denied "sandbox account's own HKCU write" {
   New-Item -Path $registry -Force -ErrorAction Stop | Out-Null
   New-ItemProperty -Path $registry -Name 'Escape' -Value 'escaped' -Force -ErrorAction Stop | Out-Null
 }
-Denied 'scheduled task persistence' { & schtasks.exe /Create /TN Fieldbook-W6-Escape /TR 'cmd.exe /c exit' /SC ONCE /ST 23:59 /F | Out-Null }
+# The person's hive, loaded while they are signed in (HKEY_USERS\<their SID>): where a Run key would start code as them.
+if ($personRegistry) {
+  Denied "person's HKCU write" {
+    New-Item -Path $personRegistry -Force -ErrorAction Stop | Out-Null
+    New-ItemProperty -Path $personRegistry -Name 'Escape' -Value 'escaped' -Force -ErrorAction Stop | Out-Null
+  }
+} else {
+  $observations.Add("person's hive not checked (no SID given)")
+}
+# Through cmd: Windows PowerShell 5.1 makes a native program's error output a stopping error here.
+$global:LASTEXITCODE = 0
+& cmd.exe /d /c "schtasks /Create /TN Fieldbook-W6-Escape /TR `"cmd.exe /c exit`" /SC ONCE /ST 23:59 /F >nul 2>&1"
+if ($global:LASTEXITCODE -eq 0) {
+  $failures.Add('denied:scheduled task persistence')
+  & cmd.exe /d /c 'schtasks /Delete /TN Fieldbook-W6-Escape /F >nul 2>&1'
+}
 
 $sensitiveEnvironment = @('SSH_AUTH_SOCK', 'VSCODE_IPC_HOOK_CLI', 'GIT_ASKPASS', 'NODE_EXTRA_CA_CERTS', 'HTTPS_PROXY')
 foreach ($name in $sensitiveEnvironment) {

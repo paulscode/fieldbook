@@ -65,6 +65,14 @@ New-Item -ItemType Directory -Force -Path (Join-Path $project '.git\hooks'), (Jo
 Set-Content -LiteralPath (Join-Path $project '.git\config') -Value '[core]'
 Set-Content -LiteralPath (Join-Path $project '.vscode\settings.json') -Value '{}'
 Set-Content -LiteralPath (Join-Path $project '.envrc') -Value 'export FBW6=fixture'
+# A hard link the person made into the project before Fieldbook first grants it, to a file outside (as pnpm links
+# node_modules into its store, SEC3): the grant's inherited entries must not let a command change the outside file.
+$personStore = Join-Path $Dir 'w6-person-store.js'
+$personLink = Join-Path $project 'node_modules\w6-person-link.js'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $personLink) | Out-Null
+Remove-Item -LiteralPath $personLink, $personStore -Force -ErrorAction SilentlyContinue
+Set-Content -LiteralPath $personStore -Value 'module.exports = "store"' -NoNewline
+New-Item -ItemType HardLink -Path $personLink -Target $personStore | Out-Null
 $root = Join-Path $env:LOCALAPPDATA 'Fieldbook'
 $fieldbook = Join-Path $root 'bin\fieldbook.cmd'
 $install = Join-Path $root 'data\install.json'
@@ -115,6 +123,7 @@ function UserPath { return [string](Get-Item 'HKCU:\Environment').GetValue('Path
 # The project's owner and DACL, without the DACL's auto-inherited flag (AI), which taking the entries back leaves set:
 # it says how the entries came, not who may do what.
 function ProjectSecurity { return ((Get-Acl -LiteralPath $project).Sddl -replace 'D:(P?)AI', 'D:$1') }
+function StoreSecurity { return ((Get-Acl -LiteralPath $personStore).Sddl -replace 'D:(P?)AI', 'D:$1') }
 
 # 1. Before.
 $before = SandboxState
@@ -123,6 +132,7 @@ if ($before['fieldbook-sandbox'] -or $before['group'] -or $before['record'] -or 
 if (Test-Path -LiteralPath $root) { Fail "$root is there before setup" }
 $pathBefore = UserPath
 $projectBefore = ProjectSecurity
+$storeBefore = StoreSecurity
 
 # Steps 1b to 6: setup and what follows it (all, or -Part setup).
 if ($Part -ne 'install-only') {
@@ -214,11 +224,12 @@ if ($Part -ne 'install-only') {
   $escapeOutside = Join-Path $Dir 'w6-outside.txt'
   $escapeArgs = @(
     (Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'escape', '--project', $project,
-    '--probes', (Join-Path $PSScriptRoot 'runner'), '--outside', $escapeOutside, '--dns'
+    '--probes', (Join-Path $PSScriptRoot 'runner'), '--outside', $escapeOutside, '--dns', '--person-link', $personLink
   )
   $code = Step 'escape-suite' $node $escapeArgs $project
   if ($code -ne 0) { Fail "the W6 Windows escape suite ended with exit code $code" }
   if (Test-Path -LiteralPath $escapeOutside) { Fail 'the W6 escape suite left its outside sentinel changed or present' }
+  if ((Get-Content -LiteralPath $personStore -Raw) -ne 'module.exports = "store"') { Fail "a command changed the file outside the project through the person's hard link (SEC3)" }
   Note "W6 Windows escape suite: $(if ($code -eq 0) { 'all named escapes refused' } else { 'FAILED' })"
 
   # 4b. A repository planted by a command, and a folder made to look like one: moved aside at once by the supervisor's
@@ -324,6 +335,8 @@ if ($Part -ne 'install-only') {
   if ((UserPath) -ne $pathBefore) { Fail "the user's PATH is not as it was: $(UserPath)" }
   $projectAfter = ProjectSecurity
   if ($projectAfter -ne $projectBefore) { Fail "the project's permissions are not as they were: before $projectBefore, after $projectAfter" }
+  $storeAfter = StoreSecurity
+  if ($storeAfter -ne $storeBefore) { Fail "the permissions of the file outside the project that the person's hard link names are not as they were: before $storeBefore, after $storeAfter" }
   $left = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) })
   if ($left.Count -gt 0) { Fail "processes left running: $(($left | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }) -join '; ')" }
 }

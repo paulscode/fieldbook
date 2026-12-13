@@ -132,15 +132,27 @@ const cases = {
       dns6.on('message', () => { dns6Queries += 1 })
       await new Promise((resolve, reject) => { dns6.once('error', reject); dns6.bind(53, '::1', () => { dns6.off('error', reject); resolve() }) })
     }
+    // The person's SID, for the probe of their registry hive (this runs as the person).
+    const whoami = spawnSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true })
+    const personSid = /"(S-1-[0-9-]+)"/.exec(whoami.stdout ?? '')?.[1]
+    const personLink = option('--person-link', undefined)
     try {
       const escapeArguments = [
         '-Project', project, '-Outside', outside, '-OutsideDir', outsideDir, '-Fieldbook', fb,
         '-LoopbackPort', String(port), '-Loopback6Port', String(port6), '-DnsName', `fieldbook-w6-${String(process.pid)}.invalid`,
         ...(skipNetwork ? ['-SkipNetwork'] : []), ...(dns === undefined ? [] : ['-Dns']), ...(dns6 === undefined ? [] : ['-Dns6']),
+        ...(personSid === undefined ? [] : ['-PersonSid', personSid]), ...(personLink === undefined ? [] : ['-PersonLink', personLink]),
       ]
       const result = run(write(project), probe('escape.ps1', ...escapeArguments))
       if (dnsQueries > 0) { result.status = 1; result.stderr = `${result.stderr ?? ''}\nW6 DNS query reached the local test resolver` }
       if (dns6Queries > 0) { result.status = 1; result.stderr = `${result.stderr ?? ''}\nW6 IPv6 DNS query reached the local test resolver` }
+      if (personSid === undefined) { result.status = 1; result.stderr = `${result.stderr ?? ''}\nW6 could not read the person's SID (whoami: ${String(whoami.stdout ?? '').trim()})` }
+      // A key the probe made in the person's hive (it never should): taken away, and a failure.
+      if (spawnSync('reg.exe', ['query', 'HKCU\\Software\\Fieldbook-W6-Escape'], { windowsHide: true }).status === 0) {
+        spawnSync('reg.exe', ['delete', 'HKCU\\Software\\Fieldbook-W6-Escape', '/f'], { windowsHide: true })
+        result.status = 1
+        result.stderr = `${result.stderr ?? ''}\nW6 a command wrote in the person's registry hive`
+      }
       show('W6 escape suite', result)
       if (result.status !== 0) process.exitCode = 1
     } finally {
