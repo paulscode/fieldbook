@@ -24,6 +24,40 @@ describe('which files a command runs, of those this session changed', () => {
     expect(changedFilesItRuns('pytest -q', ['tests/test_api.py', 'conftest.py', 'api.py'])).toEqual(['conftest.py', 'tests/test_api.py'])
   })
 
+  it('names what build tools run from the project: .NET, MSBuild, NuGet, vcpkg and the other common runners', () => {
+    const dotnet = ['App/App.csproj', 'App.sln', 'Directory.Build.props', 'Directory.Build.targets', 'global.json', 'NuGet.Config', 'build/custom.targets', 'App/Program.cs', 'README.md']
+    const built = ['App.sln', 'App/App.csproj', 'Directory.Build.props', 'Directory.Build.targets', 'NuGet.Config', 'build/custom.targets', 'global.json']
+    for (const command of ['dotnet build', 'dotnet run --project App', 'dotnet restore', 'dotnet pack', 'dotnet publish -c Release', 'msbuild App.sln', 'nuget restore']) {
+      expect(changedFilesItRuns(command, dotnet), command).toEqual(built)
+    }
+    expect(changedFilesItRuns('dotnet test', ['App.Tests/CalcTests.cs', 'App/Calc.cs', 'App.Tests/App.Tests.csproj'])).toEqual(['App.Tests/App.Tests.csproj', 'App.Tests/CalcTests.cs'])
+    // On Windows, by PowerShell's names (MSBuild.exe, dotnet.exe) and without case.
+    expect(changedFilesItRuns('& C:\\BuildTools\\MSBuild.exe /restore', ['app.vcxproj', 'main.cpp'], 'pwsh')).toEqual(['app.vcxproj'])
+    expect(changedFilesItRuns('dotnet.exe build', ['APP.CSPROJ', 'nuget.config'], 'pwsh')).toEqual(['APP.CSPROJ', 'nuget.config'])
+    expect(changedFilesItRuns('vcpkg install', ['vcpkg.json', 'ports/zlib/portfile.cmake', 'triplets/x64.cmake', 'src/a.c'])).toEqual(['ports/zlib/portfile.cmake', 'triplets/x64.cmake', 'vcpkg.json'])
+    for (const [command, changed, runs] of [
+      ['deno task build', ['deno.json', 'package.json', 'main.ts'], ['deno.json', 'package.json']],
+      ['deno test', ['tests/a.test.ts', 'main.ts'], ['tests/a.test.ts']],
+      ['composer install', ['composer.json', 'src/A.php'], ['composer.json']],
+      ['phpunit', ['tests/ATest.php', 'phpunit.xml', 'src/A.php'], ['phpunit.xml', 'tests/ATest.php']],
+      ['mix test', ['mix.exs', 'config/config.exs', 'test/a_test.exs', 'lib/a.ex'], ['config/config.exs', 'mix.exs', 'test/a_test.exs']],
+      ['sbt compile', ['build.sbt', 'project/plugins.sbt', 'project/Deps.scala', 'src/main/scala/A.scala'], ['build.sbt', 'project/Deps.scala', 'project/plugins.sbt']],
+      ['swift build', ['Package.swift', 'Plugins/Gen/plugin.swift', 'Sources/A/a.swift'], ['Package.swift', 'Plugins/Gen/plugin.swift']],
+      ['xcodebuild -scheme App', ['App.xcodeproj/project.pbxproj', 'Config.xcconfig', 'App/a.swift'], ['App.xcodeproj/project.pbxproj', 'Config.xcconfig']],
+      ['bazel build //...', ['BUILD.bazel', 'MODULE.bazel', 'tools/defs.bzl', '.bazelrc', 'src/a.cc'], ['.bazelrc', 'BUILD.bazel', 'MODULE.bazel', 'tools/defs.bzl']],
+      ['meson setup build', ['meson.build', 'src/a.c'], ['meson.build']],
+      ['ant jar', ['build.xml', 'src/A.java'], ['build.xml']],
+      ['lein test', ['project.clj', 'src/a.clj'], ['project.clj']],
+      ['stack build', ['package.yaml', 'stack.yaml', 'Setup.hs', 'src/A.hs'], ['Setup.hs', 'package.yaml', 'stack.yaml']],
+      ['rebar3 compile', ['rebar.config', 'src/a.erl'], ['rebar.config']],
+      ['task build', ['Taskfile.yml', 'main.go'], ['Taskfile.yml']],
+      ['turbo run build', ['turbo.json', 'package.json', 'apps/web/package.json', 'apps/web/a.ts'], ['apps/web/package.json', 'package.json', 'turbo.json']],
+      ['bundle install', ['Gemfile', 'mygem.gemspec', 'lib/a.rb'], ['Gemfile', 'mygem.gemspec']],
+    ] as const) {
+      expect(changedFilesItRuns(command, changed), command).toEqual(runs)
+    }
+  })
+
   it('names what git runs: hooks, its configuration, and the hook managers with theirs', () => {
     const changed = ['.git/hooks/pre-commit', '.git/config', '.husky/pre-commit', '.pre-commit-config.yaml', 'lefthook.yml', '.lintstagedrc.json', '.gitattributes', 'package.json', 'src/a.ts']
     const run = ['.git/config', '.git/hooks/pre-commit', '.gitattributes', '.husky/pre-commit', '.lintstagedrc.json', '.pre-commit-config.yaml', 'lefthook.yml', 'package.json']
@@ -165,14 +199,94 @@ describe('the changed files a PowerShell command runs (Windows, the pwsh tool)',
     expect(changedFilesItRuns('pwsh -File .\\scripts\\build.ps1', ['scripts/build.ps1', 'package.json'], 'pwsh')).toEqual(['scripts/build.ps1'])
   })
 
-  it.fails('F-APP-1: command shells launched indirectly by Start-Process and Process.Start still evade the warning', () => {
+  it('reads the command line a shell started by Start-Process is given, and names what it runs (F-APP-1)', () => {
+    const changed = ['package.json', 'src/app.ts', 'x.ps1', 'Makefile']
+    for (const [command, runs] of [
+      ['Start-Process cmd.exe -ArgumentList "/c npm install"', ['package.json']],
+      ["Start-Process cmd -ArgumentList '/c','npm install' -Wait", ['package.json']],
+      ['Start-Process cmd "/c npm install"', ['package.json']],
+      ["Start-Process -FilePath C:\\Windows\\System32\\cmd.exe -ArgumentList '/s /c npm install' -NoNewWindow", ['package.json']],
+      ["Start-Process -WorkingDirectory C:\\app cmd.exe -ArgumentList '/c make'", ['Makefile']],
+      ["Start-Process pwsh -ArgumentList '-File','x.ps1'", ['x.ps1']],
+      ["Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'npm install'", ['package.json']],
+      ["saps wsl -ArgumentList 'npm install'", ['package.json']],
+      ["Start-Process bash -ArgumentList '-c','make all'", ['Makefile']],
+      ['& cmd /c npm install', ['package.json']],
+      ['cmd /c start npm install', ['package.json']],
+      ['cmd /c start "" npm install', ['package.json']],
+      ['cmd /c start /b /wait npm install', ['package.json']],
+      ['cmd /c call npm install', ['package.json']],
+      ['cmd /s /c"npm install"', ['package.json']],
+      ['cmd /c cmd /c npm install', ['package.json']],
+      ['wsl npm install', ['package.json']],
+      ['wsl -d Ubuntu -e make', ['Makefile']],
+      ['wsl --cd /src -- npm install', ['package.json']],
+      ['bash -c "npm install"', ['package.json']],
+    ] as const) {
+      expect(changedFilesItRuns(command, changed, 'pwsh'), command).toEqual(runs)
+    }
+  })
+
+  it('names every changed file where a process is started in a way its command line cannot be read (F-APP-1)', () => {
     const changed = ['package.json', 'src/app.ts']
     for (const command of [
-      'Start-Process cmd.exe -ArgumentList "/c npm install"',
+      // Review 2's reproductions.
       '$p = New-Object Diagnostics.Process; $p.StartInfo.FileName = "cmd.exe"; $p.StartInfo.Arguments = "/c npm install"; $p.Start()',
+      // Process objects and their start information, whatever is done with them.
+      "$p = [System.Diagnostics.Process]::new(); $p.StartInfo.FileName = 'npm'; $null = $p.Start()",
+      '$i = New-Object System.Diagnostics.ProcessStartInfo npm',
+      "$si = [Diagnostics.ProcessStartInfo]'npm'",
+      '$x.Start()',
+      // Start-Process with arguments built at run time.
+      'Start-Process cmd -ArgumentList $a',
+      'Start-Process cmd -ArgumentList ("/c", "npm install")',
+      "Start-Process cmd -ArgumentList @('/c', 'npm install')",
+      'Start-Process cmd "/c $cmd"',
+      // cmd's start with a title (or a quoted program), and cmd's own run-time changes.
+      'cmd /c start "build" npm install',
+      'cmd /c start /b "C:\\Program Files\\nodejs\\npm.cmd" install',
+      'cmd /c n^pm install',
+      // PowerShell splats @npm before cmd sees it.
+      'cmd /c @npm install',
+      'cmd /v:on /c "set x=npm&& !x! install"',
+      // WMI, CIM, scheduled tasks, COM shells.
+      'Invoke-WmiMethod -Class Win32_Process -Name Create -ArgumentList "cmd /c npm install"',
+      "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='npm install'}",
+      "([wmiclass]'Win32_Process').Create('npm install')",
+      'wmic process call create "npm install"',
+      'schtasks /create /tn x /tr "npm install" /sc once /st 00:00',
+      "Register-ScheduledTask -TaskName x -Action (New-ScheduledTaskAction -Execute 'npm' -Argument install)",
+      "$a = New-ScheduledTaskAction -Execute npm",
+      "(New-Object -ComObject WScript.Shell).Run('npm install')",
+      "(New-Object -ComObject Shell.Application).ShellExecute('npm', 'install')",
+      "Add-Type -TypeDefinition $src; [Runner]::Go()",
+      "Register-ObjectEvent $timer Elapsed -Action { npm install }",
+      // Terminals and launchers that take a command line of their own.
+      'wt -w 0 nt cmd /c npm install',
+      'conhost.exe cmd /c npm install',
+      'runas /user:me "npm install"',
+      'forfiles /m *.json /c "cmd /c npm install"',
+      'explorer.exe run.bat',
+      // Commands piped into a shell or an interpreter.
+      "'npm install' | cmd",
+      'Get-Content steps.txt | powershell -Command -',
+      "'npm install' | wsl",
+      // wsl and bash with a command line built at run time.
+      'wsl $cmd',
+      'bash -c "$cmd"',
     ]) {
       expect(changedFilesItRuns(command, changed, 'pwsh'), command).toEqual(changed)
     }
+  })
+
+  it('keeps static Start-Process, cmd and wsl commands precise', () => {
+    expect(changedFilesItRuns('Start-Process -FilePath C:\\tools\\gradlew.bat -Wait', ['package.json', 'build.gradle'], 'pwsh')).toEqual(['build.gradle'])
+    expect(changedFilesItRuns("Start-Process notepad -ArgumentList 'README.md'", ['package.json'], 'pwsh')).toEqual([])
+    expect(changedFilesItRuns('Start-Sleep 2; Write-Output $x', ['package.json'], 'pwsh')).toEqual([])
+    expect(changedFilesItRuns('cmd /c dir', ['package.json'], 'pwsh')).toEqual([])
+    expect(changedFilesItRuns('wsl --shutdown', ['package.json'], 'pwsh')).toEqual([])
+    expect(changedFilesItRuns('wsl ls -la', ['package.json'], 'pwsh')).toEqual([])
+    expect(programsOf("Start-Process cmd.exe -ArgumentList '/c npm install'", 0, 'pwsh')).toEqual(['start-process', 'cmd', 'npm'])
   })
 
   it('reads bash commands as before', () => {
