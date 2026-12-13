@@ -165,6 +165,16 @@ describe('the changed files a PowerShell command runs (Windows, the pwsh tool)',
     expect(changedFilesItRuns('pwsh -File .\\scripts\\build.ps1', ['scripts/build.ps1', 'package.json'], 'pwsh')).toEqual(['scripts/build.ps1'])
   })
 
+  it.fails('F-APP-1: command shells launched indirectly by Start-Process and Process.Start still evade the warning', () => {
+    const changed = ['package.json', 'src/app.ts']
+    for (const command of [
+      'Start-Process cmd.exe -ArgumentList "/c npm install"',
+      '$p = New-Object Diagnostics.Process; $p.StartInfo.FileName = "cmd.exe"; $p.StartInfo.Arguments = "/c npm install"; $p.Start()',
+    ]) {
+      expect(changedFilesItRuns(command, changed, 'pwsh'), command).toEqual(changed)
+    }
+  })
+
   it('reads bash commands as before', () => {
     expect(changedFilesItRuns('& .\\build.ps1', ['build.ps1'])).toEqual(['build.ps1'])
     expect(programsOf('NPM test')).toEqual(['NPM'])

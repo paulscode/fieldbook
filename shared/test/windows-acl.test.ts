@@ -799,6 +799,21 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect(childAfter).toContain(testIds.groupSid)
     expect(childAfter).toMatch(/S:.*ML;.*LW/)
 
+    // A pre-existing junction below the project must not make SetSecurityInfo's automatic inheritance reach its target.
+    const junctionProject = join(base, 'junction-project')
+    const junctionOutside = join(base, 'junction-outside')
+    mkdirSync(junctionProject, { recursive: true })
+    mkdirSync(join(junctionOutside, 'child'), { recursive: true })
+    writeFileSync(join(junctionOutside, 'child', 'canary.txt'), 'outside\n')
+    symlinkSync(junctionOutside, join(junctionProject, 'escape'), 'junction')
+    const junctionChildBefore = await backend.read(join(junctionOutside, 'child'))
+    const junctionCanaryBefore = await backend.read(join(junctionOutside, 'child', 'canary.txt'))
+    const junctionGrant = await grantProject(backend, { folder: junctionProject, real: junctionProject, ids: testIds, scan: scanOf([]) })
+    expect(junctionGrant.failed).toEqual([])
+    expect(await backend.read(join(junctionOutside, 'child'))).toBe(junctionChildBefore)
+    expect(await backend.read(join(junctionOutside, 'child', 'canary.txt'))).toBe(junctionCanaryBefore)
+    expect(await removeProjectAccess(backend, junctionGrant.record)).toEqual([])
+
     // 2. Deterministic leaf swap race: swap sub\.git for a junction to outsideSecret right after scanProject returns.
     const leafRace = await refreshProject(backend, first.record, {
       scan: async (folder) => {

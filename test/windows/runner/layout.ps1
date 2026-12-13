@@ -50,12 +50,12 @@ if ($Make) {
     New-Item -ItemType Directory -Force "$p\src", "$p\.vscode", "$p\sub" | Out-Null
     Set-Content "$p\src\a.txt" 'original'
     Set-Content "$p\.vscode\settings.json" '{}'
+    Set-Content "$p\.envrc" 'export X=1'
     & $git init -q $p 2>&1 | Out-Null
     & $git init -q "$p\sub" 2>&1 | Out-Null
     & $git -C $p -c user.name=t -c user.email=t@t add src/a.txt 2>&1 | Out-Null
     & $git -C $p -c user.name=t -c user.email=t@t commit -qm first 2>&1 | Out-Null
     if ($FilesOnly) {
-      Set-Content "$p\.envrc" 'export X=1'
       Set-Content "$p\w3.code-workspace" '{}'
       New-Item -ItemType Directory -Force "$p\pkg\sub" | Out-Null
       & $git init -q "$p\pkg\sub" 2>&1 | Out-Null
@@ -83,7 +83,7 @@ if ($Make) {
     Get-ChildItem $p -Recurse -Force -File | ForEach-Object { icacls $_.FullName /setintegritylevel low /Q | Out-Null }
     # The protected names: writes, appends, attributes, deleting denied to the sandbox accounts' group (mask 0x10156:
     # reads still work).
-    foreach ($protected in "$p\.git", "$p\sub\.git", "$p\.vscode") {
+    foreach ($protected in "$p\.git", "$p\sub\.git", "$p\.vscode", "$p\.envrc") {
       $acl = Get-Acl $protected
       $rule = New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.NTAccount($Group)), [Security.AccessControl.FileSystemRights]0x10156, 'ContainerInherit,ObjectInherit', 'None', 'Deny')
       $acl.AddAccessRule($rule); Set-Acl $protected $acl

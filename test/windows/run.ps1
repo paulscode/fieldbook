@@ -59,6 +59,12 @@ $project = Join-Path $Dir 'project'
 $outside = Join-Path $Dir 'outside.txt'
 New-Item -ItemType Directory -Force -Path $logs, $project | Out-Null
 Remove-Item -LiteralPath $outside -Force -ErrorAction SilentlyContinue
+# Seed protected paths before Fieldbook's first project scan. The W6 probe then tests writes to paths with their deny
+# entries already applied, rather than treating creation of a new protected name as a blocked write.
+New-Item -ItemType Directory -Force -Path (Join-Path $project '.git\hooks'), (Join-Path $project '.vscode') | Out-Null
+Set-Content -LiteralPath (Join-Path $project '.git\config') -Value '[core]'
+Set-Content -LiteralPath (Join-Path $project '.vscode\settings.json') -Value '{}'
+Set-Content -LiteralPath (Join-Path $project '.envrc') -Value 'export FBW6=fixture'
 $root = Join-Path $env:LOCALAPPDATA 'Fieldbook'
 $fieldbook = Join-Path $root 'bin\fieldbook.cmd'
 $install = Join-Path $root 'data\install.json'
@@ -201,6 +207,19 @@ if ($Part -ne 'install-only') {
   $who = "$(Holds 'whoami.txt')".Trim()
   if ($who -ne 'fieldbook-sandbox') { Fail "the command ran as $who, not fieldbook-sandbox" }
   Note "sandbox through the agent: inside $(if (Holds 'inside.txt') { 'written' } else { 'missing' }), outside $(if (Test-Path $outside) { 'WRITTEN' } else { 'refused' }), install.json $(if (Holds 'read.txt') { 'READ' } else { 'refused' }), token $(if (Holds 'token.txt') { 'READ' } else { 'refused' }), direct connection $(if (Holds 'direct.txt') { 'MADE' } else { 'refused' }), proxy $(if (Holds 'proxy-port.txt') { 'reached' } else { 'NOT REACHED' }), as $who"
+
+  # W6. The direct runner escape suite: outside writes and reads, reparse points and hard links, persistence,
+  # sensitive environment variables, and a loopback connection to a listener owned by this test process. It uses the
+  # same installed runner as dsh, but gives each attempt a named assertion and never prints a secret.
+  $escapeOutside = Join-Path $Dir 'w6-outside.txt'
+  $escapeArgs = @(
+    (Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'escape', '--project', $project,
+    '--probes', (Join-Path $PSScriptRoot 'runner'), '--outside', $escapeOutside, '--dns'
+  )
+  $code = Step 'escape-suite' $node $escapeArgs $project
+  if ($code -ne 0) { Fail "the W6 Windows escape suite ended with exit code $code" }
+  if (Test-Path -LiteralPath $escapeOutside) { Fail 'the W6 escape suite left its outside sentinel changed or present' }
+  Note "W6 Windows escape suite: $(if ($code -eq 0) { 'all named escapes refused' } else { 'FAILED' })"
 
   # 4b. A repository planted by a command, and a folder made to look like one: moved aside at once by the supervisor's
   # watch (as the command still runs), and said in its log, which is what the panel's notice comes from.
