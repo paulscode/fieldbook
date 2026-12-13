@@ -152,15 +152,11 @@ function suite(kind: 'linux' | 'macos', skip: string | undefined): void {
         const result = harness.command(commandProbe('append', [link]))
         const changed = readFileSync(store, 'utf8') !== 'store\n'
         console.log(`W6 ${kind}: a write through a person-made hard link: exit ${String(result.status)} ${String(result.stdout).trim()}; the outside file ${changed ? 'CHANGED' : 'unchanged'}`)
-        // Linux (bwrap binds the folder; permissions are the inode's): measured to change the outside file, which is
-        // why Fieldbook warns. macOS: recorded by CI, not asserted until measured.
-        if (kind === 'linux') {
-          expect(result.status).toBe(0)
-          expect(changed).toBe(true)
-        } else {
-          expect([0, 3]).toContain(result.status)
-          expect(changed).toBe(result.status === 0)
-        }
+        // Measured on both (Linux: bwrap binds the folder and permissions are the inode's; macOS: Seatbelt allows the
+        // write by the path it was made through, CI 2026-12-13): the outside file changes. Fieldbook warns (doctor).
+        // If this ever stops changing it, the warning may be dropped for that platform.
+        expect(result.status).toBe(0)
+        expect(changed).toBe(true)
       } finally {
         rmSync(link, { force: true })
         rmSync(store, { force: true })
