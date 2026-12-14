@@ -1615,7 +1615,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
   // folder kept through an exact add and an exact removal, for a protected folder (a profile's root) and an unprotected
   // one. The starting DACL is made with the propagating writer, apart from the operation under test.
   for (const flags of ['PAI', 'AI'] as const) {
-    it(`keeps a ${flags === 'PAI' ? 'protected' : 'unprotected'} DACL's flags (D:${flags}), owner, label and contents through an exact add and removal`, async () => {
+    it(`keeps ${flags === 'PAI' ? 'a protected' : 'an unprotected'} DACL's flags (D:${flags}), owner, label and contents through an exact add and removal`, async () => {
       const koffi = KOFFI as string
       const backend = nativeAclBackend(koffi)
       const personSid = currentUserSid(koffi)
