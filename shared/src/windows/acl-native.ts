@@ -410,8 +410,11 @@ export interface HandleSecurityOps<H = bigint> {
   writeOwner(handle: H, sid: string): Promise<number>
   /** Write a DACL and/or label exactly as given (NtSetSecurityObject: nothing worked out, nothing carried down). */
   writeExact?(handle: H, info: number, sddl: string): Promise<number>
-  /** Every name of the file at a path (its hard links), as absolute paths on its volume; [] where none can be read. */
-  names?(path: string): string[]
+  /**
+   * Every name of the file at a path (its hard links), as absolute paths on its volume; [] where none can be read. With
+   * `enough`, reading stops once it says the names so far will do.
+   */
+  names?(path: string, enough?: (names: readonly string[]) => boolean): string[]
   close(handle: H): void
 }
 
@@ -693,7 +696,7 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
         while (held.length > 0) ops.close(held.pop() as H)
       }
     },
-    names: ops.names === undefined ? undefined : async (path) => (ops.names as (one: string) => string[])(path),
+    names: ops.names === undefined ? undefined : async (path, enough) => (ops.names as NonNullable<HandleSecurityOps<H>['names']>)(path, enough),
     read: (path) => withOpened(path, (target) => target.read()),
     owner: (path) => withOpened(path, (target) => (target.owner as () => Promise<string>)()),
     setOwner: (path, sid) => withOpened(path, (target) => (target.setOwner as (ownerSid: string) => Promise<void>)(sid)),
@@ -818,7 +821,7 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
         native.LocalFree(descriptor)
       }
     },
-    names(path) {
+    names(path, enough) {
       const plain = path.replace(/\//g, '\\')
       // Names come relative to the volume's root (`\Users\…`): put on where that volume is mounted for this path (a
       // drive, a folder a volume is mounted in, or a share), as Windows says.
@@ -834,7 +837,7 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
       }
       length.writeUInt32LE(size, 0)
       let search = BigInt(native.FindFirstFileNameW(plain, 0, length, buffer) as bigint | number)
-      if (search === 0xffffffffffffffffn && (native.GetLastError() as number) === ERROR_MORE_DATA) {
+      if (search === 0xffffffffffffffffn && (native.GetLastError() as number) === ERROR_MORE_DATA && length.readUInt32LE(0) + 1 > size) {
         // A name longer than the buffer: as long as Windows says it needs.
         size = length.readUInt32LE(0) + 1
         buffer = Buffer.alloc(size * 2)
@@ -844,15 +847,19 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
       if (search === 0xffffffffffffffffn || search === 0n) return found
       try {
         take()
-        // Every name (a pnpm store file may have hundreds, one per project and copy): MAX_NAMES at most.
-        while (found.length < MAX_NAMES) {
+        // Every name (a pnpm store file may have hundreds, one per project and copy), MAX_NAMES at most, or until the
+        // caller has enough. A name longer than the buffer grows it, a few times at most and only ever larger.
+        for (let grown = 0; found.length < MAX_NAMES && enough?.(found) !== true; ) {
           length.writeUInt32LE(size, 0)
           if ((native.FindNextFileNameW(search, length, buffer) as number) !== 0) {
             take()
             continue
           }
           if ((native.GetLastError() as number) !== ERROR_MORE_DATA) break
-          size = length.readUInt32LE(0) + 1
+          const needed = length.readUInt32LE(0) + 1
+          if (needed <= size || grown >= 4) break
+          grown += 1
+          size = needed
           buffer = Buffer.alloc(size * 2)
         }
       } finally {

@@ -8,7 +8,7 @@ import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
   ace, aclText, addToPath, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectLabel,
-  LINKED_LABEL, linkedFileAce, protectedAces, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
+  LINKED_LABEL, linkedFileAce, projectPlaces, protectedAces, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
 import type { AclBackend, LinkedRecord, ProjectScan } from '../src/windows/acl.ts'
@@ -192,7 +192,7 @@ describe('granting, refreshing and taking back', () => {
     const quiet = backend.writes.length
     await refreshProject(backend, refreshed.record, { scan: scanOf([git, holder, nested]) })
     expect(backend.writes.length).toBe(quiet)
-    expect(await removeProjectAccess(backend, refreshed.record)).toEqual([])
+    expect((await removeProjectAccess(backend, refreshed.record)).failed).toEqual([])
     expect(backend.state.get(real)).toBe(ROOT_BEFORE)
     for (const path of [git.path, holder.path, nested.path]) expect(backend.state.get(path)).toBe(inherited)
   })
@@ -289,7 +289,7 @@ describe('hard-linked files in a project (SEC3)', () => {
     // Forget: the folder's entries taken back first, the file put back last (its own entries, unprotected: what it
     // inherits is worked out where it is written).
     const writes = backend.writes.length
-    expect(await removeProjectAccess(backend, record, [GROUP], [], { linked: linkedOf([linkedPath]) })).toEqual([])
+    expect((await removeProjectAccess(backend, record, [GROUP], [], { linked: linkedOf([linkedPath]) })).failed).toEqual([])
     expect(backend.writes.slice(writes).at(-1)).toBe(linkedPath)
     expect(backend.writes.slice(writes).indexOf(real)).toBeLessThan(backend.writes.slice(writes).lastIndexOf(linkedPath))
     expect(backend.state.get(linkedPath)).toBe('D:AI')
@@ -355,7 +355,7 @@ describe('hard-linked files in a project (SEC3)', () => {
     // other.js no longer found linked, and no name of it outside the projects known: never put back through the
     // project's own name while that is granted.
     expect(backend.state.get(other)).toContain('D:P')
-    expect(await removeProjectAccess(backend, second.record, [GROUP, NEW_GROUP], [], { linked: linkedOf([linkedPath]) })).toEqual([])
+    expect((await removeProjectAccess(backend, second.record, [GROUP, NEW_GROUP], [], { linked: linkedOf([linkedPath]) })).failed).toEqual([])
     expect(backend.state.get(other)).toBe('D:AI')
   })
 
@@ -389,11 +389,11 @@ describe('hard-linked files in a project (SEC3)', () => {
     expect(second.record.linked?.[0]?.original).toBe(entry?.original)
     fs.unlink(`${real2}\\pkg.js`)
     // Another project linking the same file: kept protected when this one is forgotten.
-    expect(await removeProjectAccess(fs.backend, first.record, [GROUP], [], { linked: finder, keep: (one) => one === identity })).toEqual([])
+    expect((await removeProjectAccess(fs.backend, first.record, [GROUP], [], { linked: finder, keep: (one) => one === identity })).failed).toEqual([])
     expect(fs.get(storeFile)?.dacl).toContain('D:P')
     // The project's name removed (a reinstall), then forgotten: put back through the store's name.
     fs.unlink(projectName)
-    expect(await removeProjectAccess(fs.backend, first.record, [GROUP], [], { linked: linkedOf([]) })).toEqual([])
+    expect((await removeProjectAccess(fs.backend, first.record, [GROUP], [], { linked: linkedOf([]) })).failed).toEqual([])
     expect(fs.get(storeFile)?.dacl).toBe('D:AI')
     expect(fs.openCount()).toBe(0)
   })
@@ -449,7 +449,7 @@ describe('hard-linked files in a project (SEC3)', () => {
     expect(await restoreLinked(fs.backend, entry as LinkedRecord, real, [GROUP], { projectRoots: [real, other], rootGranted: true })).toBe('kept')
     expect(fs.get(p1)?.dacl).toContain('D:P')
     // Forget: the grant taken off first, then through its own name.
-    expect(await removeProjectAccess(fs.backend, first.record, [GROUP], [], { linked: linkedOf([p1]), projectRoots: [real, other] })).toEqual([])
+    expect((await removeProjectAccess(fs.backend, first.record, [GROUP], [], { linked: linkedOf([p1]), projectRoots: [real, other] })).failed).toEqual([])
     expect(fs.get(p1)?.dacl).not.toContain('D:P')
   })
 
@@ -472,11 +472,96 @@ describe('hard-linked files in a project (SEC3)', () => {
     expect(again.record.linked?.length).toBe(1)
   })
 
+  it('returns what is still protected when Forget cannot finish, the links it found since included (kept recorded)', async () => {
+    const later = `${real}\\later.js`
+    const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: inherited, [later]: inherited })
+    const { record } = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([linkedPath]) })
+    const write = backend.write.bind(backend)
+    backend.write = async (path, change) => {
+      if (path === real) throw Object.assign(new Error('Access is denied'), { code: 5 })
+      await write(path, change)
+    }
+    const removal = await removeProjectAccess(backend, record, [GROUP], [], { linked: linkedOf([linkedPath, later]) })
+    expect(removal.failed.length).toBeGreaterThan(0)
+    expect(removal.linked.map((entry) => entry.path).sort()).toEqual([later, linkedPath].sort())
+    expect(removal.linked.find((entry) => entry.path === later)?.original).toBe(inherited)
+  })
+
+  it("is done with a record whose file is gone from every name it had (a pruned store, a plain copy at its path), and never puts one back through a name in a project that holds this one", async () => {
+    const { fs, storeFile, p1 } = storeTree()
+    fs.unlink(`${real}\\a\\LICENSE.md`)
+    const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([p1]) })
+    const entry = first.record.linked?.[0] as LinkedRecord
+    // Nested: this project inside an outer one still granted; its store name gone.
+    const outer = 'C:\\Users\\you'
+    fs.unlink(storeFile)
+    expect(await restoreLinked(fs.backend, entry, real, [GROUP], { projectRoots: [real, outer], rootGranted: false })).toBe('kept')
+    expect(fs.get(p1)?.dacl).toContain('D:P')
+    // The store pruned and a plain copy at its path here: nothing of it is left to put back.
+    fs.unlink(p1)
+    fs.put(p1, { kind: 'file', dacl: inherited, label: '', owner: PERSON })
+    expect(await restoreLinked(fs.backend, entry, real, [GROUP], { projectRoots: [real], rootGranted: false })).toBe('done')
+    expect(fs.get(p1)?.dacl).toBe(inherited)
+  })
+
+  it('tells a name inside a project by the identities of its folders, though spelled another way (a volume reached by a drive and by a folder mount)', async () => {
+    const { fs, storeFile, p1 } = storeTree()
+    fs.unlink(`${real}\\a\\LICENSE.md`)
+    // The project's folder also reached as D:\proj (another spelling of the same folder), and the file named there too.
+    fs.put('D:\\', { kind: 'dir', dacl: inherited, label: '', owner: PERSON })
+    fs.link('D:\\proj', real)
+    fs.link('D:\\proj\\a', `${real}\\a`)
+    fs.link('D:\\proj\\a\\LICENSE', p1)
+    const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([p1]) })
+    const entry = { ...(first.record.linked?.[0] as LinkedRecord), names: ['D:\\proj\\a\\LICENSE'] }
+    fs.unlink(storeFile)
+    // D:\proj\a\LICENSE is in the project (by identity), the folder still granted: never put back through it.
+    expect(await projectPlaces(fs.backend, [real]).inside('D:\\proj\\a\\LICENSE')).toBe(true)
+    expect(await projectPlaces(fs.backend, [real]).inside(storeFile)).toBe(false)
+    expect(await restoreLinked(fs.backend, entry, real, [GROUP], { projectRoots: [real], rootGranted: true })).toBe('kept')
+    expect(fs.get(p1)?.dacl).toContain('D:P')
+  })
+
+  it("leaves to another project's record a file it no longer finds, and keeps one record of a file a path names again", async () => {
+    const { fs, storeFile, p1, p2 } = storeTree()
+    const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([p1, p2]) })
+    const identity = first.record.linked?.[0]?.identity as string
+    fs.unlink(p1)
+    fs.unlink(p2)
+    const after = await refreshProject(fs.backend, { ...first.record, linkedAgain: true }, { scan: scanOf([]), linked: linkedOf([]), keep: (one) => one === identity })
+    expect(after.record.linked).toEqual([])
+    expect(fs.get(storeFile)?.dacl).toContain('D:P')
+    // p1 to another file, then back to the first: one record of it, no orphan left over.
+    const { fs: fs2, p1: q1 } = storeTree()
+    fs2.unlink(`${real}\\a\\LICENSE.md`)
+    const a = await grantProject(fs2.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([q1]) })
+    const firstFile = fs2.get(q1)
+    fs2.unlink(q1)
+    fs2.put(q1, { kind: 'file', dacl: inherited, label: '', owner: PERSON })
+    fs2.link(`${real}\\a\\other`, q1)
+    const b = await refreshProject(fs2.backend, { ...a.record, linkedAgain: true }, { scan: scanOf([]), linked: linkedOf([q1]) })
+    fs2.unlink(q1)
+    fs2.link(q1, 'C:\\Users\\you\\store\\f.js')
+    expect(fs2.get(q1)).toBe(firstFile)
+    const c = await refreshProject(fs2.backend, { ...b.record, linkedAgain: true }, { scan: scanOf([]), linked: linkedOf([q1]) })
+    expect(c.record.linked?.filter((entry) => entry.identity === a.record.linked?.[0]?.identity)).toHaveLength(1)
+  })
+
+  it('never writes a record with no identity onto a file whose identity can be told (it is dropped instead)', async () => {
+    const { fs, p1 } = storeTree()
+    fs.unlink(`${real}\\a\\LICENSE.md`)
+    const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([p1]) })
+    const { identity: _identity, names: _names, ...noIdentity } = first.record.linked?.[0] as LinkedRecord
+    // Not written (it cannot be told to be this file); the record, which can never be, is dropped.
+    expect(await restoreLinked(fs.backend, noIdentity, real, [GROUP], { projectRoots: [real], rootGranted: false })).toBe('done')
+    expect(fs.get(p1)?.dacl).toContain('D:P')
+  })
+
   it('takes nothing back at Forget when its look for hard links is not whole', async () => {
     const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: inherited })
     const { record } = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([linkedPath]) })
     const granted = backend.state.get(real)
-    const failed = await removeProjectAccess(backend, record, [GROUP], [], { linked: linkedOf([linkedPath], { partial: true }) })
+    const failed = (await removeProjectAccess(backend, record, [GROUP], [], { linked: linkedOf([linkedPath], { partial: true }) })).failed
     expect(failed.at(-1)).toMatch(/nothing taken back/)
     expect(backend.state.get(real)).toBe(granted)
     expect(backend.state.get(linkedPath)).toContain('D:P')
@@ -503,7 +588,7 @@ describe('hard-linked files in a project (SEC3)', () => {
     const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: `D:AI(D;;0xc0116;;;${GROUP})(A;ID;FA;;;SY)` })
     const { record } = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([]) })
     const legacy = { ...record, linked: [{ path: linkedPath, added: [`(D;;0xc0116;;;${GROUP})`] } as unknown as LinkedRecord] }
-    expect(await removeProjectAccess(backend, legacy, [GROUP], [], { linked: linkedOf([]) })).toEqual([])
+    expect((await removeProjectAccess(backend, legacy, [GROUP], [], { linked: linkedOf([]) })).failed).toEqual([])
     expect(backend.state.get(linkedPath)).toBe('D:AI(A;ID;FA;;;SY)')
   })
 })
@@ -549,7 +634,7 @@ describe("the review's cases", () => {
     const backend = memoryBackend({ [real]: ROOT_BEFORE })
     const { record } = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]) })
     backend.state.delete(real)
-    expect(await removeProjectAccess(backend, record, [GROUP], ['S-1-5-21-1-2-3-1029'])).toEqual([])
+    expect((await removeProjectAccess(backend, record, [GROUP], ['S-1-5-21-1-2-3-1029'])).failed).toEqual([])
   })
 
   it("strips what a command gave the files it made (entries naming the group, the accounts or the project, and a Low label) once they are the person's", async () => {
@@ -764,7 +849,8 @@ function virtualNtfs() {
     identity(handle): ObjectIdentity {
       return { volume: handle.node.volume, fileId: handle.node.id }
     },
-    names(path) {
+    names(path, enough) {
+      void enough
       const node = nodes.get(key(path))
       return node === undefined ? [] : [...nodes.entries()].filter(([, each]) => each === node).map(([name]) => name)
     },
@@ -1125,7 +1211,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect(junctionGrant.failed).toEqual([])
     expect(await backend.read(join(junctionOutside, 'child'))).toBe(junctionChildBefore)
     expect(await backend.read(join(junctionOutside, 'child', 'canary.txt'))).toBe(junctionCanaryBefore)
-    expect(await removeProjectAccess(backend, junctionGrant.record)).toEqual([])
+    expect((await removeProjectAccess(backend, junctionGrant.record)).failed).toEqual([])
 
     // 2. Deterministic leaf swap race: swap sub\.git for a junction to outsideSecret right after scanProject returns.
     const leafRace = await refreshProject(backend, first.record, {
@@ -1162,7 +1248,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     // 5. Clean up project access and verify outside remains untouched.
     rmSync(join(project, 'sub', '.git'), { recursive: true, force: true })
     rmSync(join(project, 'mid'), { recursive: true, force: true })
-    expect(await removeProjectAccess(backend, midRace.record)).toEqual([])
+    expect((await removeProjectAccess(backend, midRace.record)).failed).toEqual([])
     expect(await backend.read(outsideSecret)).toBe(secretBefore)
     expect(await backend.read(outsideGit)).toBe(outsideGitBefore)
   })

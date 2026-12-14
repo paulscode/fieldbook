@@ -359,3 +359,15 @@ describe("a project's hard-linked files' records (SEC3)", () => {
     }
   })
 })
+
+describe('uninstall that cannot finish a project (SEC3)', () => {
+  it('keeps the project with what is still protected of it, links found since included', async () => {
+    const linked = `${PROJECT}\\node_modules\\a.js`
+    const backend = memoryBackend({ [PROJECT]: `D:AI(A;OICI;0x1301bf;;;${GROUP})(A;OICIID;FA;;;SY)`, [linked]: BEFORE }, { failOn: PROJECT })
+    const ids = { groupSid: GROUP, projectSid: 'S-1-4-5-6-2', personSid: PERSON }
+    const project = { folder: PROJECT, real: PROJECT, ids, root: [`(A;OICI;0x1301bf;;;${GROUP})`], label: undefined, protected: [], linked: [], grantedAt: 1, refreshedAt: 1 }
+    const { record, failed } = await removeAllAccess(backend, { v: 1, projects: [project], reads: [] }, { linked: async () => ({ files: [linked], count: 1, partial: false, unreadable: [] }) })
+    expect(failed.length).toBeGreaterThan(0)
+    expect(record.projects[0]?.linked?.map((entry) => [entry.path, entry.original])).toEqual([[linked, BEFORE]])
+  })
+})
