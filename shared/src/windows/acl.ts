@@ -622,6 +622,83 @@ export async function scanProject(project: string, { fs = nodeScanFs, join = win
   return { paths: [...found.values()].sort((a, b) => a.path.localeCompare(b.path)), folders, partial, unreadable }
 }
 
+/**
+ * One look through a project for both what it needs at a session's start: its hard-linked files (findLinkedFiles, as
+ * findProjectLinkedFiles) and its protected paths (as scanProject finds them), each folder listed once. The protected
+ * paths are worked out from the listings the hard-link walk reads (which also goes into each `.git`, where the scan does
+ * not look); a folder it could not read is named in both.
+ */
+export async function lookThrough(project: string, { fs = nodeScanFs, join = win32.join, maxFolders = MAX_SCANNED_FOLDERS, links = nodeLinkFs.links }: { fs?: ScanFs; join?: (...parts: string[]) => string; maxFolders?: number; links?: LinkFs['links'] } = {}): Promise<{ readonly scan: ProjectScan; readonly linked: LinkedFiles }> {
+  const found = new Map<string, ProtectedPath>()
+  const unreadable: string[] = []
+  let folders = 0
+  let partial = false
+  const separator = join('a', 'b').charAt(1)
+  const add = (entry: ProtectedPath): void => {
+    const key = entry.path.toLowerCase()
+    const there = found.get(key)
+    if (there === undefined) found.set(key, entry)
+    else if (there.kind !== entry.kind && there.kind !== 'both') found.set(key, { ...there, kind: 'both' })
+  }
+  // The folders from the project's own down to this one, or `undefined` for one in a `.git` (not the scan's).
+  const chainOf = (folder: string): string[] | undefined => {
+    const parts = folder.length > project.length ? folder.slice(project.length + 1).split(separator) : []
+    if (parts.some((part) => part.toLowerCase() === '.git')) return undefined
+    const chain = [project]
+    for (const part of parts) chain.push(join(chain.at(-1) ?? project, part))
+    return chain
+  }
+  const listed = (folder: string, entries: Awaited<ReturnType<ScanFs['readdir']>>): void => {
+    const chain = chainOf(folder)
+    if (chain === undefined) return
+    if (folders >= maxFolders) {
+      partial = true
+      return
+    }
+    folders += 1
+    for (const entry of entries) {
+      if (entry.link) continue
+      const path = join(folder, entry.name)
+      if (entry.name.toLowerCase() === '.git') {
+        add({ path, kind: 'git', directory: entry.directory })
+        for (const holder of chain) add({ path: holder, kind: 'holder', directory: true })
+        continue
+      }
+      if (folder === project && isProtectedAtTop(entry.name)) add({ path, kind: 'top', directory: entry.directory })
+    }
+  }
+  const tapped: LinkFs = {
+    async readdir(folder) {
+      try {
+        const entries = await fs.readdir(folder)
+        listed(folder, entries)
+        return entries
+      } catch (error) {
+        if (unreadable.length < 20 && chainOf(folder) !== undefined) unreadable.push(`${folder}: ${error instanceof Error ? error.message : String(error)}`)
+        throw error
+      }
+    },
+    links,
+  }
+  const linked = await findLinkedFiles(project, { fs: tapped, join, limit: Number.POSITIVE_INFINITY })
+  found.delete(project.toLowerCase())
+  return { scan: { paths: [...found.values()].sort((a, b) => a.path.localeCompare(b.path)), folders, partial: partial || linked.partial, unreadable }, linked }
+}
+
+/**
+ * The look of one session's start in one project (lookThrough), shared: what a grant and its refresh ask of the
+ * project's own folder (its hard-linked files, then its protected paths) comes from one walk. A folder in it (a new
+ * `.git`'s, before its entry is written) is looked through on its own.
+ */
+export function oneLook(project: string, look: (folder: string) => ReturnType<typeof lookThrough> = (folder) => lookThrough(folder)): { readonly scan: (folder: string) => Promise<ProjectScan>; readonly linked: (folder: string) => Promise<LinkedFiles> } {
+  let whole: ReturnType<typeof lookThrough> | undefined
+  const same = (folder: string): boolean => folder.toLowerCase() === project.toLowerCase()
+  return {
+    scan: async (folder) => (same(folder) ? (await (whole ??= look(project))).scan : scanProject(folder)),
+    linked: async (folder) => (same(folder) ? (await (whole ??= look(project))).linked : findProjectLinkedFiles(folder)),
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Applying it, and taking it back
 // ---------------------------------------------------------------------------------------------------------------------

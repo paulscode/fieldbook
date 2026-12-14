@@ -25,6 +25,10 @@
 // in the record's root) before it is written, so that Forget and uninstall take it back even when the write is cut
 // short. A record from before generations has none: its folder gets one at the next session's start.
 //
+// A session's start goes through the folder once for its hard-linked files and its protected paths both (oneLook), and
+// Windows goes through it once more when a new generation's entries are carried down; the log says how long it took.
+// Nothing walks the folder at each turn.
+//
 // What is taken back, and when (DECISIONS-AUTONOMOUS, W3): nothing when a session ends (the grant stands); a folder's
 // all when the person forgets it (forget), and every folder's at uninstall (removeAllAccess, which `fieldbook
 // uninstall` runs before setup's elevated step removes the group). After setup made the group anew (its SID changes
@@ -36,7 +40,7 @@ import { dirname, join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
 import { LockTimeoutError, withLock } from '../agent/lock.ts'
-import { EMPTY_RECORD, grantProject, grantReads, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
+import { EMPTY_RECORD, grantProject, grantReads, oneLook, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
 import type { AccessIds, AccessRecord, AclBackend, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import type { LinkedFiles } from '../linked-files.ts'
 import { isGeneration, newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
@@ -318,7 +322,8 @@ export async function reapplyAccess(backend: AclBackend, record: AccessRecord, {
     try {
       // What the others say now: those granted again already (as they came out), and those still to come.
       const others = linkedLookups([...projects, ...record.projects.slice(at + 1)])
-      const outcome = await grantProject(backend, { folder: project.folder, real: project.real, ids, earlier: project, now, scan, knownOriginal: others.knownOriginal, keep: others.keep, projectRoots: record.projects.map((each) => each.real), accountSids })
+      const look = scan === undefined ? oneLook(project.real) : { scan, linked: undefined }
+      const outcome = await grantProject(backend, { folder: project.folder, real: project.real, ids, earlier: project, now, scan: look.scan, linked: look.linked, knownOriginal: others.knownOriginal, keep: others.keep, projectRoots: record.projects.map((each) => each.real), accountSids })
       projects.push(outcome.record)
       failed.push(...outcome.failed)
     } catch (error) {
@@ -685,10 +690,13 @@ export class WindowsProjectAccess {
       } else if (earlier.rootBefore === undefined && rootBefore !== undefined) {
         await this.#commit((latest) => withProject(latest, { ...earlier, rootBefore }))
       }
+      // One walk through the folder for its hard-linked files and its protected paths both (oneLook), where no test
+      // gives its own; Windows' own walk, carrying the folder's entries down, is apart.
+      const look = this.#options.scan === undefined && this.#options.linked === undefined ? oneLook(real) : { scan: this.#options.scan, linked: this.#options.linked }
       const outcome =
         first || earlier === undefined
-          ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, rootBefore })
-          : await refreshProject(this.#options.backend, { ...earlier, rootBefore }, { now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids })
+          ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, rootBefore })
+          : await refreshProject(this.#options.backend, { ...earlier, rootBefore }, { now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids })
       await this.#commit((latest) => withProject(latest, outcome.record))
       const way = await this.#grantWay(real, ids.groupSid)
       const what = earlier === undefined ? 'granted to the sandbox' : first ? 'granted under a new generation' : 'looked through again'

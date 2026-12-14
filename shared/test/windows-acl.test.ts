@@ -8,7 +8,7 @@ import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
   ace, aclText, addToPath, grantReads, removeReads, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectWayFolders, wayOpen, wayPlan, projectLabel,
-  LINKED_LABEL, linkedFileAce, passesIntoProject, plannedGrant, projectPlaces, rewrittenRoot, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
+  LINKED_LABEL, linkedFileAce, lookThrough, oneLook, passesIntoProject, plannedGrant, projectPlaces, rewrittenRoot, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
 import type { AclBackend, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
@@ -142,6 +142,55 @@ describe('the plan', () => {
     )
     // Too many folders: what is past the limit is said to be not looked at.
     expect((await scanProject(root, { join: posix.join, maxFolders: 2 })).partial).toBe(true)
+  })
+})
+
+describe('one look at a session start', () => {
+  it("finds the protected paths as scanProject does, and the hard-linked files, from one walk that lists each folder once", async () => {
+    const tree: Record<string, { name: string; directory: boolean; link: boolean }[]> = {
+      '/p': [{ name: '.git', directory: true, link: false }, { name: '.envrc', directory: false, link: false }, { name: 'pkg', directory: true, link: false }, { name: 'out', directory: true, link: true }, { name: 'a.js', directory: false, link: false }],
+      '/p/.git': [{ name: 'objects', directory: true, link: false }, { name: 'HEAD', directory: false, link: false }],
+      '/p/.git/objects': [{ name: 'pack', directory: false, link: false }],
+      '/p/pkg': [{ name: 'sub', directory: true, link: false }, { name: 'linked.js', directory: false, link: false }],
+      '/p/pkg/sub': [{ name: '.git', directory: false, link: false }],
+    }
+    const listed: string[] = []
+    const fs = {
+      async readdir(folder: string) {
+        listed.push(folder)
+        const entries = tree[folder]
+        if (entries === undefined) throw Object.assign(new Error(`no ${folder}`), { code: 'ENOENT' })
+        return entries
+      },
+    }
+    const links = async (path: string): Promise<number> => (path === '/p/pkg/linked.js' || path === '/p/.git/objects/pack' ? 2 : 1)
+    const scanned = await scanProject('/p', { fs, join: posix.join })
+    listed.length = 0
+    let looks = 0
+    const look = oneLook('/p', async (folder) => {
+      looks += 1
+      return lookThrough(folder, { fs, join: posix.join, links })
+    })
+    const both = { scan: await look.scan('/p'), linked: await look.linked('/p') }
+    expect(both.scan).toEqual(scanned)
+    // Hard links in .git too (a clone --local's objects), which the scan does not look into.
+    expect(both.linked.files).toEqual(['/p/pkg/linked.js', '/p/.git/objects/pack'])
+    expect(looks).toBe(1)
+    expect([...listed].sort()).toEqual(Object.keys(tree).sort())
+  })
+
+  it('serves a grant and its refresh from that one look', async () => {
+    const backend = memoryBackend({ '/p': ROOT_BEFORE, '/p/.git': ROOT_BEFORE })
+    const fs = { async readdir(folder: string) { return folder === '/p' ? [{ name: '.git', directory: true, link: false }] : [] } }
+    let looks = 0
+    const look = oneLook('/p', async (folder) => {
+      looks += 1
+      return lookThrough(folder, { fs, join: posix.join, links: async () => 1 })
+    })
+    const { record, failed } = await grantProject(backend, { folder: '/p', real: '/p', ids: IDS, scan: look.scan, linked: look.linked })
+    expect(failed).toEqual([])
+    expect(record.protected.map((entry) => entry.path)).toEqual(['/p/.git'])
+    expect(looks).toBe(1)
   })
 })
 
