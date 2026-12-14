@@ -330,6 +330,49 @@ describe('the changed files a PowerShell command runs (Windows, the pwsh tool)',
     expect(programsOf('cmd /c if exist node_modules npm test', 0, 'pwsh')).toEqual(['cmd', 'npm'])
   })
 
+  it("reads here-strings and PowerShell's typographic quotes, and names every changed file where quoting is not clear", () => {
+    const changed = ['package.json', 'src/app.ts']
+    for (const command of [
+      "Write-Output @'\nDon't break\n'@\nnpm test",
+      'Write-Output @"\nthe "x\n"@; npm test',
+      "Write-Output ‘a'; npm test",
+      'Write-Output “a"; npm test',
+      'Write-Output ‚a‛; npm test',
+      'Write-Output „a”; npm test',
+    ]) {
+      expect(changedFilesItRuns(command, changed, 'pwsh'), command).toContain('package.json')
+    }
+    expect(changedFilesItRuns("Write-Output @'\nnpm install\n'@", changed, 'pwsh')).toEqual([])
+    expect(changedFilesItRuns('Write-Output @"\n$(npm install)\n"@', changed, 'pwsh')).toEqual(['package.json'])
+    // Left open: every changed file.
+    for (const command of ["Write-Output 'a; npm test", 'Write-Output "a', "Write-Output @'\nnever closed"]) {
+      expect(changedFilesItRuns(command, changed, 'pwsh'), command).toEqual(changed)
+    }
+  })
+
+  it('reads past the values of a piped-into program\'s options, and takes an option it does not know to leave it reading what is piped', () => {
+    const changed = ['package.json', 'src/app.ts']
+    for (const command of [
+      "echo 'npm test' | powershell -ExecutionPolicy Bypass",
+      "echo 'npm test' | pwsh -NoProfile -ep Bypass -Command -",
+      "echo 'npm test' | wsl -d Ubuntu",
+      "Get-Content steps.py | python -X utf8",
+      "Get-Content steps.py | python -W ignore -u",
+      "Get-Content steps.js | node --some-new-flag",
+      "Get-Content steps.rb | ruby -r json",
+    ]) {
+      expect(changedFilesItRuns(command, changed, 'pwsh'), command).toEqual(changed)
+    }
+    for (const command of [
+      'Get-Content x.json | python -X utf8 -m json.tool',
+      'Get-Content x.ps1 | powershell -ExecutionPolicy Bypass -File lint.ps1',
+      'Get-Content data.csv | wsl -d Ubuntu wc -l',
+      'Get-Content data.csv | node -r ts-node/register count.ts',
+    ]) {
+      expect(changedFilesItRuns(command, ['README.md'], 'pwsh'), command).toEqual([])
+    }
+  })
+
   it('reads a long command line in time, and names every changed file past what it reads', () => {
     const changed = ['package.json', 'src/app.ts']
     for (const unit of ['new-object ', 'start -f ', '& "', '& x', '|x/', 'cmd ', '"$(', 'start ']) {

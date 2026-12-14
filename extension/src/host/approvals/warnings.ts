@@ -259,20 +259,52 @@ export const MAX_COMMAND_READ = 16 * 1024
  * escapes the next character. cmd: only "…", and `^` escapes the next character. A quote left open runs to the end.
  */
 function readModes(text: string, dialect: 'pwsh' | 'cmd'): string {
+  return scanModes(text, dialect).modes
+}
+
+/** PowerShell's single quotes (' and the typographic ‘ ’ ‚ ‛, any of which closes any) and double quotes (" “ ” „). */
+const SINGLE_QUOTES = "'‘’‚‛"
+const DOUBLE_QUOTES = '"“”„'
+
+/** Whether a character (one, never none: `''` is in every string) is one of these. */
+function oneOf(set: string, char: string | undefined): boolean {
+  return char !== undefined && char.length === 1 && set.includes(char)
+}
+
+/**
+ * readModes, and whether every quote was closed. PowerShell here-strings (`@'`/`@"` at a line's end, closed only by
+ * `'@`/`"@` at a line's start) are quoted text; in `@"…"@`, as in "…", `$(…)` is code. A quote left open (or a
+ * here-string) runs to the end, and the command line is then not clear (`closed` false).
+ */
+function scanModes(text: string, dialect: 'pwsh' | 'cmd'): { readonly modes: string; readonly closed: boolean } {
   const modes: string[] = []
-  let mode: 'c' | 'sq' | 'dq' = 'c'
-  // The parenthesis depths at which a `$(…)` inside "…" began: its `)` returns to the text.
-  const returns: number[] = []
+  const pwsh = dialect === 'pwsh'
+  const singles = pwsh ? SINGLE_QUOTES : ''
+  const doubles = pwsh ? DOUBLE_QUOTES : '"'
+  let mode: 'c' | 'sq' | 'dq' | 'hsq' | 'hdq' = 'c'
+  // Where each `$(…)` inside "…" (or @"…"@) began: its `)` returns to that text.
+  const returns: { readonly depth: number; readonly to: 'dq' | 'hdq' }[] = []
   let depth = 0
+  const lineStart = (at: number): boolean => at === 0 || text[at - 1] === '\n'
   for (let at = 0; at < text.length; at += 1) {
     const char = text[at] as string
     if (mode === 'c') {
-      if (char === '"' || (char === "'" && dialect === 'pwsh')) {
-        mode = char === '"' ? 'dq' : 'sq'
+      // A here-string: @' or @" and nothing but blanks to the end of the line.
+      if (pwsh && char === '@' && (oneOf(singles, text[at + 1]) || oneOf(doubles, text[at + 1]))) {
+        const rest = /^[ \t]*\r?\n/.exec(text.slice(at + 2, at + 2 + 64))
+        if (rest !== null) {
+          mode = oneOf(singles, text[at + 1]) ? 'hsq' : 'hdq'
+          modes.push('d', 'd')
+          at += 1
+          continue
+        }
+      }
+      if (oneOf(doubles, char) || oneOf(singles, char)) {
+        mode = oneOf(doubles, char) ? 'dq' : 'sq'
         modes.push('d')
         continue
       }
-      if ((char === '`' && dialect === 'pwsh') || (char === '^' && dialect === 'cmd')) {
+      if ((char === '`' && pwsh) || (char === '^' && !pwsh)) {
         modes.push('c', 'c')
         at += 1
         continue
@@ -280,43 +312,64 @@ function readModes(text: string, dialect: 'pwsh' | 'cmd'): string {
       if (char === '(') depth += 1
       if (char === ')') {
         depth -= 1
-        if (returns.length > 0 && returns[returns.length - 1] === depth) {
+        const back = returns[returns.length - 1]
+        if (back !== undefined && back.depth === depth) {
           returns.pop()
           modes.push('c')
-          mode = 'dq'
+          mode = back.to
           continue
         }
       }
       modes.push('c')
       continue
     }
-    if (mode === 'sq') {
-      // '' inside '…' is a quote.
-      if (char === "'" && text[at + 1] === "'") {
+    if (mode === 'hsq' || mode === 'hdq') {
+      const closing = mode === 'hsq' ? singles : doubles
+      if (lineStart(at) && oneOf(closing, char) && text[at + 1] === '@') {
+        modes.push('d', 'd')
+        at += 1
+        mode = 'c'
+        continue
+      }
+      if (mode === 'hdq' && char === '`') {
         modes.push('q', 'q')
         at += 1
-      } else if (char === "'") {
+      } else if (mode === 'hdq' && char === '$' && text[at + 1] === '(') {
+        modes.push('c', 'c')
+        returns.push({ depth, to: 'hdq' })
+        depth += 1
+        at += 1
+        mode = 'c'
+      } else modes.push('q')
+      continue
+    }
+    if (mode === 'sq') {
+      // A quote doubled inside '…' is a quote.
+      if (oneOf(singles, char) && oneOf(singles, text[at + 1])) {
+        modes.push('q', 'q')
+        at += 1
+      } else if (oneOf(singles, char)) {
         modes.push('d')
         mode = 'c'
       } else modes.push('q')
       continue
     }
-    if (char === '`' && dialect === 'pwsh') {
+    if (char === '`' && pwsh) {
       modes.push('q', 'q')
       at += 1
-    } else if (char === '"') {
+    } else if (oneOf(doubles, char)) {
       modes.push('d')
       mode = 'c'
-    } else if (char === '$' && text[at + 1] === '(' && dialect === 'pwsh') {
+    } else if (char === '$' && text[at + 1] === '(' && pwsh) {
       // A subexpression in "…": code, run where the text is made.
       modes.push('c', 'c')
-      returns.push(depth)
+      returns.push({ depth, to: 'dq' })
       depth += 1
       at += 1
       mode = 'c'
     } else modes.push('q')
   }
-  return modes.join('').slice(0, text.length)
+  return { modes: modes.join('').slice(0, text.length), closed: mode === 'c' && returns.length === 0 }
 }
 
 /**
@@ -374,28 +427,54 @@ function wordsOf(text: string, dialect: 'pwsh' | 'cmd'): { readonly text: string
 }
 
 /**
- * What follows a pipe that runs what it is given: cmd always; PowerShell without a script or command of its own (or with
- * `-`); a POSIX shell without a command (or `-s`, `-`); an interpreter with no script, code or module to run, or `-`.
- * `| python -m json.tool`, `| node script.js`, `| pwsh -File x.ps1` read what they are given as data.
+ * Each piped-into program's options: those that take a value (passed over with it), those that do not, and those
+ * after which it runs something of its own instead of what it is given (a script, a command, code, a module).
+ */
+const PIPED_OPTIONS: readonly { readonly names: RegExp; readonly valued: RegExp; readonly switches: RegExp; readonly own: RegExp }[] = [
+  {
+    names: /^(pwsh|powershell)$/,
+    valued: /^-(ex|ep|executionpolicy|v|version|w|windowstyle|config|configurationname|wd|workingdirectory|o|of|outputformat|if|inp|inputformat|psconsolefile|custompipename|settingsfile)$/i,
+    switches: /^-(nop|noprofile|nol|nologo|noni|noninteractive|noe|noexit|sta|mta|l|login|nprl|noprofileloadtime|i|interactive)$/i,
+    own: /^-(c|co|com|comm|comma|comman|command|f|fi|fil|file|e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)$/i,
+  },
+  { names: /^(bash|sh|zsh|dash)$/, valued: /^(-o|\+o|--rcfile|--init-file)$/, switches: /^(-[eluvxfnhBCHPT]+|--login|--norc|--noprofile|--posix|--restricted|-r)$/, own: /^-[A-Za-z]*c[A-Za-z]*$/ },
+  { names: /^wsl$/, valued: /^(-d|--distribution|-u|--user|--cd|--shell-type|--distribution-id)$/i, switches: /^$/, own: /^(-e|--exec|--)$/ },
+  { names: /^(python[0-9.]*|py)$/, valued: /^-[XW]$/, switches: /^-([bBdEhiIOqsSuvVx]|OO|bb|-?[0-9.]+)$/, own: /^-[cm]$/ },
+  { names: /^node$/, valued: /^(-r|--require|--import|--loader|--experimental-loader|--conditions|-C|--title|--env-file|--stack-size)$/, switches: /^--(no-warnings|no-deprecation|trace-warnings|enable-source-maps|expose-gc|experimental-[a-z-]+|max-old-space-size=\d+|inspect(-brk)?(=\S*)?)$/, own: /^(-e|-p|--eval|--print)$/ },
+  { names: /^(ruby|perl|php)$/, valued: /^(-I|-r|-d)$/, switches: /^-[wWvq]$/, own: /^(-e|-E)$/ },
+]
+
+/**
+ * What follows a pipe that runs what it is given: cmd always; another shell or interpreter unless it is given a script,
+ * a command, code or a module of its own (`| python -m json.tool`, `| node script.js`, `| pwsh -File x.ps1`), past the
+ * values of its options (`-ExecutionPolicy Bypass`, `wsl -d Ubuntu`, `python -X utf8`). An option it does not know is
+ * taken to leave it reading what it is given.
  */
 function runsWhatIsPiped(words: readonly string[]): boolean {
   const [program, ...rest] = words
   if (program === undefined) return false
   const name = powershellName(program)
-  if (rest.includes('-')) return true
   if (name === 'cmd') return true
-  if (POWERSHELL_SHELLS.test(name)) {
-    const command = rest.findIndex((word) => POWERSHELL_COMMAND_FLAG.test(word))
-    if (command !== -1) return rest[command + 1] === undefined || rest[command + 1] === '-'
-    if (rest.some((word) => POWERSHELL_FILE_FLAG.test(word) || ENCODED.test(word))) return false
-    return !rest.some((word) => !/^-/.test(word))
+  const options = PIPED_OPTIONS.find((each) => each.names.test(name))
+  if (options === undefined) return false
+  for (let at = 0; at < rest.length; at += 1) {
+    const word = rest[at] as string
+    if (word === '-') return true
+    if (options.own.test(word)) {
+      // `pwsh -Command -` (or wsl/bash's command line `-`) reads it after all.
+      return rest[at + 1] === undefined || rest[at + 1] === '-'
+    }
+    if (options.valued.test(word)) {
+      at += 1
+      continue
+    }
+    if (options.switches.test(word)) continue
+    // An option it does not know: it may well read what it is given.
+    if (/^[-+]/.test(word)) return true
+    // A script (or, for wsl, a command of its own), which reads what it is given as data.
+    return false
   }
-  if (/^(bash|sh|zsh|dash|wsl)$/.test(name)) return rest.includes('-s') || !rest.some((word) => !/^-/.test(word))
-  if (/^(python[0-9.]*|py|node|ruby|perl|php)$/.test(name)) {
-    if (rest.some((word) => /^-(c|e|m|r|p)$/i.test(word) || /^--(eval|print)$/.test(word))) return false
-    return !rest.some((word) => !/^-/.test(word))
-  }
-  return false
+  return true
 }
 
 /**
@@ -455,6 +534,8 @@ function powershellProgramsOf(command: string, depth: number): string[] {
 function powershellRuns(command: string, depth: number, into: PowerShellRuns = { names: [], written: [], unresolved: false }, dialect: 'pwsh' | 'cmd' = 'pwsh'): PowerShellRuns {
   const { names, written } = into
   if (hasDynamicPowerShellDispatch(command, dialect)) into.unresolved = true
+  // Quotes (or a here-string) left open: what is code and what is text cannot be told.
+  if (!scanModes(command, dialect).closed) into.unresolved = true
   if (dialect === 'cmd' && /\^|%[^%\s]+%|![^!\s]+!/.test(command)) into.unresolved = true
   const add = (program: string): string => {
     const name = powershellName(program)
