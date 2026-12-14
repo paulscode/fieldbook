@@ -277,11 +277,14 @@ describe.skipIf(pnpm === undefined || process.platform === 'win32')('pnpm on thi
       writeFileSync(join(root, 'package', 'package', 'package.json'), '{"name":"dep","version":"1.0.0"}')
       writeFileSync(join(root, 'package', 'package', 'index.js'), 'module.exports = 1\n')
       expect(spawnSync('tar', ['-C', join(root, 'package'), '-czf', join(root, 'dep.tgz'), 'package']).status).toBe(0)
+      // Each spelling of the setting unset, not set empty (as the sandbox unsets the upper-case ones): pnpm 12 takes an
+      // empty NPM_CONFIG_PACKAGE_IMPORT_METHOD as set, and then ignores the lower-case settings (review 3).
+      const withoutImportMethod = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^p?npm_config_package_import_method$/i.test(name)))
       const linksWith = (name: string, env: Record<string, string>): number => {
         const project = join(root, name)
         mkdirSync(project)
         writeFileSync(join(project, 'package.json'), '{"name":"p","version":"1.0.0","dependencies":{"dep":"file:../dep.tgz"}}')
-        const run = spawnSync(pnpm as string, ['install', '--offline', '--store-dir', join(root, 'store')], { cwd: project, encoding: 'utf8', timeout: 120_000, env: { ...process.env, NPM_CONFIG_PACKAGE_IMPORT_METHOD: '', npm_config_package_import_method: '', PNPM_CONFIG_PACKAGE_IMPORT_METHOD: '', pnpm_config_package_import_method: '', ...env } })
+        const run = spawnSync(pnpm as string, ['install', '--offline', '--store-dir', join(root, 'store')], { cwd: project, encoding: 'utf8', timeout: 120_000, env: { ...withoutImportMethod, ...env } })
         expect(run.status, `${run.stdout} ${run.stderr}`).toBe(0)
         const found = findLinkedFilesSync(join(project, 'node_modules', '.pnpm'))
         return found

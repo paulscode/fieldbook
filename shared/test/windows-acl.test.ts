@@ -1611,35 +1611,43 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect(await backend.read(child)).toContain(other)
   })
 
-  it('keeps a protected DACL protected (a profile root) through an exact add and an exact removal', async () => {
-    const koffi = KOFFI as string
-    const backend = nativeAclBackend(koffi)
-    const personSid = currentUserSid(koffi)
-    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-way-protected-')))
-    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
-    const folder = join(base, 'profile')
-    mkdirSync(join(folder, 'child'), { recursive: true })
-    const group = 'S-1-5-21-999999999-888888888-777777777-5555'
-    // Protected, as a profile's root is: nothing inherited from above.
-    const target = await backend.open!(folder)
-    try {
-      // AR with AI: NtSetSecurityObject keeps AI only where it is asked for (as Fieldbook's exact writes ask).
-      await target.writeExact!({ dacl: `D:PARAI(A;OICI;FA;;;SY)(A;OICI;FA;;;${personSid})` })
-    } finally {
-      target.close()
-    }
-    // Protected and auto-inherited, as a profile's root is: the flags it must keep.
-    const flagsOf = (text: string): string => /^D:([A-Z]*)\(/.exec(text)?.[1] ?? ''
-    const flags = flagsOf(await backend.read(folder))
-    expect(flags).toBe('PAI')
-    const granted = await grantReads(backend, [], [{ path: folder, aces: [ace('A', [], RIGHTS.folderOnTheWay, group)] }])
-    expect(granted.failed).toEqual([])
-    const after = await backend.read(folder)
-    expect(flagsOf(after)).toBe(flags)
-    expect(after).toMatch(new RegExp(`\\(A;;0x100080;;;${group}\\)`))
-    expect(await removeReads(backend, granted.reads, [group])).toEqual([])
-    const removed = await backend.read(folder)
-    expect(flagsOf(removed)).toBe(flags)
-    expect(removed).not.toContain(group)
-  })
+  // Review 3 (F-R3-WAY-1, measured on Server 2019): the DACL's control flags, the owner, the label and what is in the
+  // folder kept through an exact add and an exact removal, for a protected folder (a profile's root) and an unprotected
+  // one. The starting DACL is made with the propagating writer, apart from the operation under test.
+  for (const flags of ['PAI', 'AI'] as const) {
+    it(`keeps a ${flags === 'PAI' ? 'protected' : 'unprotected'} DACL's flags (D:${flags}), owner, label and contents through an exact add and removal`, async () => {
+      const koffi = KOFFI as string
+      const backend = nativeAclBackend(koffi)
+      const personSid = currentUserSid(koffi)
+      const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-way-flags-')))
+      cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+      const folder = join(base, 'profile')
+      const child = join(folder, 'child')
+      mkdirSync(child, { recursive: true })
+      const group = 'S-1-5-21-999999999-888888888-777777777-5555'
+      const target = await backend.open!(folder)
+      try {
+        await target.write({ dacl: `D:${flags}(A;OICI;FA;;;SY)(A;OICI;FA;;;${personSid})`, label: 'S:(ML;OICI;NW;;;S-1-16-8192)' })
+      } finally {
+        target.close()
+      }
+      const before = await backend.read(folder)
+      expect(before).toMatch(new RegExp(`^D:${flags}\\(`))
+      const ownerBefore = await backend.owner?.(folder)
+      const childBefore = await backend.read(child)
+      expect(childBefore).toContain('(A;OICIID;FA;;;SY)')
+      const granted = await grantReads(backend, [], [{ path: folder, aces: [ace('A', [], RIGHTS.folderOnTheWay, group)] }])
+      expect(granted.failed).toEqual([])
+      const after = await backend.read(folder)
+      expect(after).toMatch(new RegExp(`^D:${flags}\\(`))
+      expect(after).toMatch(new RegExp(`\\(A;;0x100080;;;${group}\\)`))
+      expect(after).toContain('S:AI(ML;OICI;NW;;;ME)')
+      expect(await backend.read(child)).toBe(childBefore)
+      expect(await backend.owner?.(folder)).toBe(ownerBefore)
+      expect(await removeReads(backend, granted.reads, [group])).toEqual([])
+      expect(await backend.read(folder)).toBe(before)
+      expect(await backend.read(child)).toBe(childBefore)
+      expect(await backend.owner?.(folder)).toBe(ownerBefore)
+    })
+  }
 })
