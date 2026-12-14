@@ -37,8 +37,9 @@
 // T3, under a folder that gives Everyone a write, a command of another project wrote what is in the project. Rewritten,
 // it is protected (nothing carried down from above any more), what it inherited kept as its own, but CREATOR OWNER's
 // writes become the same entry for the person, Everyone's writes Authenticated Users' (every signed-in account keeps
-// them, the restricted check not), and the sandbox accounts' entries go; Windows then works out again what everything
-// in it inherits, so what a command made before loses its account's entry. What the DACL was is recorded before it is
+// them, the restricted check not), and the sandbox accounts' entries go, as do those of a project it is in (so that
+// project's commands no longer write in this one); Windows then works out again what everything in it inherits, so
+// what a command made before loses its account's entry. What the DACL was is recorded before it is
 // written (rootBefore), and put back at Forget and uninstall (inheriting again). Only the project's own folder is
 // looked at: such an entry the person sets on a folder inside the project is not rewritten.
 //
@@ -434,16 +435,20 @@ function copiedAs(entry: Ace, sid: string): Ace {
  * did). Protected (P: nothing carried down to it from its own folder any more), each entry it inherited kept as its
  * own, but: CREATOR OWNER's that allow a write become the same entry for the person (who then owns, in effect, what is
  * made there, as they would have themselves); Everyone's that allow a write become Authenticated Users' (so the person
- * and every other account keep them, but not the restricted check); and the sandbox accounts' entries go. Denies
- * first, then allows, each in the order they were.
+ * and every other account keep them, but not the restricted check); and the sandbox accounts' entries go, and those
+ * it inherits from a project it is in (its group's and any project SID's: the outer project's, whose next generation
+ * would not reach them here, and which are not this one's to keep). Denies first, then allows, each in the order they
+ * were.
  */
-export function rewrittenRoot(dacl: Acl, { personSid, accountSids }: { readonly personSid: string; readonly accountSids: readonly string[] }): Acl | undefined {
+export function rewrittenRoot(dacl: Acl, { personSid, accountSids, groupSids = [] }: { readonly personSid: string; readonly accountSids: readonly string[]; readonly groupSids?: readonly string[] }): Acl | undefined {
   const accounts = new Set(accountSids.map(normalSid))
   if (!dacl.aces.some((entry) => passesIntoProject(entry, accounts))) return undefined
+  const groups = new Set(groupSids.map(normalSid))
   const denies: Ace[] = []
   const allows: Ace[] = []
   for (const entry of dacl.aces) {
     if (accounts.has(entry.sid)) continue
+    if (!isExplicit(entry) && (groups.has(entry.sid) || isProjectSid(entry.sid))) continue
     const sid = entry.sid === CREATOR_OWNER_SID && allowsWrite(entry) && inheritable(entry) ? personSid : entry.sid === EVERYONE_SID && allowsWrite(entry) ? AUTHENTICATED_USERS_SID : entry.sid
     const copy = isExplicit(entry) && sid === entry.sid ? entry : copiedAs(entry, sid)
     ;(ALLOW_TYPES.has(entry.type) ? allows : denies).push(copy)
@@ -455,6 +460,8 @@ export function rewrittenRoot(dacl: Acl, { personSid, accountSids }: { readonly 
 export interface RootRewrite {
   readonly personSid: string
   readonly accountSids: readonly string[]
+  /** Fieldbook's groups: what the folder inherits of theirs (from a project it is in) is not kept. */
+  readonly groupSids?: readonly string[]
   /** Fieldbook's own entries on the folder: never part of what it was. */
   readonly ours: (entry: Ace) => boolean
   /** What the folder's DACL was before Fieldbook first rewrote it, where the record says (kept, never worked out again). */
@@ -1360,7 +1367,7 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
   const earlierRoot = earlier?.root ?? []
   const keptRoot = earlierRoot.filter((text) => wanted.some((entry) => sameAce(entry, parseAce(text))))
   const dropNow = regrouped ? [] : earlierRoot.filter((text) => !keptRoot.includes(text))
-  const rewrite: RootRewrite = { personSid: ids.personSid, accountSids, ours: oursOnRoot(earlierRoot, groupSids), before: rootBefore }
+  const rewrite: RootRewrite = { personSid: ids.personSid, accountSids, groupSids, ours: oursOnRoot(earlierRoot, groupSids), before: rootBefore }
   const root = await writeRoot(backend, real, { wanted, drop: dropNow, label: projectLabel(), rewrite })
   const label = root.labelSet ? { set: projectLabel().raw, before: root.labelBefore } : earlier?.label
   const base: ProjectRecord = {
@@ -1455,7 +1462,7 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
   try {
     // The folder's own entries checked again, and rewritten where something from above passes in now (a folder above
     // it given Everyone's write since, say).
-    const again = await writeRoot(backend, record.real, { wanted: projectAces(record.ids), label: projectLabel(), rewrite: { personSid: record.ids.personSid, accountSids, ours: oursOnRoot(record.root, [record.ids.groupSid]), before: rootBefore } })
+    const again = await writeRoot(backend, record.real, { wanted: projectAces(record.ids), label: projectLabel(), rewrite: { personSid: record.ids.personSid, accountSids, groupSids: [record.ids.groupSid], ours: oursOnRoot(record.root, [record.ids.groupSid]), before: rootBefore } })
     root = unique([...root, ...again.added])
     rootBefore ??= again.rootBefore
     if (again.labelSet) label = { set: projectLabel().raw, before: label?.before ?? again.labelBefore }

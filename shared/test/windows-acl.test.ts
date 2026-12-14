@@ -920,6 +920,9 @@ describe('a project under a folder that passes writes in (T2, T3)', () => {
     // An account's own entry (allowed anything) goes; a deny stays first, an explicit entry stays as it was.
     const mixed = parseSddl(`D:AI(A;OICI;0x1301bf;;;${GROUP})(A;;FA;;;${ACCOUNT})(D;OICIID;WD;;;BU)(A;OICIID;FA;;;SY)`).dacl ?? under
     expect(aclText('D', rewrittenRoot(mixed, rewrite) ?? mixed)).toBe(`D:PAI(D;OICI;WD;;;BU)(A;OICI;0x1301bf;;;${GROUP})(A;OICI;FA;;;SY)`)
+    // In another project (nested): what it inherits of that project's (its group's, its SID's) is not kept as its own.
+    const nested = parseSddl(`D:AI(A;OICIID;0x1301bf;;;${GROUP})(A;OICIID;0x1301bf;;;${PROJECT_SID})(A;OICIIOID;GA;;;CO)(A;OICIID;FA;;;SY)`).dacl ?? under
+    expect(aclText('D', rewrittenRoot(nested, { ...rewrite, groupSids: [GROUP] }) ?? nested)).toBe(`D:PAI(A;OICIIO;GA;;;${PERSON})(A;OICIID;FA;;;SY)`.replace('OICIID', 'OICI'))
     // Nothing that passes in: left as it is (a project in the profile, CREATOR OWNER's reads, one not carried down).
     for (const text of [ROOT_BEFORE, 'D:AI(A;OICIIOID;GR;;;CO)(A;OICIID;FA;;;SY)', 'D:AI(A;;FA;;;CO)(A;OICIID;FA;;;SY)', 'D:AI(A;OICIID;0x1200a9;;;WD)']) {
       expect(rewrittenRoot(parseSddl(text).dacl ?? under, rewrite)).toBeUndefined()
