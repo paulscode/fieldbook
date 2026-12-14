@@ -99,6 +99,10 @@ describe('restoreFiles', () => {
     expect(bornAfter({ birthtimeMs: 3000, ctimeMs: 3000 }, 1000, true)).toBe(true)
     expect(bornAfter({ birthtimeMs: 0, ctimeMs: 0 }, 0, true)).toBe(false)
     expect(bornAfter({ birthtimeMs: 500, ctimeMs: 500 }, 1000, true)).toBe(false)
+    // The time is rounded down to its millisecond: a birth time in that millisecond may be from before it.
+    expect(bornAfter({ birthtimeMs: 1000.4, ctimeMs: 3000 }, 1000)).toBe(false)
+    expect(bornAfter({ birthtimeMs: 1000.999, ctimeMs: 1000.999 }, 1000, true)).toBe(false)
+    expect(bornAfter({ birthtimeMs: 1001, ctimeMs: 3000 }, 1000)).toBe(true)
   })
 
   /**

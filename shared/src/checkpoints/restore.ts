@@ -262,10 +262,15 @@ function errorText(error: unknown): string {
  * Whether the file system says a folder was born after a time. Only a real birth time proves it: where there is none
  * (0, or the change time put in its place where statx is not available), it was not. A birth time equal to the change
  * time is taken as real only where `realBirthTimes` says the file system keeps real ones (birth-times.ts).
+ *
+ * The time is a whole millisecond (Date.now(), or dsh's), rounded down, while a birth time has a fraction: one in the
+ * same millisecond may be from before the time, so only a birth time a millisecond or more after it counts. Both ways
+ * this is used, that errs toward "there before": Undo keeps the folder, and the nested-git guard leaves the `.git` (as
+ * the guard moved, on CI, a `.git` made just before a session began).
  */
 export function bornAfter(status: { readonly birthtimeMs: number; readonly ctimeMs: number }, time: number, realBirthTimes = false): boolean {
   const born = status.birthtimeMs
-  return born > 0 && (realBirthTimes || born !== status.ctimeMs) && born >= time
+  return born > 0 && (realBirthTimes || born !== status.ctimeMs) && born >= Math.floor(time) + 1
 }
 
 /** The folders (relative) that hold the paths of a tree: every parent of every path. */

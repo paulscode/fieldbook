@@ -486,6 +486,17 @@ describe('NestedGitGuard', () => {
       if (born.birthtimeMs > 0) expect(await movedAside(join(project, 'early'))).toBe(true)
     })
 
+    it('leaves a .git born in the millisecond the session began, before it: that time is rounded down (S4)', async () => {
+      await plant(join(project, 'early', '.git'))
+      const born = await lstat(join(project, 'early', '.git'))
+      const guard = make({ realBirthTimes: async () => true })
+      // As on CI, where the session began a fraction of a millisecond after the .git was made: Date.now() gave the same
+      // millisecond, rounded down, so the birth time was at or after it.
+      guard.sessionStarted(project, 's1', { at: Math.floor(born.birthtimeMs) })
+      await guard.settled()
+      expect(await gits(join(project, 'early'))).toEqual(['.git'])
+    })
+
     it('trusts no birth time on an overlay file system (S4)', async () => {
       await plant(join(project, 'early', '.git'))
       const guard = make({ realBirthTimes: async () => true, isOverlay: async () => true })
