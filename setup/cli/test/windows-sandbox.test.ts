@@ -208,9 +208,11 @@ describe("CI's Windows run (test/windows/run.ps1)", () => {
   // profile (found on Server 2019: the whole run went by before the suite said its probe did not exist).
   it('refuses, before setup, a copy of the repository in the profile, where the sandbox cannot read the probes', () => {
     const script = readFileSync(new URL('../../../test/windows/run.ps1', import.meta.url), 'utf8')
-    const refusal = script.search(/if \("\$PSScriptRoot\\"\.ToLowerInvariant\(\)\.StartsWith\(\$profileKey\)\) \{ throw /)
+    const refusal = script.search(/if \("\$\(& \$real \$PSScriptRoot\)\\"\.ToLowerInvariant\(\)\.StartsWith\(\$profileKey\)\) \{ throw /)
     expect(refusal).toBeGreaterThan(0)
-    expect(script).toContain(`$profileKey = "$($env:USERPROFILE.TrimEnd('\\'))\\".ToLowerInvariant()`)
+    // Both compared by their real paths (a junction, an 8.3 name), through Node's realpath.native.
+    expect(script).toContain(`$profileKey = "$((& $real $env:USERPROFILE).TrimEnd('\\'))\\".ToLowerInvariant()`)
+    expect(script).toContain('realpathSync.native(process.argv[1])')
     expect(refusal).toBeLessThan(script.indexOf("Step 'setup'"))
   })
 })

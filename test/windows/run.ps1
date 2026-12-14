@@ -50,8 +50,10 @@ if ($Part -ne 'install-only') {
   if (-not $Server) { throw 'run.ps1: give the server (-Server URL).' }
   if (-not $Token -or -not (Test-Path -LiteralPath $Token)) { throw "run.ps1: there is no token file $Token." }
   # The W6 escape suite's probes (runner\) are run by the sandbox account, which cannot read the person's profile.
-  $profileKey = "$($env:USERPROFILE.TrimEnd('\'))\".ToLowerInvariant()
-  if ("$PSScriptRoot\".ToLowerInvariant().StartsWith($profileKey)) { throw "run.ps1: this copy of the repository is in your profile ($PSScriptRoot), which the sandbox account cannot read, so the escape suite could not run its probes: put it outside (as C:\fb\r)." }
+  # Both by their real paths (a profile reached through a junction, an 8.3 name), as Node's realpath gives them.
+  $real = { param([string]$Path) try { $found = & node -e 'process.stdout.write(require(''node:fs'').realpathSync.native(process.argv[1]))' $Path; if ($LASTEXITCODE -eq 0 -and $found) { $found } else { $Path } } catch { $Path } }
+  $profileKey = "$((& $real $env:USERPROFILE).TrimEnd('\'))\".ToLowerInvariant()
+  if ("$(& $real $PSScriptRoot)\".ToLowerInvariant().StartsWith($profileKey)) { throw "run.ps1: this copy of the repository is in your profile ($PSScriptRoot), which the sandbox account cannot read, so the escape suite could not run its probes: put it outside (as C:\fb\r)." }
 }
 
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
