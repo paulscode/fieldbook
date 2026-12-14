@@ -1815,9 +1815,11 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect(await backend.read(join(project, 'sub', 'made.txt'))).toMatch(/\(A;ID;FA;;;AU\)/)
     expect((await removeProjectAccess(backend, granted.record)).failed).toEqual([])
     const after = await Promise.all(paths.map((path) => backend.read(path)))
-    // As before, the DACLs' auto-inherited flag aside (taking entries back leaves it set, as run.ps1 says).
-    const plain = (text: string): string => text.replace(/^D:(P?)AI/, 'D:$1')
+    // As before, the DACLs' auto-inherited flag aside (taking entries back leaves it set, as run.ps1 says), and with no
+    // label (taking the Low label back leaves an empty label part, S:AINO_ACCESS_CONTROL, where there was none).
+    const plain = (text: string): string => text.replace(/^D:(P?)AI/, 'D:$1').replace(/S:.*$/, '')
     expect(after.map(plain)).toEqual(before.map(plain))
+    for (const text of after) expect(parseSddl(text).label?.aces ?? []).toEqual([])
   })
 
   it('writes an entry on the way exactly: what is in the folder is not worked out again (SetSecurityInfo would)', async () => {
