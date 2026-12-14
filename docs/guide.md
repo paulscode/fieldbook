@@ -502,12 +502,20 @@ began it: unprompted activity is never silent.
 The agent runs commands (tests, builds, `git status`) in a sandbox, where the sandbox can start (doctor and the
 Privacy panel say whether it does). In the sandbox, commands:
 
-- can write only in the session's folder. One exception: a file in the folder that is a **hard link** (the same file
-  is also somewhere else, as pnpm links `node_modules` into its store) is changed everywhere it is when a command
-  changes it. On Windows, Fieldbook keeps commands from changing or removing such files (they can still read them, so
-  removing or reinstalling `node_modules` is a command to run outside the sandbox), and puts them back as they were when
-  you forget the folder; on Linux and macOS it cannot, and doctor says which folders have them. To keep a project's packages apart from pnpm's
-  store, set `package-import-method=copy` in the project's `.npmrc` and install again;
+- can write only in the session's folder. Files in the folder that are **hard links** (the same file is also
+  somewhere else, as pnpm links `node_modules` into its store, which every other project on the computer uses) would
+  be changed everywhere they are by a command that changed them, so Fieldbook keeps commands from changing, moving or
+  removing them: they can still read them, so removing or reinstalling `node_modules` is a command to run outside the
+  sandbox, or set `package-import-method=copy` in the project's `.npmrc` and install again (packages are then copies,
+  which commands may change). On Windows, Fieldbook puts them back as they were when you forget the folder. On Linux
+  and macOS, Fieldbook looks the folder through when a session starts there and before each tool call where it has not
+  yet; until it has, commands can only read the folder, and say so. Where many such files are in one folder that holds
+  nothing else of yours (pnpm's `node_modules/.pnpm/<package>`, or `node_modules/.pnpm` itself in a big project),
+  that folder is kept read-only whole; and where the folder cannot be looked through whole (a folder in it you cannot
+  read, or more than two million files), or has such files in too many places, commands can only read it. A hard link
+  made while a session runs (an install in a terminal) is kept read-only from Fieldbook's next look (within ten
+  minutes, or the next session), not before. Doctor says which folders have them, and what is kept read-only. Commands
+  are also told to have pnpm copy or clone packages rather than link them;
 - cannot see Fieldbook's own files (the token among them) or your desktop session (the screen, keyboard and clipboard
   of the session you are logged in to);
 - see the project's `.git` and editor settings as read-only;

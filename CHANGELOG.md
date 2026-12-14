@@ -41,3 +41,8 @@ preview, with DeepSeek Harness 0.2.2-rc.5 on Node 24.22.3. The setup bundle for 
   repository), or a changed config or hook of one already there, which your git or VS Code's git extension would
   open and run programs from, is moved aside at once and the panel says so (macOS's sandbox refuses a new `.git`
   outright).
+  Files in the folder that are hard links to files elsewhere (pnpm's `node_modules`, linked into its store) are kept
+  read-only to commands on every system, so that a command cannot change the store every other project runs code
+  from: on Linux and macOS from Fieldbook's look through the folder when a session starts and before each tool call,
+  and a folder it could not look through whole is read-only to commands. Removing or reinstalling `node_modules` in
+  such a project is for a terminal outside the sandbox, or set `package-import-method=copy`.
