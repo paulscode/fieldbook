@@ -74,8 +74,8 @@ const DENY_TYPES = new Set(['D', 'OD', 'XD'])
 /**
  * The rights that reach a file's content or its security: reading or listing it, any write, appending, its extended
  * attributes and attributes, deleting it or what is in it, changing its permissions or owner, and the generic rights.
- * FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE and traversal alone are not (the sandbox's group has the first on the
- * folders on the way to Fieldbook's Node: W3).
+ * FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE and traversal alone are not (the sandbox's group has the first and
+ * the third on the folders on the way to Fieldbook's Node: acl.ts RIGHTS.folderOnTheWay).
  */
 const REACHING_RIGHTS = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000 | 0x80000000
 

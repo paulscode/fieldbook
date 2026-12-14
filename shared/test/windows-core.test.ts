@@ -123,8 +123,10 @@ describe("who may reach Fieldbook's files, by their security", () => {
     expect(judgeWindowsSecurity(`O:${PERSON}D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;${PERSON})`, PERSON)).toEqual({ kind: 'ok' })
     // Owned by the Administrators (an administrator's files can be), inherited entries, an inherit-only one for others.
     expect(judgeWindowsSecurity(`O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;${PERSON})(A;OICIIO;FA;;;CO)`, PERSON)).toEqual({ kind: 'ok' })
-    // A deny entry, and an entry that reads attributes alone (the sandbox's group, on the folders on the way).
+    // A deny entry, and an entry that reads attributes alone, with SYNCHRONIZE or without (the sandbox's group, on the
+    // folders on the way).
     expect(judgeWindowsSecurity(`O:${PERSON}D:(D;;FA;;;WD)(A;;FA;;;${PERSON})(A;;0x80;;;${OTHER})`, PERSON)).toEqual({ kind: 'ok' })
+    expect(judgeWindowsSecurity(`O:${PERSON}D:(A;;FA;;;${PERSON})(A;;0x100080;;;${OTHER})`, PERSON)).toEqual({ kind: 'ok' })
     // The computer's built-in Administrator account, as GitHub's runners list it on the profile's folders.
     expect(judgeWindowsSecurity(`O:${PERSON}D:AI(A;OICIID;FA;;;LA)(A;OICIID;FA;;;S-1-5-21-1-2-3-500)(A;OICIID;FA;;;${PERSON})`, PERSON, 'S-1-5-21-1-2-3')).toEqual({ kind: 'ok' })
     // Another computer's or a domain's -500 is not this computer's Administrator.

@@ -75,7 +75,13 @@ export const RIGHTS = {
   readControl: 0x20000,
   writeDac: 0x40000,
   writeOwner: 0x80000,
-  readAttributes: 0x80,
+  /**
+   * FILE_READ_ATTRIBUTES and SYNCHRONIZE: what the group has on each folder on the way to Fieldbook's Node in the
+   * profile (readPlan). Not FILE_READ_ATTRIBUTES alone: where Windows has no GetFileInformationByName (before Windows 11
+   * 24H2 and Server 2025), Node's lstat opens the folder with CreateFileW, which asks for SYNCHRONIZE as well (measured
+   * on Server 2019, build 17763: refused with the attributes alone, EPERM). SYNCHRONIZE only lets a handle be waited on.
+   */
+  folderOnTheWay: 0x100080,
 } as const
 
 /** OWNER RIGHTS: an entry for it replaces what every owner may do by being the owner. */
@@ -1356,8 +1362,9 @@ function unique(items: readonly string[]): string[] {
 
 /**
  * What the group may read outside projects: each folder whole (RX, inherited), and on each folder on the way to it
- * inside the person's profile its attributes alone (not inherited, no listing), which Node's realpath looks at (W1:
- * it fails EPERM otherwise). Folders outside the profile need nothing: "Users" may read them.
+ * inside the person's profile its attributes alone, with SYNCHRONIZE (RIGHTS.folderOnTheWay: not inherited, no
+ * listing), which Node's realpath looks at (W1: it fails EPERM otherwise). Folders outside the profile need nothing:
+ * "Users" may read them.
  */
 export function readPlan(home: string, folders: readonly string[], groupSid: string): { readonly path: string; readonly aces: readonly Ace[] }[] {
   const plan = new Map<string, { path: string; aces: Ace[] }>()
@@ -1371,7 +1378,7 @@ export function readPlan(home: string, folders: readonly string[], groupSid: str
     for (const part of parts.slice(0, -1)) {
       at = win32.join(at, part)
       const key = at.toLowerCase()
-      if (!plan.has(key)) plan.set(key, { path: at, aces: [ace('A', [], RIGHTS.readAttributes, groupSid)] })
+      if (!plan.has(key)) plan.set(key, { path: at, aces: [ace('A', [], RIGHTS.folderOnTheWay, groupSid)] })
     }
   }
   return [...plan.values()]

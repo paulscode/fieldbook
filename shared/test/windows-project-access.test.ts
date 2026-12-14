@@ -193,12 +193,31 @@ describe('setup and uninstall', () => {
     expect(failed).toEqual([])
     for (const text of backend.state.values()) expect(text).not.toContain(GROUP)
     expect(backend.state.get(PROJECT)).toContain(newGroup)
-    expect(backend.state.get(`${home}\\AppData`)).toContain(`(A;;0x80;;;${newGroup})`)
+    expect(backend.state.get(`${home}\\AppData`)).toContain(`(A;;0x100080;;;${newGroup})`)
     expect(record.reads).toHaveLength(5)
     const removed = await removeAllAccess(backend, record)
     expect(removed.failed).toEqual([])
     expect(removed.record).toEqual({ v: 1, projects: [], reads: [] })
     for (const text of backend.state.values()) expect(text).toBe(BEFORE)
+  })
+
+  it('adds SYNCHRONIZE on the folders on the way where an earlier setup gave their attributes alone, and uninstall takes both back', async () => {
+    const home = 'C:\\Users\\you'
+    const way = [`${home}\\AppData`, `${home}\\AppData\\Local`, `${home}\\AppData\\Local\\Fieldbook`, `${home}\\AppData\\Local\\Fieldbook\\data`]
+    const node = `${home}\\AppData\\Local\\Fieldbook\\data\\node`
+    // What a setup before this change left: FILE_READ_ATTRIBUTES alone on each folder on the way, recorded.
+    const earlier = `D:AI(A;;0x80;;;${GROUP})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`
+    const backend = memoryBackend({ ...Object.fromEntries(way.map((path) => [path, earlier])), [node]: `D:AI(A;OICI;0x1200a9;;;${GROUP})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})` })
+    const record = { v: 1 as const, projects: [], reads: [...way.map((path) => ({ path, added: [`(A;;0x80;;;${GROUP})`] })), { path: node, added: [`(A;OICI;0x1200a9;;;${GROUP})`] }] }
+    const again = await reapplyAccess(backend, record, { groupSid: GROUP, personSid: PERSON, home, readFolders: [node] })
+    expect(again.failed).toEqual([])
+    for (const path of way) {
+      expect(backend.state.get(path)).toContain(`(A;;0x100080;;;${GROUP})`)
+      expect(again.record.reads.find((entry) => entry.path === path)?.added).toEqual([`(A;;0x80;;;${GROUP})`, `(A;;0x100080;;;${GROUP})`])
+    }
+    const removed = await removeAllAccess(backend, again.record)
+    expect(removed.failed).toEqual([])
+    for (const path of way) expect(backend.state.get(path)).toBe(BEFORE)
   })
 
   it('writes markers the runner reads, and reads a record it cannot read as empty', async () => {

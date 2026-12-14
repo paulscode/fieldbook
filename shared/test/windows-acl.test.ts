@@ -865,14 +865,24 @@ describe('read grants and tool folders', () => {
     const plan = readPlan(home, [`${data}\\node`, `${data}\\dsh`, `${data}\\windows`, 'C:\\Program Files\\Tool'], GROUP)
     expect(plan.map((step) => [step.path, step.aces.map((entry) => entry.raw).join('')])).toEqual([
       [`${data}\\node`, `(A;OICI;0x1200a9;;;${GROUP})`],
-      [`${home}\\AppData`, `(A;;0x80;;;${GROUP})`],
-      [`${home}\\AppData\\Local`, `(A;;0x80;;;${GROUP})`],
-      [`${home}\\AppData\\Local\\Fieldbook`, `(A;;0x80;;;${GROUP})`],
-      [data, `(A;;0x80;;;${GROUP})`],
+      [`${home}\\AppData`, `(A;;0x100080;;;${GROUP})`],
+      [`${home}\\AppData\\Local`, `(A;;0x100080;;;${GROUP})`],
+      [`${home}\\AppData\\Local\\Fieldbook`, `(A;;0x100080;;;${GROUP})`],
+      [data, `(A;;0x100080;;;${GROUP})`],
       [`${data}\\dsh`, `(A;OICI;0x1200a9;;;${GROUP})`],
       [`${data}\\windows`, `(A;OICI;0x1200a9;;;${GROUP})`],
       ['C:\\Program Files\\Tool', `(A;OICI;0x1200a9;;;${GROUP})`],
     ])
+  })
+
+  it('gives each folder on the way what CreateFileW asks for to read its attributes, and nothing that lists, reads or traverses it', () => {
+    // FILE_READ_ATTRIBUTES | SYNCHRONIZE: CreateFileW adds both to every open, which Node's lstat makes where Windows
+    // has no GetFileInformationByName (Server 2019, build 17763: refused, EPERM, with FILE_READ_ATTRIBUTES alone).
+    expect(RIGHTS.folderOnTheWay).toBe(0x80 | 0x100000)
+    // Not FILE_LIST_DIRECTORY (1), FILE_READ_DATA's, FILE_READ_EA (8), FILE_TRAVERSE (0x20), READ_CONTROL or a generic right.
+    expect(RIGHTS.folderOnTheWay & (0x1 | 0x8 | 0x20 | 0x20000 | 0xf0000000)).toBe(0)
+    const step = readPlan(home, [`${home}\\AppData\\Local\\Fieldbook\\data\\node`], GROUP).find((entry) => entry.path === `${home}\\AppData`)
+    expect(step?.aces.map((entry) => [entry.mask, entry.flags.join('')])).toEqual([[0x100080, '']])
   })
 
   it("lists the PATH's folders in the profile, a tool manager's whole folder where its entry holds shims, and leaves out Fieldbook's and the app aliases", () => {

@@ -13,9 +13,10 @@
 //   password kept with DPAPI in the configuration folder (windowsSandboxAccounts names the files), the accounts'
 //   profiles read-only to commands (what Windows labels Low there, AppData\LocalLow and the like, raised to Medium), the
 //   filtering platform's filters for WINDOWS_SANDBOX_ACCOUNT and the proxy's one port. Still to do (W5, each run of
-//   setup): read access for the group to Fieldbook's Node, dsh and this runner, and FILE_READ_ATTRIBUTES alone on each
-//   folder on the way to them in the profile, which Node's realpath looks at. Grants name the group by its SID, which
-//   an uninstall and a new install change: setup grants again each time.
+//   setup): read access for the group to Fieldbook's Node, dsh and this runner, and FILE_READ_ATTRIBUTES with
+//   SYNCHRONIZE alone on each folder on the way to them in the profile, which Node's realpath looks at (acl.ts
+//   RIGHTS.folderOnTheWay). Grants name the group by its SID, which an uninstall and a new install change: setup grants
+//   again each time.
 // - W3 (the session's ACLs, acl.ts and project-access.ts): each project granted to WINDOWS_SANDBOX_GROUP (never to an
 //   account: the account's SID is one of the restricted token's, so a grant to it would let every project's commands
 //   write there) and to projectWriteSid, and labelled Low integrity, inheritably, through the API; the protected names
