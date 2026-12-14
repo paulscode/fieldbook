@@ -266,6 +266,14 @@ export function sameAce(a: Ace, b: Ace): boolean {
 
 const isExplicit = (entry: Ace): boolean => !entry.flags.includes('ID')
 
+/**
+ * Whether adding or taking off these entries changes only the object itself: none is carried down (no OI or CI), so
+ * what is in a folder inherits the same either way, and the change may be written exactly (writeExact).
+ */
+export function isFlatChange(entries: readonly Ace[]): boolean {
+  return entries.length > 0 && entries.every((entry) => entry.type !== 'ML' && !entry.flags.includes('OI') && !entry.flags.includes('CI'))
+}
+
 /** An ACL's text. */
 export function aclText(prefix: 'D' | 'S', acl: Acl): string {
   return `${prefix}:${acl.flags}${acl.aces.map((entry) => entry.raw).join('')}`
@@ -589,7 +597,7 @@ export const EMPTY_RECORD: AccessRecord = { v: 1, projects: [], reads: [] }
  * @returns the entries added (SDDL), and the label it had before, where one was set.
  * @throws where the path has no DACL (null DACL: everyone may do anything there; it is left as it is), or Windows refused.
  */
-export async function addToPath(backend: AclBackend, path: string, wanted: readonly Ace[], label?: Ace, { root, before }: { readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined } = {}): Promise<{ readonly added: readonly string[]; readonly labelBefore: string | undefined; readonly labelSet: boolean }> {
+export async function addToPath(backend: AclBackend, path: string, wanted: readonly Ace[], label?: Ace, { root, before, exactIfFlat = false }: { readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined; readonly exactIfFlat?: boolean } = {}): Promise<{ readonly added: readonly string[]; readonly labelBefore: string | undefined; readonly labelSet: boolean }> {
   return withTarget(backend, path, root === undefined ? undefined : { root }, async (target) => {
     const now = parseSddl(await target.read())
     if (now.dacl === null) throw new Error(`${path} has no access control list (anyone may do anything there): Fieldbook leaves it as it is`)
@@ -599,10 +607,11 @@ export async function addToPath(backend: AclBackend, path: string, wanted: reado
     if (merged.added.length === 0 && !labelSet) return { added: [], labelBefore: undefined, labelSet: false }
     // What must be done before entries are carried down from here (the hard-linked files in it protected).
     await before?.()
-    await target.write({
-      dacl: merged.added.length > 0 ? aclText('D', merged.acl) : undefined,
-      label: labelSet && label !== undefined ? `S:${label.raw}` : undefined,
-    })
+    const change = { dacl: merged.added.length > 0 ? aclText('D', merged.acl) : undefined, label: labelSet && label !== undefined ? `S:${label.raw}` : undefined }
+    // exactIfFlat: nothing added that is carried down (isFlatChange) is written exactly, where the backend can, so that
+    // Windows does not work out again what everything under the folder inherits (SetSecurityInfo walks all of it).
+    if (exactIfFlat && !labelSet && isFlatChange(merged.added) && target.writeExact !== undefined) await target.writeExact(change)
+    else await target.write(change)
     return { added: merged.added.map((entry) => entry.raw), labelBefore: labelSet ? explicitLabel?.raw : undefined, labelSet }
   })
 }
@@ -611,7 +620,7 @@ export async function addToPath(backend: AclBackend, path: string, wanted: reado
  * Take entries off a path's DACL: those named (SDDL, compared as grants), and any explicit entry for one of `sids`.
  * A path that is gone is left. @returns how many were taken off.
  */
-export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }, { rewrite = false, root, before }: { readonly rewrite?: boolean; readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined } = {}): Promise<number> {
+export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }, { rewrite = false, root, before, exactIfFlat = false }: { readonly rewrite?: boolean; readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined; readonly exactIfFlat?: boolean } = {}): Promise<number> {
   try {
     return await withTarget(backend, path, root === undefined ? undefined : { root }, async (target) => {
       const text = await target.read()
@@ -634,7 +643,9 @@ export async function removeFromPath(backend: AclBackend, path: string, named: r
       // Written again, it says its entries are inherited the automatic way (AI), so that Windows carries them down anew.
       const written = acl !== null && rewrite && !acl.flags.includes('AI') && !acl.flags.includes('P') ? { ...acl, flags: `${acl.flags}AI` } : acl
       await before?.()
-      await target.write({ dacl: (removed.length > 0 || rewrite) && written !== null ? aclText('D', written) : undefined, label: labelText })
+      const change = { dacl: (removed.length > 0 || rewrite) && written !== null ? aclText('D', written) : undefined, label: labelText }
+      if (exactIfFlat && !rewrite && labelText === undefined && isFlatChange(removed) && target.writeExact !== undefined) await target.writeExact(change)
+      else await target.write(change)
       return removed.length
     })
   } catch (error) {
@@ -1361,12 +1372,10 @@ function unique(items: readonly string[]): string[] {
 // ---------------------------------------------------------------------------------------------------------------------
 
 /**
- * The folders on the way to a folder inside the person's profile (below the profile, above the folder), each with
- * FILE_READ_ATTRIBUTES and SYNCHRONIZE for the group (RIGHTS.folderOnTheWay: not inherited, no listing): what a
- * command needs to reach the folder by its path. Node's realpath lstat's each one (W1: EPERM otherwise), and Windows
- * PowerShell takes its location from the folder only where it can read each one's attributes (measured on Server 2019:
- * with none, its location was empty and relative paths went to C:\). Nothing for a folder outside the profile:
- * "Users" may read the folders on the way there.
+ * The folders on the way to one of Fieldbook's folders inside the person's profile (below the profile, above the
+ * folder), each with FILE_READ_ATTRIBUTES and SYNCHRONIZE for the group (RIGHTS.folderOnTheWay: not inherited, no
+ * listing): Node's realpath lstat's each one (W1: EPERM otherwise). Nothing for a folder outside the profile: "Users"
+ * may read the folders on the way there. `home` and the folder are compared as given: setup gives both resolved.
  */
 export function wayPlan(home: string, folder: string, groupSid: string): { readonly path: string; readonly aces: readonly Ace[] }[] {
   const homeKey = trimmed(home).toLowerCase()
@@ -1379,6 +1388,84 @@ export function wayPlan(home: string, folder: string, groupSid: string): { reado
     steps.push({ path: at, aces: [ace('A', [], RIGHTS.folderOnTheWay, groupSid)] })
   }
   return steps
+}
+
+/** The SIDs every sandbox account's token holds (Everyone, Authenticated Users, Users, INTERACTIVE). */
+const EVERY_ACCOUNT_SIDS = new Set(['S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4'])
+
+const DENY_ACE_TYPES = new Set(['D', 'OD', 'XD'])
+
+/** GENERIC_ALL, GENERIC_READ and GENERIC_EXECUTE: each, for a folder, gives FILE_READ_ATTRIBUTES and SYNCHRONIZE. */
+const GENERIC_WAY = 0x10000000 | 0x80000000 | 0x20000000
+
+/**
+ * Whether a folder's DACL already lets the sandbox accounts reach it on the way to a project: an entry that applies to
+ * the folder itself (not inherit-only) allows FILE_READ_ATTRIBUTES and SYNCHRONIZE (or a generic read) to the group or
+ * to a SID every account holds, and no such entry denies either. An entry it cannot read counts against.
+ */
+export function wayOpen(sddl: string, groupSid: string): boolean {
+  const { dacl } = parseSddl(sddl)
+  if (dacl === null) return true
+  const group = normalSid(groupSid)
+  let allowed = false
+  for (const entry of dacl.aces) {
+    if (entry.flags.includes('IO') || !(EVERY_ACCOUNT_SIDS.has(entry.sid) || entry.sid === group)) continue
+    if (entry.mask === undefined) return false
+    const generic = (entry.mask & GENERIC_WAY) !== 0
+    if (DENY_ACE_TYPES.has(entry.type) && (generic || (entry.mask & RIGHTS.folderOnTheWay) !== 0)) return false
+    if (entry.type === 'A' && (generic || (entry.mask & RIGHTS.folderOnTheWay) === RIGHTS.folderOnTheWay)) allowed = true
+  }
+  return allowed
+}
+
+/**
+ * The folders on the way to a project, from the one under the top of its drive to the one holding it, but those that
+ * are, or are in, a recorded project (`projectRoots`: they have that project's grant, inherited, and a command there
+ * could put a link on the way to them).
+ */
+export function projectWayFolders(folder: string, projectRoots: readonly string[]): string[] {
+  const target = trimmed(folder)
+  const roots = projectRoots.map((root) => trimmed(root).toLowerCase())
+  const inProject = (path: string): boolean => roots.some((root) => path.toLowerCase() === root || path.toLowerCase().startsWith(`${root}\\`))
+  const folders: string[] = []
+  let at = target.slice(0, 3)
+  for (const part of target.slice(3).split('\\').filter((each) => each !== '').slice(0, -1)) {
+    at = win32.join(at, part)
+    if (!inProject(at)) folders.push(at)
+  }
+  return folders
+}
+
+/**
+ * What the group needs on the way to a project, anywhere (W17763: Windows PowerShell takes no location from a folder,
+ * and Node's realpath fails, where a folder on the way cannot be looked at; measured on Server 2019 for a project deep
+ * in the profile): RIGHTS.folderOnTheWay on each folder on the way (projectWayFolders) whose DACL does not already let
+ * the accounts reach it (wayOpen): the profile's folders, or a folder kept to its owner elsewhere. Read, not written.
+ * @returns the steps (for grantReads), and the folders whose permissions could not be read.
+ */
+export async function projectWayPlan(backend: AclBackend, folder: string, groupSid: string, projectRoots: readonly string[]): Promise<{ readonly steps: readonly { readonly path: string; readonly aces: readonly Ace[] }[]; readonly failed: readonly string[] }> {
+  const steps: { path: string; aces: Ace[] }[] = []
+  const failed: string[] = []
+  for (const path of projectWayFolders(folder, projectRoots)) {
+    try {
+      if (!wayOpen(await backend.read(path), groupSid)) steps.push({ path, aces: [ace('A', [], RIGHTS.folderOnTheWay, groupSid)] })
+    } catch (error) {
+      // Gone (a recorded project removed since): nothing to reach.
+      if (isGone(error)) continue
+      failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return { steps, failed }
+}
+
+/** Reads with the steps' entries recorded as added, before they are written (a grant cut short is still taken back). */
+export function withPlannedReads(reads: readonly PathRecord[], steps: readonly { readonly path: string; readonly aces: readonly Ace[] }[]): PathRecord[] {
+  const byPath = new Map(reads.map((entry) => [entry.path.toLowerCase(), entry]))
+  for (const step of steps) {
+    const earlier = byPath.get(step.path.toLowerCase())
+    byPath.set(step.path.toLowerCase(), { path: earlier?.path ?? step.path, added: unique([...(earlier?.added ?? []), ...step.aces.map((entry) => entry.raw)]) })
+  }
+  return [...byPath.values()]
 }
 
 /**
@@ -1401,7 +1488,7 @@ export async function grantReads(backend: AclBackend, reads: readonly PathRecord
   const failed: string[] = []
   for (const step of plan) {
     try {
-      const { added } = await addToPath(backend, step.path, step.aces)
+      const { added } = await addToPath(backend, step.path, step.aces, undefined, { exactIfFlat: true })
       const earlier = byPath.get(step.path.toLowerCase())
       byPath.set(step.path.toLowerCase(), { path: step.path, added: unique([...(earlier?.added ?? []), ...added]) })
     } catch (error) {
@@ -1418,7 +1505,7 @@ export async function removeReads(backend: AclBackend, reads: readonly PathRecor
     try {
       // Only the entries Fieldbook added, and its group's: the attributes entries on the person's own folders are
       // matched by SID, never everything on those folders.
-      await removeFromPath(backend, entry.path, entry.added, groupSids)
+      await removeFromPath(backend, entry.path, entry.added, groupSids, undefined, { exactIfFlat: true })
     } catch (error) {
       failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
     }

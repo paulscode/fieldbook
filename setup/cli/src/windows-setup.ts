@@ -18,7 +18,7 @@
 //   then the elevated step's undo (one UAC prompt), its report, and the DPAPI files removed.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { readFile, realpath } from 'node:fs/promises'
 import { dirname, win32 } from 'node:path'
 import {
   ACCESS_LOCK_FILE_NAME,
@@ -258,6 +258,23 @@ export interface WindowsNative {
   readonly groupSid: () => string | undefined
   readonly accountSids: () => string[]
   readonly backend: () => AclBackend
+  /**
+   * A folder's real path (links and 8.3 names followed), where it can be told: the profile and Fieldbook's folders are
+   * compared as Windows names them (readPlan), not as USERPROFILE spells them. Left out (tests): as given.
+   */
+  readonly realPath?: ((path: string) => Promise<string>) | undefined
+}
+
+/** The profile and the folders to read, each by its real path where it can be told (WindowsNative.realPath). */
+async function realReads(native: WindowsNative, home: string, readFolders: readonly string[]): Promise<{ readonly home: string; readonly readFolders: readonly string[] }> {
+  const real = async (path: string): Promise<string> => {
+    try {
+      return (await native.realPath?.(path)) ?? path
+    } catch {
+      return path
+    }
+  }
+  return { home: await real(home), readFolders: await Promise.all(readFolders.map(real)) }
 }
 
 /**
@@ -402,6 +419,7 @@ function nativeOf(koffi: string): WindowsNative {
     },
     accountSids: () => [WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_NET_ACCOUNT].map((name) => localAccountSid(koffi, name)).filter((sid): sid is string => sid !== undefined),
     backend: () => nativeAclBackend(koffi),
+    realPath: (path) => realpath(path),
   }
 }
 
@@ -440,10 +458,10 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
   // Every run: the reads, and every folder granted again under the group's SID now.
   const group = native.groupSid()
   if (group === undefined) return { finding: { ...none, kind: 'failed', why: `the group ${WINDOWS_SANDBOX_GROUP} is not there` }, changes }
-  const home = setup.env['USERPROFILE']
-  if (home === undefined || !win32.isAbsolute(home)) return { finding: { ...none, kind: 'failed', why: 'USERPROFILE does not say where your profile folder is' }, changes }
+  const spelled = setup.env['USERPROFILE']
+  if (spelled === undefined || !win32.isAbsolute(spelled)) return { finding: { ...none, kind: 'failed', why: 'USERPROFILE does not say where your profile folder is' }, changes }
   const record = { windowsRunner: runner.path, koffi, groupSid: group }
-  const readFolders = [setup.nodeDir, setup.dshDir, dirname(runner.path)]
+  const { home, readFolders } = await realReads(native, spelled, [setup.nodeDir, setup.dshDir, dirname(runner.path)])
   const recordFile = accessRecordFile(paths.stateDir)
   // Under the access lock, from the agent's stop to the record's write: never while the agent's supervisor may be
   // changing the same permissions, or reading or writing the same record (a supervisor that starts meanwhile waits).
@@ -501,10 +519,11 @@ export async function grantWindowsReadsAgain(
     if (groupSid === undefined) return { failed: `the group ${WINDOWS_SANDBOX_GROUP} is not there` }
     const personSid = native.personSid()
     const recordFile = accessRecordFile(paths.stateDir)
+    const real = await realReads(native, home, [nodeDir, dshDir, dirname(windowsRunnerPath(paths.dataDir))])
     // Under the access lock, from the agent's stop to the record's write (as setup's step 2).
     return await withAccessLock(paths.stateDir, async () => {
       if ((await stopAgent()) === 'busy') return 'busy'
-      const applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid, personSid, home, readFolders: [nodeDir, dshDir, dirname(windowsRunnerPath(paths.dataDir))] })
+      const applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid, personSid, home: real.home, readFolders: real.readFolders })
       await writeAccessRecord(recordFile, applied.record)
       return applied.failed.length === 0 ? 'done' : { failed: applied.failed.slice(0, 3).join('; ') }
     }, { waitMs: lockWaitMs })

@@ -76,7 +76,9 @@ export declare function noteFailure(
   facts?: { write?: (file: string, text: string, options: { flag: string }) => void; made?: (folder: string, options: { recursive: boolean }) => void; list?: (folder: string) => string[]; now?: () => number },
 ): void
 export declare function windowsPowerShell(systemRoot: string): string
-export declare function unreachableFolder(cwd: string, stat: (path: string) => { isDirectory(): boolean }): { folder: string; why: string } | undefined
+export interface FolderLook { lstat(path: string): { isSymbolicLink(): boolean }; stat(path: string): unknown }
+export declare function unreachableFolder(cwd: string, look: FolderLook): { folder: string; why: string } | undefined
+export declare function checkCommandFolder(native: { ImpersonateLoggedOnUser(token: unknown): number; RevertToSelf(): number; GetLastError(): number }, token: unknown, cwd: string, look?: FolderLook): void
 export declare function choosePowerShell(command: readonly string[], facts: { systemRoot: string; readable: (file: string) => boolean }): string[]
 export declare function profileVariables(facts: { home: string; temp: string; user: string; domain: string }): Record<string, string>
 export declare function cacheVariables(temp: string): Record<string, string>

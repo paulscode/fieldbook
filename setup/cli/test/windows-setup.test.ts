@@ -19,7 +19,7 @@ import { parseWindowsProcesses } from '../src/processes.ts'
 import { bootstrapHolder, LOCK_HOLDER_VARIABLE } from '../src/setup-lock.ts'
 import { windowsBuild, windowsVersionLine, isOnPath } from '../src/system.ts'
 import { userPathScript } from '../src/windows-path.ts'
-import { ACCESS_KEPT_WHY, ACCESS_SKIPPED_BUSY, ACCESS_STALE, ACCESS_STALE_WHY, accessStale, askForWindowsSandbox, parseSandboxRegistry, removeWindowsSandbox, setUpForPerson, setUpWindowsSandbox } from '../src/windows-setup.ts'
+import { ACCESS_KEPT_WHY, ACCESS_SKIPPED_BUSY, ACCESS_STALE, ACCESS_STALE_WHY, accessStale, askForWindowsSandbox, grantWindowsReadsAgain, parseSandboxRegistry, removeWindowsSandbox, setUpForPerson, setUpWindowsSandbox } from '../src/windows-setup.ts'
 import type { ProgramResult, WindowsSandboxAsk, WindowsSandboxFinding, WindowsSandboxSetup } from '../src/windows-setup.ts'
 
 // npm's install of DeepSeek Harness: the real one, but where a test stands in for it (the order of setup's steps).
@@ -408,6 +408,20 @@ describe("the sandbox's administrator step (before the install) and step 2, with
     const kept = await setUpWindowsSandbox(setup, { ...before, accountsReady: true })
     expect(kept.finding).toMatchObject({ kind: 'works', accessSkipped: 'kept', why: ACCESS_KEPT_WHY })
   }
+
+  it('gives the folders on the way to Node by the real path of the profile, however USERPROFILE spells it (8.3, a junction)', async () => {
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: root, USERPROFILE: homedir() }, { platform: process.platform })
+    const written = new Map<string, string>()
+    const backend: AclBackend = { read: async (path) => written.get(path) ?? 'D:(A;;FA;;;SY)', write: async (path, change) => void (change.dacl !== undefined && written.set(path, change.dacl)) }
+    const nodeDir = 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data\\node\\24.22.3'
+    const native = {
+      personSid: () => PERSON, groupSid: () => GROUP, accountSids: () => ACCOUNTS, backend: () => backend,
+      realPath: async (path: string) => path.replace(/^C:\\Users\\YOU~1(?=\\|$)/, 'C:\\Users\\you'),
+    }
+    const done = await grantWindowsReadsAgain(paths, { USERPROFILE: 'C:\\Users\\YOU~1' }, { nodeDir, dshDir: 'C:\\fb\\dsh' }, { stopAgent: async () => 'not-running', native })
+    expect(done).toBe('done')
+    for (const path of ['C:\\Users\\you\\AppData', 'C:\\Users\\you\\AppData\\Local', 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data\\node']) expect(written.get(path)).toContain(`;;;${GROUP})`)
+  })
 
   it("step 2's own failures (koffi, the group, the grants) are not offered again: no administrator prompt would fix them", async () => {
     const { ran, setup, before } = computer({})

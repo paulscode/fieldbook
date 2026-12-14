@@ -8,7 +8,7 @@ import {
   choosePowerShell, commandEnvironment, commandLine, decodeOptions, environmentBlock, FAILURE_STATUS, isPlainWindowsPath, isSid,
   cacheVariables, encodePayload, handlesLine, NAME, noteFailure, PAYLOAD_VARIABLE, parseDshArguments, pipeQuota, profileVariables, projectWriteSid as runnerProjectSid,
   quoteArgument, readPayload, readProxy, readAccess, runner, outcomeNote, RUNNER_NOTES_LIMIT, RUNNER_NOTES_NAME, RunnerError, SECOND_STAGE_START_MS, STATUS_DLL_INIT_FAILED, stage2Environment,
-  unreachableFolder, waitForAccess, watchSecondStage, windowsPowerShell,
+  checkCommandFolder, unreachableFolder, waitForAccess, watchSecondStage, windowsPowerShell,
 } from '../windows/fieldbook-sandbox.mjs'
 import {
   isWindowsRunner, projectWriteSid, WINDOWS_FAILURE_SIGNATURES, WINDOWS_RUNNER_NAME, WINDOWS_RUNNER_NOTES_NAME, windowsKoffiFolder, windowsRunnerArgument,
@@ -378,17 +378,58 @@ describe('the second stage', () => {
 
   it("finds the first folder on the way to the command's folder that cannot be looked at, so that it is not started there", () => {
     const looked: string[] = []
-    const stat = (denied: string[], files: string[] = []) => (path: string) => {
-      looked.push(path)
-      if (denied.includes(path)) throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
-      return { isDirectory: () => !files.includes(path) }
-    }
-    expect(unreachableFolder('C:\\Users\\you\\fb\\proj\\', stat([]))).toBeUndefined()
+    // A stand-in for Node's lstat and stat: `denied` cannot be looked at, `links` are junctions (followed by stat), and
+    // `deadEnds` are links whose target cannot be reached.
+    const look = ({ denied = [], links = [], deadEnds = [] }: { denied?: string[]; links?: string[]; deadEnds?: string[] }) => ({
+      lstat: (path: string) => {
+        looked.push(path)
+        if (denied.includes(path)) throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+        return { isSymbolicLink: () => links.includes(path) || deadEnds.includes(path) }
+      },
+      stat: (path: string) => {
+        looked.push(`stat ${path}`)
+        if (deadEnds.includes(path)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' })
+        return {}
+      },
+    })
+    expect(unreachableFolder('C:\\Users\\you\\fb\\proj\\', look({}))).toBeUndefined()
     expect(looked).toEqual(['C:\\Users', 'C:\\Users\\you', 'C:\\Users\\you\\fb', 'C:\\Users\\you\\fb\\proj'])
-    expect(unreachableFolder('C:\\Users\\you\\fb\\proj', stat(['C:\\Users\\you\\fb', 'C:\\Users\\you\\fb\\proj']))).toEqual({ folder: 'C:\\Users\\you\\fb', why: 'EPERM' })
-    expect(unreachableFolder('C:\\Users\\you\\proj', stat([], ['C:\\Users\\you\\proj']))).toEqual({ folder: 'C:\\Users\\you\\proj', why: 'not a folder' })
+    expect(unreachableFolder('C:\\Users\\you\\fb\\proj', look({ denied: ['C:\\Users\\you\\fb', 'C:\\Users\\you\\fb\\proj'] }))).toEqual({ folder: 'C:\\Users\\you\\fb', why: 'EPERM' })
+    // A junction on the way (pnpm's node_modules, a mklink /J folder), or as the folder itself: followed, not refused.
+    looked.length = 0
+    expect(unreachableFolder('D:\\proj\\node_modules\\pkg', look({ links: ['D:\\proj\\node_modules\\pkg'] }))).toBeUndefined()
+    expect(looked).toEqual(['D:\\proj', 'D:\\proj\\node_modules', 'D:\\proj\\node_modules\\pkg', 'stat D:\\proj\\node_modules\\pkg'])
+    // One whose target cannot be reached is refused.
+    expect(unreachableFolder('D:\\proj\\out', look({ deadEnds: ['D:\\proj\\out'] }))).toEqual({ folder: 'D:\\proj\\out', why: 'EACCES' })
     // The top of a drive: nothing to look at.
-    expect(unreachableFolder('D:\\', stat(['D:\\']))).toBeUndefined()
+    expect(unreachableFolder('D:\\', look({ denied: ['D:\\'] }))).toBeUndefined()
+  })
+
+  it("checks the command's folder as the command: impersonated around the look, back after it, refused with the folder named", () => {
+    const calls: string[] = []
+    const native = {
+      ImpersonateLoggedOnUser: (token: unknown) => (calls.push(`impersonate ${String(token)}`), 1),
+      RevertToSelf: () => (calls.push('revert'), 1),
+      GetLastError: () => 5,
+    }
+    const look = (denied: string[]) => ({
+      lstat: (path: string) => {
+        calls.push(`lstat ${path}`)
+        if (denied.includes(path)) throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+        return { isSymbolicLink: () => false }
+      },
+      stat: () => ({}),
+    })
+    checkCommandFolder(native, 'token', 'C:\\a\\b', look([]))
+    expect(calls).toEqual(['impersonate token', 'lstat C:\\a', 'lstat C:\\a\\b', 'revert'])
+    calls.length = 0
+    expect(() => checkCommandFolder(native, 'token', 'C:\\a\\b', look(['C:\\a']))).toThrow(RunnerError)
+    expect(() => checkCommandFolder(native, 'token', 'C:\\a\\b', look(['C:\\a']))).toThrow(/cannot reach its folder C:\\a\\b: the sandbox cannot look at C:\\a \(EPERM\)/)
+    expect(calls.slice(0, 3)).toEqual(['impersonate token', 'lstat C:\\a', 'revert'])
+    // Not impersonated: refused, nothing looked at.
+    calls.length = 0
+    expect(() => checkCommandFolder({ ...native, ImpersonateLoggedOnUser: () => 0 }, 'token', 'C:\\a', look([]))).toThrow(/cannot act as the command \(Windows error 5\)/)
+    expect(calls).toEqual([])
   })
 
   it('swaps a pwsh.exe the account cannot read for Windows PowerShell 5.1, keeping its arguments', () => {

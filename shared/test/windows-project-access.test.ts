@@ -41,7 +41,7 @@ function memoryBackend(initial: Record<string, string>, { failOn }: { failOn?: s
   }
 }
 
-function keeper(backend: AclBackend, { scan, groupSid = GROUP, home }: { scan?: (folder: string) => Promise<ProjectScan>; groupSid?: string; home?: string } = {}): { access: WindowsProjectAccess; stateDir: string; marker: (folder: string) => string | undefined; logs: string[] } {
+function keeper(backend: AclBackend, { scan, groupSid = GROUP }: { scan?: (folder: string) => Promise<ProjectScan>; groupSid?: string } = {}): { access: WindowsProjectAccess; stateDir: string; marker: (folder: string) => string | undefined; logs: string[] } {
   const stateDir = mkdtempSync(join(testFolder(), 'fbwa-'))
   cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
   const logs: string[] = []
@@ -52,7 +52,6 @@ function keeper(backend: AclBackend, { scan, groupSid = GROUP, home }: { scan?: 
     log: (line) => logs.push(line),
     realFolder: async (folder) => folder,
     scan: scan ?? (async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] })),
-    home,
   })
   // The markers' folder as the runner reads it: by the folder's SID, in win32 terms, which is one file name here.
   const marker = (folder: string): string | undefined => {
@@ -133,20 +132,29 @@ describe('WindowsProjectAccess', () => {
     expect(access.record.projects[0]?.protected.map((entry) => entry.path)).toEqual([`${PROJECT}\\.git`, `${PROJECT}\\sub\\.git`])
   })
 
-  it('gives the folders on the way to a project deep in the profile their attributes and SYNCHRONIZE, kept at Forget and taken back at uninstall', async () => {
+  it('gives the folders on the way to a project that the sandbox cannot reach their attributes and SYNCHRONIZE, recorded first, kept at Forget and taken back at uninstall', async () => {
     const home = 'C:\\Users\\you'
     const deep = `${home}\\fb\\tmp\\proj`
-    const way = [`${home}\\fb`, `${home}\\fb\\tmp`]
-    const backend = memoryBackend({ [deep]: BEFORE, [`${deep}\\.git`]: BEFORE, [way[0]!]: BEFORE, [way[1]!]: BEFORE, [home]: BEFORE })
-    const { access, marker } = keeper(backend, { home })
+    const way = [home, `${home}\\fb`, `${home}\\fb\\tmp`]
+    // C:\Users lets Users read it (as Windows has it): left alone.
+    const users = `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)`
+    const backend = memoryBackend({ 'C:\\Users': users, [deep]: BEFORE, [`${deep}\\.git`]: BEFORE, [way[0]!]: BEFORE, [way[1]!]: BEFORE, [way[2]!]: BEFORE })
+    const writes: string[] = []
+    const watched: AclBackend = { ...backend, write: async (path, change) => { writes.push(path); await backend.write(path, change) } }
+    const { access, marker, stateDir } = keeper(watched)
     await access.open()
     await access.started(deep, 's1')
     expect(marker(deep)).toBe('ready\n')
+    expect(backend.state.get('C:\\Users')).toBe(users)
     for (const path of way) expect(backend.state.get(path)).toBe(`D:AI(A;;0x100080;;;${GROUP})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`)
-    // Nothing on the profile itself, nor on the project (granted as a project is).
-    expect(backend.state.get(home)).toBe(BEFORE)
     expect(access.record.reads.map((entry) => entry.path)).toEqual(way)
+    expect((await readAccessRecord(accessRecordFile(stateDir))).reads.map((entry) => entry.path)).toEqual(way)
+    // Again: nothing to give, nothing written, the record as it was.
+    const before = writes.length
     await access.stopped(deep, 's1')
+    await access.started(deep, 's2')
+    expect(writes.slice(before).filter((path) => way.includes(path))).toEqual([])
+    await access.stopped(deep, 's2')
     expect(await access.forget(deep)).toEqual([])
     for (const path of way) expect(backend.state.get(path)).toContain(`(A;;0x100080;;;${GROUP})`)
     const removed = await removeAllAccess(backend, access.record)
@@ -154,11 +162,34 @@ describe('WindowsProjectAccess', () => {
     for (const path of [...way, deep, `${deep}\\.git`]) expect(backend.state.get(path)).toBe(BEFORE)
   })
 
+  it('records the folders on the way before it writes them: a write that fails leaves them recorded, to take back', async () => {
+    const home = 'C:\\Users\\you'
+    const deep = `${home}\\src\\proj`
+    const backend = memoryBackend({ 'C:\\Users': `D:(A;;0x1200a9;;;BU)`, [home]: BEFORE, [`${home}\\src`]: BEFORE, [deep]: BEFORE, [`${deep}\\.git`]: BEFORE }, { failOn: `${home}\\src` })
+    const { access, stateDir } = keeper(backend)
+    await access.open()
+    await access.started(deep, 's1')
+    const recorded = (await readAccessRecord(accessRecordFile(stateDir))).reads
+    expect(recorded.find((entry) => entry.path === `${home}\\src`)?.added).toEqual([`(A;;0x100080;;;${GROUP})`])
+  })
+
+  it('leaves alone the folders on the way that are, or are in, another recorded project (its grant reaches them)', async () => {
+    const outer = 'D:\\work'
+    const inner = `${outer}\\a\\inner`
+    const backend = memoryBackend({ [outer]: BEFORE, [`${outer}\\.git`]: BEFORE, [`${outer}\\a`]: BEFORE, [inner]: BEFORE, [`${inner}\\.git`]: BEFORE })
+    const { access } = keeper(backend)
+    await access.open()
+    await access.started(outer, 's1')
+    await access.started(inner, 's2')
+    expect(backend.state.get(`${outer}\\a`)).toBe(BEFORE)
+    expect(access.record.reads).toEqual([])
+  })
+
   it("setup gives the folders on the way to each recorded project again, under the group's new SID", async () => {
     const home = 'C:\\Users\\you'
     const deep = `${home}\\src\\proj`
-    const backend = memoryBackend({ [deep]: BEFORE, [`${deep}\\.git`]: BEFORE, [`${home}\\src`]: BEFORE })
-    const { access } = keeper(backend, { home })
+    const backend = memoryBackend({ 'C:\\Users': `D:(A;;0x1200a9;;;BU)`, [home]: BEFORE, [deep]: BEFORE, [`${deep}\\.git`]: BEFORE, [`${home}\\src`]: BEFORE })
+    const { access } = keeper(backend)
     await access.open()
     await access.started(deep, 's1')
     await access.settled()
@@ -166,6 +197,7 @@ describe('WindowsProjectAccess', () => {
     const again = await reapplyAccess(backend, access.record, { groupSid: newGroup, personSid: PERSON, home, readFolders: [], scan: async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] }) })
     expect(again.failed).toEqual([])
     expect(backend.state.get(`${home}\\src`)).toBe(`D:AI(A;;0x100080;;;${newGroup})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`)
+    expect(backend.state.get(home)).toBe(`D:AI(A;;0x100080;;;${newGroup})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`)
   })
 
   it('takes a forgotten folder back, its marker with it', async () => {
@@ -217,7 +249,8 @@ describe("the runner's notes", () => {
 
 describe('setup and uninstall', () => {
   it("re-applies every recorded folder under the group's new SID with the reads, and uninstall takes all of it back", async () => {
-    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, 'C:\\Users\\you\\AppData': BEFORE, 'C:\\Users\\you\\AppData\\Local': BEFORE, 'C:\\Users\\you\\AppData\\Local\\Fieldbook': BEFORE, 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data': BEFORE, 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data\\node': BEFORE })
+    // C:\Users as Windows has it (Users may read it); the profile, the person's alone: the way to PROJECT is given it.
+    const backend = memoryBackend({ 'C:\\Users': 'D:(A;;0x1200a9;;;BU)', 'C:\\Users\\you': BEFORE, [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, 'C:\\Users\\you\\AppData': BEFORE, 'C:\\Users\\you\\AppData\\Local': BEFORE, 'C:\\Users\\you\\AppData\\Local\\Fieldbook': BEFORE, 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data': BEFORE, 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data\\node': BEFORE })
     const { access } = keeper(backend)
     await access.open()
     await access.started(PROJECT, 's1')
@@ -230,11 +263,13 @@ describe('setup and uninstall', () => {
     for (const text of backend.state.values()) expect(text).not.toContain(GROUP)
     expect(backend.state.get(PROJECT)).toContain(newGroup)
     expect(backend.state.get(`${home}\\AppData`)).toContain(`(A;;0x100080;;;${newGroup})`)
-    expect(record.reads).toHaveLength(5)
+    // AppData, Local, Fieldbook, data and node (the reads), and the profile (on the way to PROJECT).
+    expect(record.reads.map((entry) => entry.path)).toContain('C:\\Users\\you')
+    expect(record.reads).toHaveLength(6)
     const removed = await removeAllAccess(backend, record)
     expect(removed.failed).toEqual([])
     expect(removed.record).toEqual({ v: 1, projects: [], reads: [] })
-    for (const text of backend.state.values()) expect(text).toBe(BEFORE)
+    for (const [path, text] of backend.state) expect(text).toBe(path === 'C:\\Users' ? 'D:(A;;0x1200a9;;;BU)' : BEFORE)
   })
 
   it('adds SYNCHRONIZE on the folders on the way where an earlier setup gave their attributes alone, and uninstall takes both back', async () => {

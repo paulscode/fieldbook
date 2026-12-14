@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments } from '../src/windows/acl-native.ts'
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
-  ace, aclText, addToPath, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, wayPlan, projectLabel,
+  ace, aclText, addToPath, grantReads, removeReads, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectWayFolders, wayOpen, wayPlan, projectLabel,
   LINKED_LABEL, linkedFileAce, projectPlaces, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
@@ -898,6 +898,50 @@ describe('read grants and tool folders', () => {
     expect(wayPlan(`${home}\\`, `${home.toUpperCase()}\\A\\B`, GROUP).map((step) => step.path)).toEqual([`${home}\\A`])
   })
 
+  it('tells which folders on the way the sandbox accounts already reach, by their DACL', () => {
+    // C:\Users as Windows has it, a drive's folder anyone may read, and folders kept to their owner.
+    expect(wayOpen('D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)', GROUP)).toBe(true)
+    expect(wayOpen('D:AI(A;OICIID;GR;;;AU)', GROUP)).toBe(true)
+    expect(wayOpen(`D:(A;;0x100080;;;${GROUP})(A;;FA;;;${PERSON})`, GROUP)).toBe(true)
+    expect(wayOpen(`D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;${PERSON})`, GROUP)).toBe(false)
+    // The attributes without SYNCHRONIZE (an earlier setup's), inherit-only, or for a SID the accounts do not hold.
+    expect(wayOpen(`D:(A;;0x80;;;${GROUP})`, GROUP)).toBe(false)
+    expect(wayOpen('D:(A;OICIIO;GR;;;BU)', GROUP)).toBe(false)
+    expect(wayOpen('D:(A;;FA;;;S-1-5-32-547)', GROUP)).toBe(false)
+    // Denied: not open, whatever else allows it.
+    expect(wayOpen('D:(D;;0x100000;;;WD)(A;;FA;;;BU)', GROUP)).toBe(false)
+    expect(wayOpen('D:NO_ACCESS_CONTROL', GROUP)).toBe(true)
+  })
+
+  it('lists the folders on the way to a project, below the drive and above the project, but those of another project', () => {
+    expect(projectWayFolders('C:\\Users\\you\\fb\\tmp\\proj\\', [])).toEqual(['C:\\Users', 'C:\\Users\\you', 'C:\\Users\\you\\fb', 'C:\\Users\\you\\fb\\tmp'])
+    expect(projectWayFolders('D:\\proj', [])).toEqual([])
+    expect(projectWayFolders('D:\\work\\a\\inner', ['D:\\Work', 'D:\\work\\a\\inner'])).toEqual([])
+    expect(projectWayFolders('D:\\work\\a\\inner', ['D:\\work\\a\\inner', 'D:\\wor'])).toEqual(['D:\\work', 'D:\\work\\a'])
+  })
+
+  it('writes an entry that is not carried down exactly, and one that is the way that carries it down', async () => {
+    const state = new Map<string, string>([['C:\\a', `D:AI(A;OICIID;FA;;;${PERSON})`]])
+    const used: string[] = []
+    const write = (how: string) => async (path: string, change: { dacl?: string | undefined }) => {
+      used.push(`${how} ${path}`)
+      if (change.dacl !== undefined) state.set(path, change.dacl)
+    }
+    const backend: AclBackend = {
+      read: async (path) => state.get(path) ?? 'D:',
+      write: write('write'),
+      open: async (path) => ({ read: async () => state.get(path) ?? 'D:', write: (change) => write('write')(path, change), writeExact: (change) => write('exact')(path, change), close: () => undefined }),
+    }
+    const reads = await grantReads(backend, [], [{ path: 'C:\\a', aces: [ace('A', [], RIGHTS.folderOnTheWay, GROUP)] }, { path: 'C:\\b', aces: [ace('A', ['OI', 'CI'], RIGHTS.readExecute, GROUP)] }])
+    expect(reads.failed).toEqual([])
+    expect(used).toEqual(['exact C:\\a', 'write C:\\b'])
+    expect(state.get('C:\\a')).toBe(`D:AI(A;;0x100080;;;${GROUP})(A;OICIID;FA;;;${PERSON})`)
+    used.length = 0
+    expect(await removeReads(backend, reads.reads, [GROUP])).toEqual([])
+    expect(used).toEqual(['exact C:\\a', 'write C:\\b'])
+    expect(state.get('C:\\a')).toBe(`D:AI(A;OICIID;FA;;;${PERSON})`)
+  })
+
   it("lists the PATH's folders in the profile, a tool manager's whole folder where its entry holds shims, and leaves out Fieldbook's and the app aliases", () => {
     const path = [
       'C:\\Windows\\System32',
@@ -1491,5 +1535,42 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect((await removeProjectAccess(backend, midRace.record)).failed).toEqual([])
     expect(await backend.read(outsideSecret)).toBe(secretBefore)
     expect(await backend.read(outsideGit)).toBe(outsideGitBefore)
+  })
+
+  it('writes an entry on the way exactly: what is in the folder is not worked out again (SetSecurityInfo would)', async () => {
+    const koffi = KOFFI as string
+    const backend = nativeAclBackend(koffi)
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-way-native-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const folder = join(base, 'way')
+    const child = join(folder, 'child')
+    mkdirSync(child, { recursive: true })
+    const other = 'S-1-5-21-999999999-888888888-777777777-6666'
+    const group = 'S-1-5-21-999999999-888888888-777777777-5555'
+    // The child inherits an entry; then it is taken off the child alone, exactly: the child no longer has what its
+    // folder would give it, which any write that works inheritance out again puts back.
+    await addToPath(backend, folder, [ace('A', ['OI', 'CI'], RIGHTS.readExecute, other)])
+    expect(await backend.read(child)).toContain(other)
+    const target = await backend.open!(child)
+    try {
+      const now = parseSddl(await target.read())
+      await target.writeExact!({ dacl: aclText('D', { flags: now.dacl!.flags, aces: now.dacl!.aces.filter((entry) => entry.sid !== other) }) })
+    } finally {
+      target.close()
+    }
+    const childBefore = await backend.read(child)
+    expect(childBefore).not.toContain(other)
+    // The entry on the way, given and taken back: the folder has it, then not; the child is as it was throughout.
+    const granted = await grantReads(backend, [], [{ path: folder, aces: [ace('A', [], RIGHTS.folderOnTheWay, group)] }])
+    expect(granted.failed).toEqual([])
+    expect(await backend.read(folder)).toMatch(new RegExp(`\\(A;;0x100080;;;${group}\\)`))
+    expect(await backend.read(folder)).not.toMatch(/^D:P/)
+    expect(await backend.read(child)).toBe(childBefore)
+    expect(await removeReads(backend, granted.reads, [group])).toEqual([])
+    expect(await backend.read(folder)).not.toContain(group)
+    expect(await backend.read(child)).toBe(childBefore)
+    // The control: the same entry written the way that works inheritance out puts the child's entry back.
+    await addToPath(backend, folder, [ace('A', [], RIGHTS.folderOnTheWay, group)])
+    expect(await backend.read(child)).toContain(other)
   })
 })

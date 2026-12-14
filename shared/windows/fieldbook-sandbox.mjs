@@ -66,7 +66,7 @@
 // up once by setup's elevated step (W2).
 import { Buffer } from 'node:buffer'
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir, userInfo } from 'node:os'
 import { win32 } from 'node:path'
@@ -520,23 +520,34 @@ export function readPayload(bytes) {
 
 /**
  * The first folder on the path of the command's folder (from the one under the drive's top to the folder itself) that
- * `stat` cannot look at, with why, or undefined where it can look at each. The second stage asks it as the command
- * (impersonating its token), with Node's own lstat: a folder a command cannot reach by its path is one it would be
- * started in all the same (CreateProcessAsUser checks the folder as the second stage), where Windows PowerShell then
- * puts its location nowhere and writes a relative path at C:\ (measured on Server 2019), and Node fails its realpath.
+ * cannot be looked at, with why, or undefined where each can. Each is looked at itself (`lstat`, as Node's realpath
+ * does), and a link (a junction, or a symbolic link: pnpm's node_modules, a `mklink /J` folder) is followed too
+ * (`stat`): only an error refuses. The second stage asks it as the command (its token impersonated): a folder a
+ * command cannot reach by its path is one it would be started in all the same (CreateProcessAsUser checks the folder
+ * as the second stage), where Windows PowerShell then puts its location nowhere and writes a relative path at C:\
+ * (measured on Server 2019), and Node fails its realpath.
  */
-export function unreachableFolder(cwd, stat) {
+export function unreachableFolder(cwd, { lstat, stat }) {
   const parts = trimFolder(cwd).slice(3).split('\\').filter((part) => part !== '')
   let at = cwd.slice(0, 3)
   for (const part of parts) {
     at = win32.join(at, part)
     try {
-      if (!stat(at).isDirectory()) return { folder: at, why: 'not a folder' }
+      if (lstat(at).isSymbolicLink()) stat(at)
     } catch (error) {
       return { folder: at, why: error !== null && typeof error === 'object' && 'code' in error ? String(error.code) : String(error) }
     }
   }
   return undefined
+}
+
+/**
+ * The command's folder checked as the command (unreachableFolder, with `native`'s impersonation of `token`): a
+ * RunnerError, saying which folder, where it cannot reach it.
+ */
+export function checkCommandFolder(native, token, cwd, look = { lstat: (path) => lstatSync(path), stat: (path) => statSync(path) }) {
+  const unreachable = asCommand(native, token, () => unreachableFolder(cwd, look))
+  if (unreachable !== undefined) fail(`the command cannot reach its folder ${cwd}: the sandbox cannot look at ${unreachable.folder} (${unreachable.why}), so the command was not run (Fieldbook gives the sandbox each folder on the way to a project it cannot reach when a session starts there; where it could not, Fieldbook's log says why)`)
 }
 
 /** Windows PowerShell 5.1, always there, which a pwsh.exe the account cannot read is replaced with. */
@@ -1313,10 +1324,6 @@ function commandToken(native, token, { user, logon, sids }) {
   return restricted
 }
 
-/**
- * Removes a folder as the command's own token (impersonated on this thread, where Node's synchronous file calls run):
- * whatever links the command left in it, this removes nothing the command could not have removed itself.
- */
 /** What `work` gives, done as the command (its token impersonated); a failure to impersonate, or to stop, fails. */
 function asCommand(native, token, work) {
   if (native.ImpersonateLoggedOnUser(token) === 0) fail(`the second stage cannot act as the command (Windows error ${String(native.GetLastError())}), so the command was not run`)
@@ -1327,6 +1334,10 @@ function asCommand(native, token, work) {
   }
 }
 
+/**
+ * Removes a folder as the command's own token (impersonated on this thread, where Node's synchronous file calls run):
+ * whatever links the command left in it, this removes nothing the command could not have removed itself.
+ */
 function removeAs(native, token, folder) {
   if (native.ImpersonateLoggedOnUser(token) === 0) return
   try {
@@ -1401,8 +1412,7 @@ export function stage2() {
     hardenSelf(native)
     restricted = commandToken(native, token, { user, logon, sids: payload.sids })
     // Its folder, as the command reaches it: never started where it would not be in it (unreachableFolder).
-    const unreachable = asCommand(native, restricted, () => unreachableFolder(payload.cwd, (path) => lstatSync(path)))
-    if (unreachable !== undefined) fail(`the command cannot reach its folder ${payload.cwd}: the sandbox cannot look at ${unreachable.folder} (${unreachable.why}), so the command was not run (Fieldbook gives the sandbox the folders on the way to a folder in your profile when a session starts there, and fieldbook setup gives them again)`)
+    checkCommandFolder(native, restricted, payload.cwd)
     job = killingJob(native)
     const systemRoot = lookup(process.env, 'SystemRoot') ?? 'C:\\Windows'
     const command = choosePowerShell(payload.command, {
