@@ -203,6 +203,16 @@ describe("CI's Windows run (test/windows/run.ps1)", () => {
     expect(script).toMatch(/Set-StrictMode -Version 2/)
     expect(script.match(/\(Get-Local(User|Group)\b[^()]*\)\.\w/g) ?? []).toEqual([])
   })
+
+  // The sandbox account runs the escape suite's probes from this copy of the repository, and cannot read the person's
+  // profile (found on Server 2019: the whole run went by before the suite said its probe did not exist).
+  it('refuses, before setup, a copy of the repository in the profile, where the sandbox cannot read the probes', () => {
+    const script = readFileSync(new URL('../../../test/windows/run.ps1', import.meta.url), 'utf8')
+    const refusal = script.search(/if \("\$PSScriptRoot\\"\.ToLowerInvariant\(\)\.StartsWith\(\$profileKey\)\) \{ throw /)
+    expect(refusal).toBeGreaterThan(0)
+    expect(script).toContain(`$profileKey = "$($env:USERPROFILE.TrimEnd('\\'))\\".ToLowerInvariant()`)
+    expect(refusal).toBeLessThan(script.indexOf("Step 'setup'"))
+  })
 })
 
 // Each PowerShell start takes a second or more on CI's runners.
