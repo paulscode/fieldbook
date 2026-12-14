@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AgentUnreachableError, askControl, ControlRefusal, ControlServer, MAX_LINE_BYTES, probeSocket } from '../../src/agent/control.ts'
 import type { ControlHandler } from '../../src/agent/control.ts'
 import { providerBaseUrl, runningProviderFindings, verifyRunningDsh } from '../../src/agent/dsh.ts'
-import { LockTimeoutError, withLock } from '../../src/agent/lock.ts'
+import { deletePending, LockTimeoutError, withLock } from '../../src/agent/lock.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, processStartTime } from '../../src/agent/processes.ts'
 import type { CallOptions, GatewayRpc } from '../../src/gateway/client.ts'
 import { checkRunning } from '../../src/lockdown.ts'
@@ -214,6 +214,30 @@ describe('the lock around replacing the socket', () => {
     await writeFile(lock, `${process.ppid} ${parent.startTime ?? '-'} ${boot}\n`)
     await expect(withLock(lock, async () => 'taken', { waitMs: 100 })).rejects.toThrow(LockTimeoutError)
   })
+})
+
+describe("the lock, on Windows, while a holder's release is under way", () => {
+  it('waits out EPERM and EACCES (a file being deleted) on Windows only', () => {
+    expect(deletePending('EPERM', 'win32')).toBe(true)
+    expect(deletePending('EACCES', 'win32')).toBe(true)
+    expect(deletePending('EEXIST', 'win32')).toBe(false)
+    expect(deletePending('EPERM', 'linux')).toBe(false)
+    expect(deletePending('EACCES', 'darwin')).toBe(false)
+  })
+
+  it('lets many holders in one at a time as they take and release it at once, without an error', async () => {
+    let inside = 0
+    let most = 0
+    const round = (): Promise<void> =>
+      withLock(lock, async () => {
+        inside += 1
+        most = Math.max(most, inside)
+        await new Promise((resolve) => setImmediate(resolve))
+        inside -= 1
+      }, { waitMs: 30_000 })
+    for (let at = 0; at < 50; at += 1) await Promise.all([round(), round(), round(), round()])
+    expect(most).toBe(1)
+  }, 60_000)
 })
 
 describe('processes', () => {

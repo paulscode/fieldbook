@@ -37,13 +37,18 @@ export async function withLock<T>(lock: string, operation: () => Promise<T>, { w
   const line = await holderLine()
   let delay = 10
   for (;;) {
+    let pending: unknown
     try {
       await writeFile(lock, line, { mode: 0o600, flag: 'wx' })
       break
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      if (await removeLockOfExitedHolder(lock)) continue
+      const code = (error as NodeJS.ErrnoException).code
+      if (deletePending(code)) pending = error
+      else if (code !== 'EEXIST') throw error
+      else if (await removeLockOfExitedHolder(lock)) continue
     }
+    // Still refused after the whole wait: not a release under way but a folder this process cannot write in.
+    if (Date.now() >= deadline && pending !== undefined) throw pending
     if (Date.now() >= deadline) throw new LockTimeoutError(`Another process holds ${lock}. If nothing else of Fieldbook is running, delete that file.`)
     await sleep(delay)
     delay = Math.min(delay * 2, 100)
@@ -59,9 +64,20 @@ async function readIfPresent(file: string): Promise<string | undefined> {
   try {
     return await readFile(file, 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || deletePending(code)) return undefined
     throw error
   }
+}
+
+/**
+ * Whether an error opening the lock can be its holder's release under way: on Windows a file being deleted while
+ * another handle is still open on it (an antivirus scan, the holder's own close) is in a "delete pending" state for a
+ * moment, in which creating or opening a file of its name fails with EPERM (STATUS_DELETE_PENDING), not EEXIST or
+ * ENOENT. Waited out like a held lock.
+ */
+export function deletePending(code: string | undefined, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32' && (code === 'EPERM' || code === 'EACCES')
 }
 
 /** Remove the lock when the process it names is gone. @returns whether this call removed it. */
