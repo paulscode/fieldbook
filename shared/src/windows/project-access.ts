@@ -4,14 +4,26 @@
 // so that they can be taken back.
 //
 // The runner waits for it. For each folder a command may write in, the supervisor keeps a marker in its state folder,
-// named by the folder's SID (projectWriteSid, which the runner works out the same way), saying:
-//   ready     the permissions are as they should be, as of the last time a session began to run there;
+// named by the folder's own SID (projectMarkerName: projectWriteSid of the folder alone, which the runner works out the
+// same way), saying:
+//   ready <generation>  the permissions are as they should be, as of the last time a session began to run there, and
+//                       granted to the SID of this generation (projectWriteSid of the folder and it), which the runner
+//                       gives the command's token;
 //   pending   they are being set (the first grant of a big folder takes seconds: 2.7 s for 25,000 files, measured);
 //   stale     no session runs there now: the person may have made a `.git` since, which has no deny entry yet;
 //   failed …  they could not be set, and why.
-// A command runs only on `ready`; on pending or stale (or no marker) it waits, and on failed it does not run
-// (fieldbook-sandbox.mjs). So a command never runs in a folder whose new `.git` has not been looked for: the folder
-// goes stale when its last session stops, and ready again only once looked through when one begins.
+// A command runs only on `ready` with a generation; on pending or stale (or no marker) it waits, and on failed (or a
+// `ready` naming no generation, an earlier Fieldbook's) it does not run (fieldbook-sandbox.mjs). So a command never runs
+// in a folder whose new `.git` has not been looked for: the folder goes stale when its last session stops, and ready
+// again only once looked through when one begins.
+//
+// Each time a session begins in a folder that is not ready (none runs there, so no command of the folder's does), the
+// folder gets a new generation (F-R3-SEC3-1): a new SID is granted on it and the old one's entries taken off, in one
+// write that Windows carries to everything in it. A file or folder the person moved out of the project since the last
+// session keeps the entries it had, which name only the old SID: no command carries it any more, so none can write it
+// there, by its path or through a link back into the project. The new SID is recorded (pendingProjectSid, its entries
+// in the record's root) before it is written, so that Forget and uninstall take it back even when the write is cut
+// short. A record from before generations has none: its folder gets one at the next session's start.
 //
 // What is taken back, and when (DECISIONS-AUTONOMOUS, W3): nothing when a session ends (the grant stands); a folder's
 // all when the person forgets it (forget), and every folder's at uninstall (removeAllAccess, which `fieldbook
@@ -27,7 +39,7 @@ import { LockTimeoutError, withLock } from '../agent/lock.ts'
 import { EMPTY_RECORD, grantProject, grantReads, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
 import type { AccessIds, AccessRecord, AclBackend, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import type { LinkedFiles } from '../linked-files.ts'
-import { projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
+import { isGeneration, newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
 import { WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
 
 /** The control request a window sends for "Forget this folder" (the supervisor answers it; forgetWindowsFolder asks). */
@@ -109,12 +121,13 @@ export function accessMarkersDir(stateDir: string): string {
   return join(stateDir, ACCESS_MARKERS_NAME)
 }
 
-/** A folder's marker: what the runner reads. */
-export type MarkerState = 'ready' | 'pending' | 'stale' | { readonly failed: string }
+/** A folder's marker: what the runner reads. `ready` names the generation the folder is granted under. */
+export type MarkerState = { readonly ready: string } | 'pending' | 'stale' | { readonly failed: string }
 
 /** A marker's text. */
 export function markerText(state: MarkerState): string {
   if (typeof state === 'string') return `${state}\n`
+  if ('ready' in state) return `ready ${state.ready}\n`
   return `failed ${state.failed.replace(/[\r\n]+/g, ' ').slice(0, 1000)}\n`
 }
 
@@ -129,9 +142,9 @@ interface LinkedFileRecord {
   readonly files: readonly (readonly [string, number, string | null, readonly string[], (1 | undefined)?])[]
 }
 
-/** The file a project's hard-linked files are kept in, by its project's SID (one per folder). */
+/** The file a project's hard-linked files are kept in, by its folder's own SID (one per folder, whatever its generation). */
 function linkedRecordFile(recordFile: string, project: ProjectRecord): string {
-  return join(dirname(recordFile), LINKED_RECORDS_NAME, `${project.ids.projectSid}.json`)
+  return join(dirname(recordFile), LINKED_RECORDS_NAME, `${projectMarkerName(project.real)}.json`)
 }
 
 /** What was last written to each such file, so that one not changed is not written again. */
@@ -354,6 +367,8 @@ interface FolderState {
   readonly real: string
   /** Sessions running there now. */
   readonly running: Set<string>
+  /** Its marker says ready (as this supervisor last wrote it). */
+  ready: boolean
   /** The work under way for it, one after another. */
   work: Promise<void>
 }
@@ -408,8 +423,11 @@ export class WindowsProjectAccess {
       const state = this.#state(real)
       state.running.add(sessionId)
       await this.#queue(state, async () => {
+        // Not ready (stale, failed, or never marked by this supervisor): no command of the folder's runs now, so the
+        // folder may get a new generation.
+        const fresh = !state.ready
         await this.#mark(real, 'pending')
-        await this.#prepare(folder, real)
+        await this.#prepare(folder, real, fresh)
       })
     })
   }
@@ -578,7 +596,7 @@ export class WindowsProjectAccess {
     const key = keyOf(real)
     let state = this.#folders.get(key)
     if (state === undefined) {
-      state = { real, running: new Set(), work: Promise.resolve() }
+      state = { real, running: new Set(), ready: false, work: Promise.resolve() }
       this.#folders.set(key, state)
     }
     return state
@@ -609,15 +627,18 @@ export class WindowsProjectAccess {
     return this.#record.projects.find((project) => keyOf(project.real) === key)
   }
 
-  async #prepare(folder: string, real: string): Promise<void> {
+  /**
+   * Grant a folder, or look it through again, before its session's commands run. `fresh`: no command of the folder's
+   * runs (its marker was not ready), so it gets a new generation (a new project SID, the old one's entries taken off);
+   * otherwise (a second session there) it keeps its own. A record with no generation, or one cut short in giving a new
+   * one, gets a new one either way.
+   */
+  async #prepare(folder: string, real: string, fresh: boolean): Promise<void> {
     const now = this.#options.now?.() ?? Date.now()
-    let ids: AccessIds
+    let group: { readonly groupSid: string; readonly personSid: string }
     try {
       this.#ids ??= this.#options.ids()
-      const { groupSid, personSid } = await this.#ids
-      // The SID the runner gives the command's token is worked out from the folder dsh lets it write in, which is the
-      // folder as Windows names it.
-      ids = { groupSid, personSid, projectSid: projectWriteSid(real) }
+      group = await this.#ids
     } catch (error) {
       this.#ids = undefined
       await this.#failed(real, `the sandbox's group could not be found (${messageOf(error)})`)
@@ -630,23 +651,30 @@ export class WindowsProjectAccess {
       // Granted under another real folder before (the folder dsh names now leads elsewhere): that record stays, apart,
       // until the folder is forgotten or Fieldbook uninstalled.
       const earlier = this.#find(real)
+      const kept = earlier !== undefined && !fresh && earlier.pendingProjectSid === undefined && isGeneration(earlier.generation) && projectWriteSid(real, earlier.generation) === earlier.ids.projectSid ? earlier.generation : undefined
+      const generation = kept ?? newGeneration()
+      // The SID the runner gives the command's token is worked out from the folder dsh lets it write in, which is the
+      // folder as Windows names it, and the generation its marker names.
+      const ids: AccessIds = { groupSid: group.groupSid, personSid: group.personSid, projectSid: projectWriteSid(real, generation) }
       const first = earlier === undefined || earlier.ids.groupSid !== ids.groupSid || earlier.ids.personSid !== ids.personSid || earlier.ids.projectSid !== ids.projectSid
       if (first) {
-        // What the grant is about to add, recorded before anything is written: a grant cut short is still taken back.
+        // What the grant is about to add (the new SID's entry among it), recorded before anything is written: a grant
+        // cut short is still taken back.
         const planned = await plannedGrant(this.#options.backend, real, ids)
         const provisional: ProjectRecord =
           earlier === undefined
-            ? { folder, real, ids, root: planned.root, label: planned.label, protected: [], grantedAt: now, refreshedAt: 0 }
-            : { ...earlier, root: [...new Set([...earlier.root, ...planned.root])], label: earlier.label ?? planned.label, pendingGroupSid: ids.groupSid }
+            ? { folder, real, ids, generation, root: planned.root, label: planned.label, protected: [], grantedAt: now, refreshedAt: 0 }
+            : { ...earlier, root: [...new Set([...earlier.root, ...planned.root])], label: earlier.label ?? planned.label, pendingGroupSid: ids.groupSid, pendingProjectSid: ids.projectSid }
         await this.#commit((latest) => withProject(latest, provisional))
       }
       const outcome =
         first || earlier === undefined
-          ? await grantProject(this.#options.backend, { folder, real, ids, earlier, now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real) })
+          ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real) })
           : await refreshProject(this.#options.backend, earlier, { now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real) })
       await this.#commit((latest) => withProject(latest, outcome.record))
       const way = await this.#grantWay(real, ids.groupSid)
-      if (first) this.#options.log(`windows access: ${real}: granted to the sandbox in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths, ${String(outcome.record.linked?.length ?? 0)} hard-linked files kept from being changed)`)
+      const what = earlier === undefined ? 'granted to the sandbox' : first ? 'granted under a new generation' : 'looked through again'
+      this.#options.log(`windows access: ${real}: ${what} in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths, ${String(outcome.record.linked?.length ?? 0)} hard-linked files kept from being changed)`)
       if (outcome.failed.length > 0) {
         this.#problems.set(keyOf(real), { code: WINDOWS_ACCESS_CODES.incomplete, message: windowsAccessMessage('incomplete', { folder: real, detail: outcome.failed.slice(0, 5).join('; ') }), warning: true })
         this.#options.log(`windows access: ${real}: ${outcome.failed.length} problems: ${outcome.failed.slice(0, 5).join('; ')}`)
@@ -660,7 +688,7 @@ export class WindowsProjectAccess {
       }
       // A protected path that could not be denied leaves a way out: no command runs there until it can be.
       const unprotected = outcome.failed.filter((line) => !line.startsWith('could not look in') && !line.includes('were not looked through'))
-      await this.#mark(real, unprotected.length === 0 ? 'ready' : { failed: windowsAccessMessage('incomplete', { folder: real, detail: unprotected.slice(0, 3).join('; ') }) })
+      await this.#mark(real, unprotected.length === 0 && outcome.record.ids.projectSid === ids.projectSid && outcome.record.pendingProjectSid === undefined ? { ready: generation } : { failed: windowsAccessMessage('incomplete', { folder: real, detail: (unprotected.length > 0 ? unprotected : outcome.failed).slice(0, 3).join('; ') }) })
     } catch (error) {
       await this.#failed(real, messageOf(error))
     }
@@ -747,13 +775,17 @@ export class WindowsProjectAccess {
     return next
   }
 
-  /** The marker of a folder, by its SID: the runner reads it by the folder dsh lets the command write in. */
+  /** The marker of a folder, by its own SID: the runner reads it by the folder dsh lets the command write in. */
   #markerFile(real: string): string {
-    return join(accessMarkersDir(this.#options.stateDir), projectWriteSid(real))
+    return join(accessMarkersDir(this.#options.stateDir), projectMarkerName(real))
   }
 
   async #mark(real: string, state: MarkerState): Promise<void> {
+    const folder = this.#folders.get(keyOf(real))
+    // Not ready from the moment anything else is to be written (a write that fails leaves it so).
+    if (folder !== undefined) folder.ready = false
     await writeFileAtomic(this.#markerFile(real), markerText(state), { mode: 0o600, dirMode: 0o700 })
+    if (folder !== undefined) folder.ready = typeof state === 'object' && 'ready' in state
   }
 }
 

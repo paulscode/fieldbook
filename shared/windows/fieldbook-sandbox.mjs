@@ -11,7 +11,9 @@
 // 1. Here, as the person: dsh's arguments are checked against exactly what dsh 0.2.2-rc.5 gives (anything else, and
 //    the command does not run); each folder the command may write in must be ready, as the supervisor's marker for it
 //    says (shared/src/windows/project-access.ts: granted to the sandbox, labelled Low, each `.git` and protected name
-//    denied, looked through again since the last turn), and the command waits while it is not; the account's password is read from the file the person's own process kept it in with
+//    denied, looked through again since the last turn), and the command waits while it is not; a ready marker names
+//    the folder's generation, from which its project SID is worked out, and one that names none is refused (an
+//    earlier Fieldbook's); the account's password is read from the file the person's own process kept it in with
 //    DPAPI (CryptUnprotectData: only the person's account can read it back); a window station and desktop for the
 //    second stage are made, new, in a logon session of their own (not the one on the screen, and not the person's own
 //    logon session's station, which another program may have made first: Chromium's sandbox, in VS Code and Edge, does,
@@ -32,12 +34,17 @@
 //    logon alone), then its own process and threads are left to SYSTEM (OWNER RIGHTS: read only, so that the account's
 //    implicit rights as owner give nothing), and the command's token is made from its own:
 //    - WRITE_RESTRICTED, with restricting SIDs the account's own, this logon's, Everyone and the SID of each folder dsh
-//      lets commands write in (projectWriteSid). A write needs an entry for one of those as well as the account's own
-//      access. Projects are granted (W3) to the sandbox accounts' group, for the account's own check, and to the
-//      project's SID, for the restricted one, never to the account itself: so a command can write only in the folders
-//      of its own session, not in every project Fieldbook was ever given. The account's SID is in the list because what
-//      a program makes with no security of its own (the named pipes Node and Rust programs talk to their child
-//      processes through) is writable by its owner alone (measured: without it, Node cannot start a child with pipes);
+//      lets commands write in (projectWriteSid, of the folder and the generation its marker names). A write needs an
+//      entry for one of those as well as the account's own access. Projects are granted (W3) to the sandbox accounts'
+//      group, for the account's own check, and to the project's SID, for the restricted one, never to the account
+//      itself: so a command can write only in the folders of its own session, not in every project Fieldbook was ever
+//      given. The supervisor grants each folder a new SID (a new generation) whenever a session begins there with none
+//      running, so a file or folder the person moved out of the project since keeps only an SID no command carries any
+//      more. The account's SID is in the list because what a program makes with no security of its own (the named
+//      pipes Node and Rust programs talk to their child processes through) is writable by its owner alone (measured:
+//      without it, Node cannot start a child with pipes), and Everyone because Windows refuses the command a named pipe
+//      and NUL without it (measured on Server 2019): so a project's folder must give neither of them a write, which the
+//      supervisor sees to (acl.ts's root rewrite);
 //    - at Low integrity: Windows lets it write nothing that is not labelled Low (the project and its temp folder are;
 //      W3 labels the project), whoever the DACL lets write, so the account's profile and registry, other projects,
 //      folders under C:\ that "Users" may change, and every process of the account but its own (the second stage
@@ -226,13 +233,26 @@ function sidFrom(digest, kind) {
   return `S-1-4-${first}-${second}-${kind}`
 }
 
+/** A project's generation, as the supervisor's marker names it: 32 lowercase hexadecimal digits (16 random bytes). */
+export function isGeneration(text) {
+  return typeof text === 'string' && /^[0-9a-f]{32}$/.test(text)
+}
+
 /**
- * The SID a folder commands may write in is granted to (setup's and the session's ACLs, W3), and that the account's
- * restricted token carries when dsh lets commands write there: from the folder alone, so that both sides find the
- * same one. Three subauthorities, the last 2, apart from dsh's own workspace SIDs (two) and temp SIDs (last 1).
+ * The SID a folder commands may write in is granted to (the session's ACLs, W3), and that the account's restricted
+ * token carries when dsh lets commands write there: from the folder and its generation (the random value the
+ * supervisor keeps in its record and names in the folder's marker), so that both sides find the same one, and a new
+ * generation gives a new SID. With no generation, the folder's own SID: the marker's name, and what a command gets where
+ * the runner is given no markers' folder (nothing Fieldbook grants any more). Three subauthorities, the last 2, apart
+ * from dsh's own workspace SIDs (two) and temp SIDs (last 1).
  */
-export function projectWriteSid(folder) {
-  return sidFrom(createHash('sha256').update('fieldbook-project\0', 'utf8').update(folderKey(folder), 'utf8').digest(), 2)
+export function projectWriteSid(folder, generation) {
+  const hash = createHash('sha256').update('fieldbook-project\0', 'utf8').update(folderKey(folder), 'utf8')
+  if (generation !== undefined) {
+    if (!isGeneration(generation)) fail("a project's generation is not as the supervisor writes it, so the command was not run")
+    hash.update(`\0${generation}`, 'utf8')
+  }
+  return sidFrom(hash.digest(), 2)
 }
 
 /** Whether a string is a SID in its usual form. */
@@ -353,7 +373,9 @@ export const ACCESS_WAIT_MS = 5 * 60_000
 
 /**
  * What the supervisor's marker says of a folder's permissions (project-access.ts), in the folder of markers, by the
- * folder's SID: `ready`, `pending`, `stale`, `missing` (no marker), or `{ failed }` with why.
+ * folder's own SID (projectWriteSid with no generation): `{ ready }` with the folder's generation, `pending`, `stale`,
+ * `missing` (no marker), or `{ failed }` with why. A `ready` that names no generation (an earlier Fieldbook's
+ * supervisor wrote it, or it is not whole) is taken as failed: the runner would not know which SID to give.
  */
 export function readAccess(dir, folder, read = (file) => {
   if (!lstatSync(file).isFile()) return undefined
@@ -367,7 +389,12 @@ export function readAccess(dir, folder, read = (file) => {
   }
   if (typeof text !== 'string') return 'missing'
   const line = text.split(/\r?\n/)[0] ?? ''
-  if (line === 'ready' || line === 'pending' || line === 'stale') return line
+  if (line === 'pending' || line === 'stale') return line
+  if (line === 'ready' || line.startsWith('ready ')) {
+    const generation = line.slice('ready '.length)
+    if (line !== 'ready' && isGeneration(generation)) return { ready: generation }
+    return { failed: `Fieldbook's marker for ${folder} says it is ready but names no generation of its permissions (an earlier Fieldbook's agent wrote it?): restart the agent.` }
+  }
   if (line.startsWith('failed ')) return { failed: line.slice('failed '.length) }
   return 'missing'
 }
@@ -381,16 +408,17 @@ export const ACCESS_MISSING_WAIT_MS = 30_000
  * (its first command waits for that). A folder whose permissions could not be set, or that does not become ready in
  * time, and the command is not run. Fieldbook grants a session's own folder only: a further folder dsh lets commands
  * write in has no marker, and its command is refused after ACCESS_MISSING_WAIT_MS (W3: not supported on Windows yet).
+ * @returns each folder's generation, as its marker names it, in the order given.
  */
 export function waitForAccess(dir, writable, { read, sleep = sleepFor, now = Date.now, notice = (line) => process.stderr.write(line), waitMs = ACCESS_WAIT_MS, missingWaitMs = ACCESS_MISSING_WAIT_MS } = {}) {
   const started = now()
   let told = false
   for (;;) {
     const states = writable.map((folder) => ({ folder, state: readAccess(dir, folder, read) }))
-    const failed = states.find((each) => typeof each.state === 'object')
+    const failed = states.find((each) => typeof each.state === 'object' && 'failed' in each.state)
     if (failed !== undefined) fail(`${failed.state.failed} So the command was not run`)
-    const waiting = states.filter((each) => each.state !== 'ready')
-    if (waiting.length === 0) return
+    const waiting = states.filter((each) => typeof each.state !== 'object')
+    if (waiting.length === 0) return states.map((each) => each.state.ready)
     const missing = waiting.find((each) => each.state === 'missing')
     const waited = now() - started
     if (missing !== undefined && waited >= missingWaitMs) {
@@ -1121,7 +1149,8 @@ function firstStage(options, rest, { environment, cwd, script }) {
   const { writable, command } = parseDshArguments(rest)
   if (!isPlainWindowsPath(cwd)) fail("the command's folder is not a plain absolute path, so the command was not run")
   if (!isPlainWindowsPath(script)) fail("the runner's own path is not a plain absolute path, so the command was not run")
-  if (options.access !== undefined) waitForAccess(options.access.dir, writable)
+  // Each folder's SID, of the generation its marker names; with no markers' folder, its own (granted nowhere by Fieldbook).
+  const generations = options.access !== undefined ? waitForAccess(options.access.dir, writable) : writable.map(() => undefined)
   let proxy
   if (options.proxy !== undefined) {
     proxy = readProxy(options.proxy.portsDir, lookup(environment, 'DSH_SESSION_ID'))
@@ -1133,7 +1162,7 @@ function firstStage(options, rest, { environment, cwd, script }) {
     cwd,
     command,
     environment: commandEnvironment(environment, { writable, network: options.network, proxy }),
-    sids: writable.map(projectWriteSid),
+    sids: writable.map((folder, index) => projectWriteSid(folder, generations[index])),
   }
   commandLine(command)
   const instructions = encodePayload(payload)

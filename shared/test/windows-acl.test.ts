@@ -820,6 +820,29 @@ describe('hard-linked files in a project (SEC3)', () => {
     }
   })
 
+  it("under a new project SID alone, writes the folder once (the old SID's entry off, the new one's on), after its hard-linked files, which keep no project's SID", async () => {
+    const NEXT_SID = 'S-1-4-111-222-2'
+    const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: inherited })
+    const first = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([]) })
+    // A file of the folder's, moved out by the person and hard-linked back: its inherited entries name the old SID.
+    const moved = `D:AI(A;ID;0x1301bf;;;${GROUP})(A;ID;0x1301bf;;;${PROJECT_SID})(D;ID;0xc0000;;;${GROUP})(A;ID;FA;;;SY)S:AI(ML;ID;NW;;;LW)`
+    backend.state.set(linkedPath, moved)
+    const writes = backend.writes.length
+    const second = await grantProject(backend, { folder: real, real, ids: { ...IDS, projectSid: NEXT_SID }, earlier: first.record, scan: scanOf([]), linked: linkedOf([linkedPath]) })
+    expect(second.failed).toEqual([])
+    expect(backend.writes.slice(writes)).toEqual([linkedPath, real])
+    const root = backend.state.get(real) ?? ''
+    expect(root).toContain(`(A;OICI;0x1301bf;;;${NEXT_SID})`)
+    expect(root).not.toContain(PROJECT_SID)
+    expect(second.record.root).toContain(`(A;OICI;0x1301bf;;;${NEXT_SID})`)
+    expect(second.record.root.join('')).not.toContain(PROJECT_SID)
+    // The linked file: protected, Medium, and no entry for any project's SID (nor the group's Modify) of its own.
+    const file = backend.state.get(linkedPath) ?? ''
+    expect(file).toBe(`D:P(D;;0xc0116;;;${GROUP})(A;;FA;;;SY)(A;;0x1200a9;;;${GROUP})${LINKED_LABEL}`)
+    expect((await removeProjectAccess(backend, second.record, [GROUP], [], { linked: linkedOf([linkedPath]) })).failed).toEqual([])
+    expect(backend.state.get(real)).toBe(ROOT_BEFORE)
+  })
+
   it('takes a record from before this design ({ path, added }) back gracefully at Forget', async () => {
     const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: `D:AI(D;;0xc0116;;;${GROUP})(A;ID;FA;;;SY)` })
     const { record } = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([]) })
@@ -1599,6 +1622,44 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect((await removeProjectAccess(backend, midRace.record)).failed).toEqual([])
     expect(await backend.read(outsideSecret)).toBe(secretBefore)
     expect(await backend.read(outsideGit)).toBe(outsideGitBefore)
+  })
+
+  it("under a new generation, what is in the project has the new SID and not the old, and what was moved out of it (or is behind a junction) keeps the old alone (F-R3-SEC3-1)", async () => {
+    const koffi = KOFFI as string
+    const backend = nativeAclBackend(koffi)
+    const personSid = currentUserSid(koffi)
+    const group = 'S-1-5-21-999999999-888888888-777777777-5555'
+    const [one, two] = ['S-1-4-11-12-2', 'S-1-4-21-22-2']
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-generation-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    const outside = join(base, 'outside')
+    for (const folder of [join(project, 'stays'), join(project, 'leaves'), outside, join(base, 'behind', 'child')]) mkdirSync(folder, { recursive: true })
+    for (const file of [join(project, 'stays', 'a.txt'), join(project, 'leaves', 'b.txt'), join(project, 'c.txt'), join(base, 'behind', 'child', 'd.txt')]) writeFileSync(file, 'x')
+    symlinkSync(join(base, 'behind'), join(project, 'junction'), 'junction')
+    const first = await grantProject(backend, { folder: project, real: project, ids: { groupSid: group, projectSid: one, personSid }, scan: scanOf([]), linked: async () => ({ files: [], count: 0, partial: false, unreadable: [] }) })
+    expect(first.failed).toEqual([])
+    expect(await backend.read(join(project, 'stays', 'a.txt'))).toContain(one)
+    const behindBefore = await backend.read(join(base, 'behind', 'child', 'd.txt'))
+    expect(behindBefore).not.toContain(one)
+    // The person moves a file and a folder out of the project (the same volume: their entries go with them).
+    renameSync(join(project, 'c.txt'), join(outside, 'c.txt'))
+    renameSync(join(project, 'leaves'), join(outside, 'leaves'))
+    const second = await grantProject(backend, { folder: project, real: project, ids: { groupSid: group, projectSid: two, personSid }, earlier: first.record, scan: scanOf([]), linked: async () => ({ files: [], count: 0, partial: false, unreadable: [] }) })
+    expect(second.failed).toEqual([])
+    for (const path of [project, join(project, 'stays'), join(project, 'stays', 'a.txt')]) {
+      const text = await backend.read(path)
+      expect(text).toContain(two)
+      expect(text).not.toContain(one)
+    }
+    for (const path of [join(outside, 'c.txt'), join(outside, 'leaves'), join(outside, 'leaves', 'b.txt')]) {
+      const text = await backend.read(path)
+      expect(text).toContain(one)
+      expect(text).not.toContain(two)
+    }
+    expect(await backend.read(join(base, 'behind', 'child', 'd.txt'))).toBe(behindBefore)
+    expect((await removeProjectAccess(backend, second.record)).failed).toEqual([])
+    expect(await backend.read(join(project, 'stays', 'a.txt'))).not.toContain(two)
   })
 
   it('writes an entry on the way exactly: what is in the folder is not worked out again (SetSecurityInfo would)', async () => {

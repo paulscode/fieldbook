@@ -31,6 +31,7 @@ import {
   isWindowsSandboxRecord,
   unusableOf,
   accessMarkersDir,
+  projectMarkerName,
   accessRecordFile,
   currentUserSid,
   localAccountSid,
@@ -624,7 +625,7 @@ async function windowsSandboxChecks(io: Io, paths: FieldbookPaths, install: Inst
   const record = await readAccessRecord(accessRecordFile(paths.stateDir))
   const failed: string[] = []
   for (const project of record.projects) {
-    const marker = await readFile(join(accessMarkersDir(paths.stateDir), project.ids.projectSid), 'utf8').catch(() => '')
+    const marker = await readFile(join(accessMarkersDir(paths.stateDir), projectMarkerName(project.real)), 'utf8').catch(() => '')
     if (marker.startsWith('failed')) failed.push(`${project.real}: ${marker.slice('failed'.length).trim()}`)
   }
   if (failed.length > 0) checks.push(check('windows-access', 'warn', `The sandbox's permissions on ${failed.length === 1 ? 'a folder' : `${failed.length} folders`} could not be set, so commands do not run there:`, ...failed.slice(0, 5)))

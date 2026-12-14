@@ -252,7 +252,7 @@ export type { NestedGitWatchOptions } from './agent/nested-git-client.ts'
 export type { NestedGitKind, NestedGitNotice } from './agent/nested-git-guard.ts'
 
 // The Windows sandbox (setup's elevated step makes the accounts and group; the runner runs commands as them).
-export { isWindowsRunner, WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT, windowsKoffiFolder, windowsRunnerPath, windowsSandboxAccounts } from './windows/runner.ts'
+export { isWindowsRunner, projectMarkerName, WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT, windowsKoffiFolder, windowsRunnerPath, windowsSandboxAccounts } from './windows/runner.ts'
 export { WINDOWS_RUNNER_SHA256, WINDOWS_RUNNER_SOURCE } from './windows/runner-digest.ts'
 export { checkWindowsRunner, RUNNER_CHECK_TIMEOUT_MS, RUNNER_CHECK_WORD, windowsRunnerCheckOptions } from './windows/runner-check.ts'
 export type { CheckChild, CheckSpawn, RunnerCheck } from './windows/runner-check.ts'

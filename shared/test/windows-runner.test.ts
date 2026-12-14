@@ -11,7 +11,7 @@ import {
   checkCommandFolder, unreachableFolder, waitForAccess, watchSecondStage, windowsPowerShell,
 } from '../windows/fieldbook-sandbox.mjs'
 import {
-  isWindowsRunner, projectWriteSid, WINDOWS_FAILURE_SIGNATURES, WINDOWS_RUNNER_NAME, WINDOWS_RUNNER_NOTES_NAME, windowsKoffiFolder, windowsRunnerArgument,
+  isGeneration, isProjectSid, isWindowsRunner, newGeneration, projectMarkerName, projectWriteSid, WINDOWS_FAILURE_SIGNATURES, WINDOWS_RUNNER_NAME, WINDOWS_RUNNER_NOTES_NAME, windowsKoffiFolder, windowsRunnerArgument,
   windowsRunnerCommand, windowsRunnerPath, windowsSandboxAccounts,
 } from '../src/windows/runner.ts'
 import type { WindowsRunnerOptions } from '../src/windows/runner.ts'
@@ -155,6 +155,30 @@ describe('the SIDs', () => {
     expect(runnerProjectSid('C:\\')).toBe(projectWriteSid('C:\\'))
   })
 
+  it("gives each generation of a folder an SID of its own, the same in the runner and Fieldbook's core, and refuses a generation it does not know", () => {
+    const one = newGeneration()
+    const two = newGeneration()
+    expect(isGeneration(one)).toBe(true)
+    expect(one).not.toBe(two)
+    const sid = projectWriteSid(PROJECT, one)
+    expect(sid).toMatch(/^S-1-4-\d+-\d+-2$/)
+    expect(isProjectSid(sid)).toBe(true)
+    for (const same of [PROJECT.toUpperCase(), `${PROJECT}\\`, PROJECT]) {
+      expect(projectWriteSid(same, one)).toBe(sid)
+      expect(runnerProjectSid(same, one)).toBe(sid)
+    }
+    // Another generation, another SID; and none, the folder's own (its marker's name), which is neither.
+    expect(projectWriteSid(PROJECT, two)).not.toBe(sid)
+    expect(projectWriteSid(PROJECT)).not.toBe(sid)
+    expect(projectMarkerName(PROJECT)).toBe(projectWriteSid(PROJECT))
+    expect(projectWriteSid('C:\\Users\\you\\src\\other', one)).not.toBe(sid)
+    for (const bad of ['', 'ABCDEF0123456789ABCDEF0123456789', `${one}0`, one.slice(1), `${one.slice(0, 31)}g`]) {
+      expect(() => projectWriteSid(PROJECT, bad)).toThrow(/generation/)
+      expect(refusal(() => runnerProjectSid(PROJECT, bad))).toMatch(/generation/)
+    }
+    for (const notOurs of ['S-1-4-1-2', 'S-1-4-1-2-1', 'S-1-5-21-1-2-3-1001', 'S-1-4-1-2-3-2']) expect(isProjectSid(notOurs)).toBe(false)
+  })
+
   it('knows a SID in its usual form', () => {
     for (const bad of ['S-1', 'S-1-4', 'S-1-4-x', 'S-1-1-0; D:', '']) expect(isSid(bad)).toBe(false)
     expect(isSid('S-1-5-21-1-2-3-1001')).toBe(true)
@@ -192,6 +216,8 @@ describe("the folders' permissions", () => {
   const dir = 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\state\\windows-access'
   const OTHER = 'C:\\Users\\you\\other'
   const marker = (folder: string): string => `${dir}\\${runnerProjectSid(folder)}`
+  const GENERATION = newGeneration()
+  const READY = `ready ${GENERATION}`
 
   it("are given to the runner as the folder of the supervisor's markers, a plain path, or not at all", () => {
     expect(decodeOptions(windowsRunnerArgument({ ...OPTIONS, access: { dir } }))).toMatchObject({ access: { dir } })
@@ -202,16 +228,22 @@ describe("the folders' permissions", () => {
     for (const bad of [null, 'C:\\x', { dir: '..\\x' }]) expect(refusal(() => decodeOptions(encode({ ...good, access: bad })))).toMatch(/permissions/)
   })
 
-  it("read each folder's marker by its SID: ready, pending, stale, failed with why, or missing", () => {
-    const files: Record<string, string> = { [marker(PROJECT)]: 'ready\n', [marker(OTHER)]: 'failed it could not\n' }
+  it("read each folder's marker by its own SID: ready with its generation, pending, stale, failed with why, or missing; and refuse a ready that names no generation", () => {
+    const files: Record<string, string> = { [marker(PROJECT)]: `ready ${GENERATION}\n`, [marker(OTHER)]: 'failed it could not\n' }
     const read = (file: string): string => {
       const text = files[file]
       if (text === undefined) throw new Error('ENOENT')
       return text
     }
-    expect(readAccess(dir, PROJECT, read)).toBe('ready')
+    expect(readAccess(dir, PROJECT, read)).toEqual({ ready: GENERATION })
     // The same folder, written in another case or with a final backslash: the same SID, the same marker.
-    expect(readAccess(dir, `${PROJECT.toUpperCase()}\\`, read)).toBe('ready')
+    expect(readAccess(dir, `${PROJECT.toUpperCase()}\\`, read)).toEqual({ ready: GENERATION })
+    // An earlier Fieldbook's marker, or one not whole: refused, saying why.
+    for (const text of ['ready\n', 'ready \n', `ready ${GENERATION.slice(1)}\n`, `ready ${GENERATION.toUpperCase()}\n`, `ready S-1-4-1-2-2\n`]) {
+      files[marker(PROJECT)] = text
+      expect(readAccess(dir, PROJECT, read)).toEqual({ failed: expect.stringMatching(/names no generation .* restart the agent/) as unknown as string })
+    }
+    files[marker(PROJECT)] = `ready ${GENERATION}\n`
     expect(readAccess(dir, OTHER, read)).toEqual({ failed: 'it could not' })
     expect(readAccess(dir, 'C:\\nowhere', read)).toBe('missing')
     files[marker(PROJECT)] = 'pending\n'
@@ -222,16 +254,19 @@ describe("the folders' permissions", () => {
 
   it('run a command at once in ready folders, wait while one is not, and refuse it where one failed or stays unready', () => {
     let clock = 0
-    const states: string[] = ['missing', 'pending', 'pending', 'ready']
+    const other = newGeneration()
+    const states: string[] = ['missing', 'pending', 'pending', READY]
     const notices: string[] = []
     const read = (file: string): string => {
-      if (file === marker(OTHER)) return 'ready\n'
-      const next = states.shift() ?? 'ready'
+      if (file === marker(OTHER)) return `ready ${other}\n`
+      const next = states.shift() ?? READY
       if (next === 'missing') throw new Error('ENOENT')
       return `${next}\n`
     }
-    waitForAccess(dir, [OTHER, PROJECT], { read, now: () => clock, sleep: (ms) => (clock += ms), notice: (line) => notices.push(line) })
+    // Each folder's generation, in the order given.
+    expect(waitForAccess(dir, [OTHER, PROJECT], { read, now: () => clock, sleep: (ms) => (clock += ms), notice: (line) => notices.push(line) })).toEqual([other, GENERATION])
     expect(clock).toBe(600)
+    expect(refusal(() => waitForAccess(dir, [PROJECT], { read: () => 'ready\n', now: () => 0, sleep: () => undefined, notice: () => undefined }))).toMatch(/names no generation .* So the command was not run$/)
     expect(notices).toEqual([`Fieldbook: waiting while Fieldbook prepares ${PROJECT} for the sandbox (the first time in a big folder takes a while)\n`])
     expect(refusal(() => waitForAccess(dir, [PROJECT], { read: () => 'failed Fieldbook could not give the sandbox what it needs.\n', now: () => 0, sleep: () => undefined, notice: () => undefined }))).toBe("Fieldbook could not give the sandbox what it needs. So the command was not run")
     clock = 0
@@ -241,15 +276,15 @@ describe("the folders' permissions", () => {
     // A further folder dsh lets commands write in has no marker: refused after a short wait, saying why.
     clock = 0
     const missing = (file: string): string => {
-      if (file === marker(PROJECT)) return 'ready\n'
+      if (file === marker(PROJECT)) return `${READY}\n`
       throw new Error('ENOENT')
     }
     expect(refusal(() => waitForAccess(dir, [PROJECT, OTHER], { read: missing, now: () => clock, sleep: (ms) => (clock += ms), notice: () => undefined }))).toMatch(/has not prepared C:\\Users\\you\\other .* session's own folder only/)
     expect(clock).toBe(30_000)
     // Every folder looked at again after a wait: one that went stale meanwhile is waited for too.
     clock = 0
-    const sequence: Record<string, string[]> = { [marker(PROJECT)]: ['ready', 'stale', 'ready'], [marker(OTHER)]: ['pending', 'ready', 'ready'] }
-    waitForAccess(dir, [PROJECT, OTHER], { read: (file) => `${sequence[file]?.shift() ?? 'ready'}\n`, now: () => clock, sleep: (ms) => (clock += ms), notice: () => undefined })
+    const sequence: Record<string, string[]> = { [marker(PROJECT)]: [READY, 'stale', READY], [marker(OTHER)]: ['pending', READY, READY] }
+    waitForAccess(dir, [PROJECT, OTHER], { read: (file) => `${sequence[file]?.shift() ?? READY}\n`, now: () => clock, sleep: (ms) => (clock += ms), notice: () => undefined })
     expect(clock).toBe(400)
   })
 })

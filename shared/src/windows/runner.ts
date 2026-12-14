@@ -19,8 +19,8 @@
 //   again each time.
 // - W3 (the session's ACLs, acl.ts and project-access.ts): each project granted to WINDOWS_SANDBOX_GROUP (never to an
 //   account: the account's SID is one of the restricted token's, so a grant to it would let every project's commands
-//   write there) and to projectWriteSid, and labelled Low integrity, inheritably, through the API; the protected names
-//   denied to the group. The supervisor keeps a marker per folder that the runner waits on (`access`).
+//   write there) and to projectWriteSid (of the folder and its generation, new whenever a session begins there with
+//   none running), and labelled Low integrity, inheritably, through the API; the protected names denied to the group. The supervisor keeps a marker per folder that the runner waits on (`access`).
 // - W3 (the proxy on its fixed port, proxy/shared-port.ts): setup's filters let fieldbook-sandbox reach 127.0.0.1 on
 //   the port recorded in HKLM\SOFTWARE\Fieldbook\Sandbox (ProxyPort) and nothing else; every session's proxy is
 //   reached there, told apart by its secret, which the runner reads from the session's file in `proxy.portsDir`.
@@ -31,7 +31,7 @@
 //   (proxyPortTakenMessage) and WindowsProjectAccess's findings; the port is read once per AgentNetwork (a new port
 //   from setup takes a restart of the agent); "Forget this folder" calls WindowsProjectAccess.forget. Only a
 //   session's own folder is granted: dsh's further writable folders are refused by the runner (no marker).
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { win32 } from 'node:path'
 import type { CommandsNetwork } from '../config.ts'
 
@@ -163,14 +163,43 @@ export function windowsRunnerCommand(options: WindowsRunnerOptions): string[] {
   return [options.nodePath, options.scriptPath, windowsRunnerArgument(options)]
 }
 
+/** A new generation of a project's permissions: 16 random bytes, as 32 lowercase hexadecimal digits. */
+export function newGeneration(): string {
+  return randomBytes(16).toString('hex')
+}
+
+/** Whether a text is a generation as newGeneration makes them (the runner's isGeneration). */
+export function isGeneration(text: unknown): text is string {
+  return typeof text === 'string' && /^[0-9a-f]{32}$/.test(text)
+}
+
 /**
  * The SID a folder commands may write in is granted to, which the account's restricted token carries when dsh lets
- * commands write there; the same as the runner's projectWriteSid (a test holds them together). Case does not count.
+ * commands write there: from the folder and its generation (project-access.ts makes a new one whenever a session
+ * begins in a folder with none running, and the folder's marker names it to the runner); the same as the runner's
+ * projectWriteSid (a test holds them together). With no generation, the folder's own SID, which names its marker (and
+ * its hard-linked files' record) and is what records from before generations granted. Case does not count.
+ * @throws when the generation is not one newGeneration makes.
  */
-export function projectWriteSid(folder: string): string {
+export function projectWriteSid(folder: string, generation?: string): string {
   const key = win32.normalize(folder).replace(/(?<=.{3})\\+$/, '').toLowerCase()
-  const digest = createHash('sha256').update('fieldbook-project\0', 'utf8').update(key, 'utf8').digest()
+  const hash = createHash('sha256').update('fieldbook-project\0', 'utf8').update(key, 'utf8')
+  if (generation !== undefined) {
+    if (!isGeneration(generation)) throw new Error("a project's generation is not 32 hexadecimal digits")
+    hash.update(`\0${generation}`, 'utf8')
+  }
+  const digest = hash.digest()
   const first = (digest.readUInt32LE(0) % (2 ** 30 - 1)) + 1
   const second = (digest.readUInt32LE(4) % (2 ** 30 - 1)) + 1
   return `S-1-4-${first}-${second}-2`
+}
+
+/** The name of a folder's marker (and of its hard-linked files' record): its own SID, which no generation changes. */
+export function projectMarkerName(folder: string): string {
+  return projectWriteSid(folder)
+}
+
+/** Whether a SID has the shape of a project's SID (projectWriteSid): authority 4, three subauthorities, the last 2. */
+export function isProjectSid(sid: string): boolean {
+  return /^S-1-4-[1-9][0-9]{0,9}-[1-9][0-9]{0,9}-2$/.test(sid)
 }

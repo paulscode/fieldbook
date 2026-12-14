@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { aclText, parseSddl } from '../src/windows/acl.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import { accessLockFile, accessMarkersDir, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
-import { projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
+import { newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
 import { LockTimeoutError } from '../src/agent/lock.ts'
 import { readAccess } from '../windows/fieldbook-sandbox.mjs'
 import { testFolder } from './test-folder.ts'
@@ -70,22 +70,23 @@ describe('WindowsProjectAccess', () => {
     await access.open()
     const started = access.started(PROJECT, 's1')
     await started
-    expect(marker(PROJECT)).toBe('ready\n')
-    expect(backend.state.get(PROJECT)).toContain(`(A;OICI;0x1301bf;;;${projectWriteSid(PROJECT)})`)
+    const generation = /^ready ([0-9a-f]{32})\n$/.exec(marker(PROJECT) ?? '')?.[1] ?? ''
+    expect(access.record.projects[0]?.generation).toBe(generation)
+    expect(backend.state.get(PROJECT)).toContain(`(A;OICI;0x1301bf;;;${projectWriteSid(PROJECT, generation)})`)
     expect(backend.state.get(`${PROJECT}\\.git`)).toContain(`(D;OICI;0xd0156;;;${GROUP})`)
-    // The runner (on Windows, as the person) reads the same file by the folder's SID.
-    expect(readAccess(accessMarkersDir(stateDir), PROJECT, (file) => readFileSync(file.replaceAll('\\', '/').replace(/^.*\//, `${accessMarkersDir(stateDir)}/`), 'utf8'))).toBe('ready')
-    // A second session there: the folder stays ready while either runs.
+    // The runner (on Windows, as the person) reads the same file by the folder's own SID, and the generation in it.
+    expect(readAccess(accessMarkersDir(stateDir), PROJECT, (file) => readFileSync(file.replaceAll('\\', '/').replace(/^.*\//, `${accessMarkersDir(stateDir)}/`), 'utf8'))).toEqual({ ready: generation })
+    // A second session there: the folder stays ready while either runs, under the same generation.
     await access.started(PROJECT, 's2')
     await access.stopped(PROJECT, 's1')
-    expect(marker(PROJECT)).toBe('ready\n')
+    expect(marker(PROJECT)).toBe(`ready ${generation}\n`)
     await access.stopped(PROJECT, 's2')
     expect(marker(PROJECT)).toBe('stale\n')
     // A stop it never heard start of changes nothing.
     await access.stopped(PROJECT, 'unknown')
     expect(marker(PROJECT)).toBe('stale\n')
     const record = await readAccessRecord(accessRecordFile(stateDir))
-    expect(record.projects).toMatchObject([{ folder: PROJECT, ids: { groupSid: GROUP, personSid: PERSON, projectSid: projectWriteSid(PROJECT) } }])
+    expect(record.projects).toMatchObject([{ folder: PROJECT, generation, ids: { groupSid: GROUP, personSid: PERSON, projectSid: projectWriteSid(PROJECT, generation) } }])
   })
 
   it('marks every recorded folder stale when it opens: anything may have changed while no supervisor ran', async () => {
@@ -93,7 +94,7 @@ describe('WindowsProjectAccess', () => {
     const { access, stateDir, marker } = keeper(backend)
     await access.open()
     await access.started(PROJECT, 's1')
-    expect(marker(PROJECT)).toBe('ready\n')
+    expect(marker(PROJECT)).toMatch(/^ready [0-9a-f]{32}\n$/)
     const again = new WindowsProjectAccess({ backend, ids: async () => ({ groupSid: GROUP, personSid: PERSON }), stateDir, log: () => undefined, realFolder: async (folder) => folder })
     await again.open()
     expect(marker(PROJECT)).toBe('stale\n')
@@ -146,7 +147,7 @@ describe('WindowsProjectAccess', () => {
     const { access, marker, stateDir } = keeper(watched)
     await access.open()
     await access.started(deep, 's1')
-    expect(marker(deep)).toBe('ready\n')
+    expect(marker(deep)).toMatch(/^ready [0-9a-f]{32}\n$/)
     expect(backend.state.get('C:\\Users')).toBe(users)
     for (const path of way) expect(backend.state.get(path)).toBe(`D:AI(A;;0x100080;;;${GROUP})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`)
     expect(access.record.reads.map((entry) => entry.path)).toEqual(way)
@@ -276,6 +277,93 @@ describe('WindowsProjectAccess', () => {
   })
 })
 
+describe('generations of a folder (F-R3-SEC3-1)', () => {
+  const sidOf = (generation: string | undefined): string => projectWriteSid(PROJECT, generation)
+  const grantOf = (sid: string): string => `(A;OICI;0x1301bf;;;${sid})`
+
+  it('gives a folder a new generation each time a session begins there with none running, its old SID taken off in the same write; a second session keeps it', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const writes: string[] = []
+    const watched: AclBackend = { ...backend, write: async (path, change) => (writes.push(path), backend.write(path, change)) }
+    const { access, marker } = keeper(watched)
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = access.record.projects[0]?.generation
+    await access.started(PROJECT, 's2')
+    expect(access.record.projects[0]?.generation).toBe(one)
+    await access.stopped(PROJECT, 's1')
+    await access.stopped(PROJECT, 's2')
+    writes.length = 0
+    await access.started(PROJECT, 's3')
+    const two = access.record.projects[0]?.generation
+    expect(two).not.toBe(one)
+    expect(marker(PROJECT)).toBe(`ready ${String(two)}\n`)
+    const root = backend.state.get(PROJECT) ?? ''
+    expect(root).toContain(grantOf(sidOf(two)))
+    expect(root).not.toContain(sidOf(one))
+    // One write of the folder: Windows works out once what everything in it inherits.
+    expect(writes.filter((path) => path === PROJECT)).toHaveLength(1)
+    expect(access.record.projects[0]).toMatchObject({ ids: { projectSid: sidOf(two) }, root: expect.arrayContaining([grantOf(sidOf(two))]) as unknown })
+    expect(access.record.projects[0]?.root).not.toContain(grantOf(sidOf(one)))
+    expect(access.record.projects[0]?.pendingProjectSid).toBeUndefined()
+    // A failed folder is not ready either: its next session gives it a new generation too.
+    await access.stopped(PROJECT, 's3')
+    expect((await removeAllAccess(backend, access.record)).failed).toEqual([])
+    expect(backend.state.get(PROJECT)).toBe(BEFORE)
+  })
+
+  it("records a new generation's SID before writing it: one cut short is taken back at uninstall, and replaced at the next start", async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let refuse = false
+    const flaky: AclBackend = { ...backend, write: async (path, change) => (refuse && path === PROJECT ? Promise.reject(new Error('the supervisor was stopped')) : backend.write(path, change)) }
+    const { access, stateDir, marker } = keeper(flaky)
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.stopped(PROJECT, 's1')
+    const one = access.record.projects[0]?.generation
+    refuse = true
+    await access.started(PROJECT, 's2')
+    expect(marker(PROJECT)).toMatch(/^failed /)
+    const kept = await readAccessRecord(accessRecordFile(stateDir))
+    const pending = kept.projects[0]?.pendingProjectSid
+    expect(pending).toMatch(/^S-1-4-/)
+    expect(pending).not.toBe(sidOf(one))
+    // Its entry recorded as Fieldbook's, with the old one's, before anything was written.
+    expect(kept.projects[0]?.root).toEqual(expect.arrayContaining([grantOf(sidOf(one)), grantOf(String(pending))]))
+    // The write went through after all (cut short after Windows wrote it): uninstall takes both back.
+    await backend.write(PROJECT, { dacl: (backend.state.get(PROJECT) ?? '').replace(/^D:AI/, `D:AI${grantOf(String(pending))}`).replace(/S:.*$/, '') })
+    const copy = new Map(backend.state)
+    expect((await removeAllAccess(backend, kept)).failed).toEqual([])
+    expect(backend.state.get(PROJECT)).toBe(BEFORE)
+    for (const [path, text] of copy) backend.state.set(path, text)
+    // Or the next session's start: a third generation, the first two's entries gone.
+    refuse = false
+    await access.stopped(PROJECT, 's2')
+    await access.started(PROJECT, 's3')
+    const three = access.record.projects[0]?.generation
+    expect(marker(PROJECT)).toBe(`ready ${String(three)}\n`)
+    expect(backend.state.get(PROJECT)).not.toContain(sidOf(one))
+    expect(backend.state.get(PROJECT)).not.toContain(String(pending))
+    expect(backend.state.get(PROJECT)).toContain(grantOf(sidOf(three)))
+  })
+
+  it("gives a record from before generations one at the next start, its folder-only SID's entry taken off", async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access, stateDir, marker } = keeper(backend)
+    const old = projectWriteSid(PROJECT)
+    await backend.write(PROJECT, { dacl: `D:AI${grantOf(old)}${BEFORE.slice(4)}` })
+    await writeAccessRecord(accessRecordFile(stateDir), { v: 1, projects: [{ folder: PROJECT, real: PROJECT, ids: { groupSid: GROUP, personSid: PERSON, projectSid: old }, root: [grantOf(old)], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }], reads: [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const generation = access.record.projects[0]?.generation
+    expect(generation).toMatch(/^[0-9a-f]{32}$/)
+    expect(marker(PROJECT)).toBe(`ready ${String(generation)}\n`)
+    expect(backend.state.get(PROJECT)).not.toContain(old)
+    expect(backend.state.get(PROJECT)).toContain(grantOf(sidOf(generation)))
+    expect(newGeneration()).not.toBe(generation)
+  })
+})
+
 describe("the runner's notes", () => {
   it('go to the log, oldest first, each once, and anything else in their folder is left alone', async () => {
     const { access, stateDir, logs } = keeper(memoryBackend({}))
@@ -354,7 +442,8 @@ describe('setup and uninstall', () => {
   })
 
   it('writes markers the runner reads, and reads a record it cannot read as empty', async () => {
-    expect(markerText('ready')).toBe('ready\n')
+    expect(markerText({ ready: 'a'.repeat(32) })).toBe(`ready ${'a'.repeat(32)}\n`)
+    expect(markerText('stale')).toBe('stale\n')
     expect(markerText({ failed: 'why\nnot' })).toBe('failed why not\n')
     expect(await readAccessRecord('/nonexistent/windows-access.json')).toEqual({ v: 1, projects: [], reads: [] })
   })
@@ -404,7 +493,7 @@ describe("the review's cases", () => {
     await access.settled()
     expect(existsSync(join(accessMarkersDir(stateDir), projectWriteSid(PROJECT)))).toBe(true)
     expect(existsSync(join(accessMarkersDir(stateDir), projectWriteSid(LINKED)))).toBe(false)
-    expect(backend.state.get(PROJECT)).toContain(`(A;OICI;0x1301bf;;;${projectWriteSid(PROJECT)})`)
+    expect(backend.state.get(PROJECT)).toContain(`(A;OICI;0x1301bf;;;${projectWriteSid(PROJECT, access.record.projects[0]?.generation)})`)
     await access.stopped(LINKED, 's1')
     await access.settled()
     // The link now leads elsewhere (after the folder's lookup has expired).
@@ -493,7 +582,8 @@ describe("a project's hard-linked files' records (SEC3)", () => {
       const project = { folder: 'C:\\p', real: 'C:\\p', ids, root: [], label: undefined, protected: [], linked, grantedAt: 1, refreshedAt: 1 }
       await writeAccessRecord(file, { v: 1, projects: [project], reads: [] })
       expect(readFileSync(file, 'utf8')).not.toContain('node_modules')
-      const side = join(stateDir, LINKED_RECORDS_NAME, `${ids.projectSid}.json`)
+      // Named by the folder's own SID, whatever its generation's.
+      const side = join(stateDir, LINKED_RECORDS_NAME, `${projectMarkerName('C:\\p')}.json`)
       expect(JSON.parse(readFileSync(side, 'utf8')).originals).toEqual([original])
       const back = await readAccessRecord(file)
       expect(back.projects[0]?.linked).toEqual(linked)
