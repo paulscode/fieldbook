@@ -266,6 +266,9 @@ function readModes(text: string, dialect: 'pwsh' | 'cmd'): string {
 const SINGLE_QUOTES = "'‘’‚‛"
 const DOUBLE_QUOTES = '"“”„'
 
+/** A here-string's header past its `@'`/`@"`: blanks, then the line's end (sticky: read where it is set). */
+const HERE_HEADER = /[ \t]*\r?\n/y
+
 /** Whether a character (one, never none: `''` is in every string) is one of these. */
 function oneOf(set: string, char: string | undefined): boolean {
   return char !== undefined && char.length === 1 && set.includes(char)
@@ -291,8 +294,9 @@ function scanModes(text: string, dialect: 'pwsh' | 'cmd'): { readonly modes: str
     if (mode === 'c') {
       // A here-string: @' or @" and nothing but blanks to the end of the line.
       if (pwsh && char === '@' && (oneOf(singles, text[at + 1]) || oneOf(doubles, text[at + 1]))) {
-        const rest = /^[ \t]*\r?\n/.exec(text.slice(at + 2, at + 2 + 64))
-        if (rest !== null) {
+        // As many blanks as there are (pwsh takes any number): read where they are, never in a window.
+        HERE_HEADER.lastIndex = at + 2
+        if (HERE_HEADER.test(text)) {
           mode = oneOf(singles, text[at + 1]) ? 'hsq' : 'hdq'
           modes.push('d', 'd')
           at += 1
@@ -369,7 +373,9 @@ function scanModes(text: string, dialect: 'pwsh' | 'cmd'): { readonly modes: str
       mode = 'c'
     } else modes.push('q')
   }
-  return { modes: modes.join('').slice(0, text.length), closed: mode === 'c' && returns.length === 0 }
+  // PowerShell's stop-parsing token (--%): what follows it to the line's end is passed as it is, quotes not read.
+  const stopParsing = pwsh && /(^|\s)--%(\s|$)/.test(modes.reduce((code, kind, at) => (kind === 'c' ? code + (text[at] ?? '') : `${code} `), ''))
+  return { modes: modes.join('').slice(0, text.length), closed: mode === 'c' && returns.length === 0 && !stopParsing }
 }
 
 /**
@@ -460,6 +466,11 @@ function runsWhatIsPiped(words: readonly string[]): boolean {
   for (let at = 0; at < rest.length; at += 1) {
     const word = rest[at] as string
     if (word === '-') return true
+    // wsl hands what is piped to the command it runs (its default shell where none is given): that one decides.
+    if (name === 'wsl' && (options.own.test(word) || !/^[-+]/.test(word))) {
+      const command = options.own.test(word) ? rest.slice(at + 1) : rest.slice(at)
+      return command.length === 0 || runsWhatIsPiped(command)
+    }
     if (options.own.test(word)) {
       // `pwsh -Command -` (or wsl/bash's command line `-`) reads it after all.
       return rest[at + 1] === undefined || rest[at + 1] === '-'
@@ -677,6 +688,12 @@ function powershellRuns(command: string, depth: number, into: PowerShellRuns = {
         // Handed on as written, quotes kept (cmd's `start "title"` is told by them), but for one pair around the whole
         // line, which cmd takes off (`cmd /c "cd sub && npm i"`).
         let innerText = [glued, ...after].join(' ').trim()
+        // PowerShell's own quoting of these words (its typographic quotes too) is PowerShell's, not cmd's: what cmd is
+        // given cannot be told exactly, so every changed file is named; read as if they were cmd's own quotes.
+        if (new RegExp(`[${SINGLE_QUOTES.slice(1)}${DOUBLE_QUOTES.slice(1)}]`).test(innerText)) {
+          into.unresolved = true
+          innerText = innerText.replace(new RegExp(`[${DOUBLE_QUOTES.slice(1)}]`, 'g'), '"').replace(new RegExp(`[${SINGLE_QUOTES.slice(1)}]`, 'g'), '"')
+        }
         if (/^".*"$/s.test(innerText) && innerText.length > 1) innerText = innerText.slice(1, -1)
         if (innerText === '' || isDynamicPowerShellWord(innerText) || /%[^%\s]+%/.test(innerText)) into.unresolved = true
         powershellRuns(innerText, depth + 1, into, 'cmd')

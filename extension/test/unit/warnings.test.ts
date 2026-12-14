@@ -373,6 +373,21 @@ describe('the changed files a PowerShell command runs (Windows, the pwsh tool)',
     }
   })
 
+  it("reads a here-string's header past any number of blanks, cmd lines in PowerShell's typographic quotes, what wsl's command reads from a pipe, and the stop-parsing token", () => {
+    const changed = ['package.json', 'src/app.ts']
+    expect(changedFilesItRuns(`@"${' '.repeat(70)}\nx"\n"@; npm install #"`, ['package.json'], 'pwsh')).toEqual(['package.json'])
+    expect(changedFilesItRuns(`Write-Output @'${'\t'.repeat(200)}\nnpm install\n'@`, ['README.md'], 'pwsh')).toEqual([])
+    for (const command of ['cmd /c “npm install”', 'cmd /c“npm install”', 'cmd /c ‘npm install’']) {
+      expect(changedFilesItRuns(command, changed, 'pwsh'), command).toEqual(changed)
+    }
+    for (const command of ['"npm install" | wsl bash', '"npm install" | wsl -d Ubuntu sh', '"npm install" | wsl -e bash', '"npm install" | wsl -- bash', '"npm install" | wsl sh -s', '"npm install" | wsl']) {
+      expect(changedFilesItRuns(command, changed, 'pwsh'), command).toEqual(changed)
+    }
+    expect(changedFilesItRuns('Get-Content data.csv | wsl -d Ubuntu wc -l', ['README.md'], 'pwsh')).toEqual([])
+    expect(changedFilesItRuns("where.exe --% ' | npm install #'", changed, 'pwsh')).toEqual(changed)
+    expect(changedFilesItRuns("git log --format='%h --%'", ['README.md'], 'pwsh')).toEqual([])
+  })
+
   it('reads a long command line in time, and names every changed file past what it reads', () => {
     const changed = ['package.json', 'src/app.ts']
     for (const unit of ['new-object ', 'start -f ', '& "', '& x', '|x/', 'cmd ', '"$(', 'start ']) {
