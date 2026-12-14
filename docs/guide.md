@@ -49,8 +49,9 @@ Contents:
   Ubuntu 24.04, Debian 12 and Fedora 45, and earlier on Ubuntu 22.04 and Debian 13.
 - **Or macOS 13.5 (Ventura) or newer**, on Apple silicon or Intel. It is tested on GitHub's macOS runners (Apple
   silicon).
-- **Or Windows 11** on x86-64 (arm64 and Windows 10 version 1809 or later are expected to work, and are not tested).
-  It is tested on GitHub's Windows runners (Windows Server 2025) and on a Windows 11 machine. You need an
+- **Or Windows 11** on x86-64, or Windows 10 version 1809 or later (1809 is tested through Windows Server 2019, which
+  is the same build; arm64 is expected to work, and is not tested). It is tested on GitHub's Windows runners (Windows
+  Server 2025), on a Windows 11 machine and on Windows Server 2019. You need an
   administrator's permission once, for the sandbox (see [Install on Windows](#on-windows)), and you must be signed in
   to Windows itself, with your password, PIN or face: not over SSH with a key alone.
   **Windows is a preview.** Linux and macOS are supported; on Windows, setup, the sandbox and the panel work, but the

@@ -6,7 +6,7 @@ one version.
 ## 0.1.0 (not released yet)
 
 The first release, for Linux on x86-64 and arm64 and for macOS 13.5 or newer, and for Windows 11 on x86-64 as a
-preview, with DeepSeek Harness 0.2.2-rc.5 on Node 24.22.3. The setup bundle for Linux and macOS is
+preview (Windows 10 1809 or later too, tested through Windows Server 2019), with DeepSeek Harness 0.2.2-rc.5 on Node 24.22.3. The setup bundle for Linux and macOS is
 `fieldbook-setup-0.1.0-unix.tar.gz`; Windows' is `fieldbook-setup-0.1.0-windows.zip`.
 
 - **macOS:** setup installs on Apple silicon (also from a terminal under Rosetta) and Intel, from the same bundle, and
