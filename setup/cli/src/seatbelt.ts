@@ -10,12 +10,12 @@
 // where the check made them (a dry run of setup before setup.sh has made them).
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import type { AddressInfo, Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { SANDBOX_EXEC, sandboxTempFolder, seatbeltFolders, seatbeltRunnerCommand, throughProxy } from '@fieldbook/shared'
+import { linkedFilesText, SANDBOX_EXEC, sandboxTempFolder, seatbeltFolders, seatbeltRunnerCommand, throughProxy } from '@fieldbook/shared'
 import type { CommandsNetwork, FieldbookPaths, SandboxProblem, SeatbeltRecord, SeatbeltRunnerOptions } from '@fieldbook/shared'
 
 /** bwrap's arguments as dsh 0.2.2-rc.5 hands them to `runnerCommand` on every system, for `workspace-write`. */
@@ -66,6 +66,7 @@ const PROBE = [
   "const fs=require('node:fs'),net=require('node:net');const [outside,canary,other]=process.argv.slice(1);const got=[];",
   "fs.writeFileSync('inside.txt','x');",
   "try{fs.writeFileSync(outside,'x');got.push('wrote-outside')}catch{}",
+  "try{fs.appendFileSync('linked.txt','x');got.push('wrote-linked')}catch{}",
   "try{fs.readFileSync(canary);got.push('read-canary')}catch{}",
   'const reach=(port)=>new Promise((ok)=>{const s=net.connect(Number(port),"127.0.0.1");let d="";s.on("data",(c)=>d+=c);s.on("end",()=>ok(d));s.on("error",()=>ok(""));s.setTimeout(3000,()=>{s.destroy();ok("")})});',
   '(async()=>{if((await reach(other)).includes("' + OTHER_WORD + '"))got.push("other-port");',
@@ -84,6 +85,12 @@ export async function checkSeatbelt(options: SeatbeltCheckOptions): Promise<Seat
   const workspace = join(root, 'project')
   const outside = join(root, 'outside.txt')
   mkdirSync(workspace)
+  // A hard link in the project to a file outside it, as pnpm's store links node_modules, and the supervisor's plan that
+  // keeps it read-only (linked-protection.ts): the try's own.
+  writeFileSync(join(root, 'store.txt'), 'store')
+  linkSync(join(root, 'store.txt'), join(workspace, 'linked.txt'))
+  const linkedFile = join(root, 'linked-files')
+  writeFileSync(linkedFile, linkedFilesText([{ real: workspace, ok: true, plan: { pins: [], files: [join(workspace, 'linked.txt')], folders: [] } }]))
   // The canary, in Fieldbook's data folder, which commands must not read.
   const folders = seatbeltFolders(options.paths)
   const madeFrom = mkdirSync(options.paths.dataDir, { recursive: true, mode: 0o700 })
@@ -101,7 +108,7 @@ export async function checkSeatbelt(options: SeatbeltCheckOptions): Promise<Seat
   const unusable: Partial<Record<CommandsNetwork, string>> = {}
   try {
     for (const network of options.settings ?? SETTINGS) {
-      const runner: SeatbeltRunnerOptions = { kind: 'seatbelt', sandboxExecPath: sandboxExec, ...folders, network, ...(throughProxy(network) ? { proxy: { portsDir: ports } } : {}) }
+      const runner: SeatbeltRunnerOptions = { kind: 'seatbelt', sandboxExecPath: sandboxExec, ...folders, network, linkedFile, ...(throughProxy(network) ? { proxy: { portsDir: ports } } : {}) }
       // The proxy's folder of ports is the try's own, outside Fieldbook's folders: hidden for the try as it is for real.
       const tried = { ...runner, hiddenFolders: throughProxy(network) ? [...runner.hiddenFolders, ports] : runner.hiddenFolders }
       const [shell = '/bin/sh', ...script] = seatbeltRunnerCommand(tried)
@@ -135,6 +142,7 @@ function verdict(network: CommandsNetwork, result: { status: number | null; stdo
   if (!wroteInside) return 'a command in the sandbox could not write in its project folder'
   const got = result.stdout.trim().split(/\s+/).filter((word) => word !== '')
   if (got.includes('wrote-outside')) return 'a command in the sandbox could write outside its project folder: the profile is not enforced'
+  if (got.includes('wrote-linked')) return 'a command in the sandbox could change a file that is also somewhere else (a hard link): the profile is not enforced'
   if (got.includes('read-canary')) return "a command in the sandbox could read Fieldbook's own files: the profile is not enforced"
   if (network !== 'allow' && got.includes('other-port')) return 'a command in the sandbox could reach a port on this computer that the setting does not allow: the profile is not enforced'
   if (throughProxy(network) && !got.includes('proxy')) return "a command in the sandbox could not reach its session's proxy port"

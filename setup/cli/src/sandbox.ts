@@ -5,11 +5,11 @@
 // Nothing here changes the system but fixApparmor, which runs two commands with sudo, and only when asked to.
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:net'
-import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, linkSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
-import { findReachableSockets, hiddenByRule, PROXY_PORT, sandboxFolders, sandboxRunnerCommand, searchRoots, shellQuote, socketsFileText, throughProxy } from '@fieldbook/shared'
+import { findReachableSockets, hiddenByRule, linkedFilesText, PROXY_PORT, sandboxFolders, sandboxRunnerCommand, searchRoots, shellQuote, socketsFileText, throughProxy } from '@fieldbook/shared'
 import type { CommandsNetwork, FieldbookPaths, SandboxProblem, SandboxProblemKind, SandboxRecord, SocketSearchResult } from '@fieldbook/shared'
 
 /** bwrap's own arguments as dsh 0.2.2-rc.5 builds them for `workspace-write` (dsh-sandbox-local, bwrapProfileArgs). */
@@ -131,15 +131,27 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
     writeFileSync(socketsFile, listText, { mode: 0o600 })
     // The sockets as listed (each also where it leads), not the folders the list names to hide whole.
     const listed = listText.split('\n').filter((line) => line.startsWith('/'))
+    // A hard link in the folder to a file outside it, and a plan that keeps it read-only, as the supervisor writes one
+    // (linked-protection.ts): so the script's reading of the plan, and bwrap's mount of one file, are tried too.
+    const real = realpathSync(workspace)
+    writeFileSync(join(listFolder, 'store'), '')
+    try {
+      linkSync(join(listFolder, 'store'), join(real, 'linked'))
+    } catch {
+      // A file system without hard links: a plain file, kept read-only all the same.
+      writeFileSync(join(real, 'linked'), '')
+    }
+    const linkedFile = join(listFolder, 'linked-files')
+    writeFileSync(linkedFile, linkedFilesText([{ real, ok: true, plan: { pins: [], files: [join(real, 'linked')], folders: [] } }]), { mode: 0o600 })
     const unusable: Partial<Record<CommandsNetwork, string>> = {}
     const nodePath = options.nodePath ?? process.execPath
     for (const network of SETTINGS) {
       if (throughProxy(network)) {
-        const why = await tryProxy(bwrap, paths, env, { socketsFile, listed }, workspace, network, nodePath)
+        const why = await tryProxy(bwrap, paths, env, { socketsFile, listed, linkedFile }, workspace, network, nodePath)
         if (why !== undefined) unusable[network] = why
         continue
       }
-      const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), socketsFile, network })
+      const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), socketsFile, linkedFile, network })
       // Tried twice before it counts: a socket the script saw can go before bwrap mounts over it (a program that
       // ended meanwhile), and bwrap then fails on its path, which says nothing of the setting.
       let tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', 'true'])
@@ -164,13 +176,13 @@ const PROXY_TRY_WORD = 'fieldbook-proxy-ok'
  * tried. Twice before it counts, as for the other settings.
  * @returns why it does not work, or `undefined` when it does.
  */
-async function tryProxy(bwrap: string, paths: FieldbookPaths, env: NodeJS.ProcessEnv, sockets: { socketsFile: string; listed: readonly string[] }, workspace: string, network: CommandsNetwork, nodePath: string): Promise<string | undefined> {
+async function tryProxy(bwrap: string, paths: FieldbookPaths, env: NodeJS.ProcessEnv, sockets: { socketsFile: string; listed: readonly string[]; linkedFile: string }, workspace: string, network: CommandsNetwork, nodePath: string): Promise<string | undefined> {
   const folder = mkdtempSync(join(tmpdir(), 'fbp-'))
   const sessionId = 'fieldbook-check'
   const server = createServer((connection) => connection.end(PROXY_TRY_WORD))
   try {
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(join(folder, sessionId), resolve))
-    const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), socketsFile: sockets.socketsFile, network, proxy: { socketsDir: folder, nodePath } })
+    const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), socketsFile: sockets.socketsFile, linkedFile: sockets.linkedFile, network, proxy: { socketsDir: folder, nodePath } })
     const command = [nodePath, '-e', `require('node:net').connect(${PROXY_PORT},'127.0.0.1').on('data',(d)=>{process.stdout.write(d);process.exit(0)}).on('error',()=>process.exit(3))`]
     let why: string | undefined
     for (let attempt = 0; attempt < 2; attempt += 1) {
