@@ -174,7 +174,8 @@ if ($Part -ne 'install-only') {
   Set-Content -LiteralPath $holdStop -Value 'remove to stop'
   Remove-Item -LiteralPath $holdState -Force -ErrorAction SilentlyContinue
   $koffi = @(Get-ChildItem -LiteralPath (Join-Path $root 'data\dsh') -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'node_modules\koffi' } | Where-Object { Test-Path -LiteralPath $_ }) | Select-Object -First 1
-  $sandboxSids = @(@('fieldbook-sandbox', 'fieldbook-sandboxnet') | ForEach-Object { (Get-LocalUser -Name $_ -ErrorAction SilentlyContinue).SID.Value }) + @((Get-LocalGroup -Name 'fieldbook-sandboxes' -ErrorAction SilentlyContinue).SID.Value) | Where-Object { $_ }
+  # Through the pipeline: under Set-StrictMode, .SID of an account that is not there ($null) would stop the run.
+  $sandboxSids = @(@('fieldbook-sandbox', 'fieldbook-sandboxnet') | ForEach-Object { Get-LocalUser -Name $_ -ErrorAction SilentlyContinue | ForEach-Object { $_.SID.Value } }) + @(Get-LocalGroup -Name 'fieldbook-sandboxes' -ErrorAction SilentlyContinue | ForEach-Object { $_.SID.Value }) | Where-Object { $_ }
   $holder = $null
   if (-not $koffi) { Fail "there is no koffi in Fieldbook's copy of dsh to hold the window station with" } else {
     $holder = Start-Process -FilePath (Get-Command node).Source -ArgumentList @("`"$(Join-Path $PSScriptRoot 'runner\hold-station.mjs')`"", "`"$koffi`"", "`"$holdState`"", "`"$holdStop`"", ($sandboxSids -join ',')) -NoNewWindow -PassThru

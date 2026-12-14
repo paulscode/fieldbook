@@ -195,6 +195,16 @@ describe('the report', () => {
   })
 })
 
+describe("CI's Windows run (test/windows/run.ps1)", () => {
+  // Under Set-StrictMode, a property of what a lookup did not find ($null) stops the script: an account or group that
+  // is not there is read through the pipeline, which passes nothing on.
+  it('reads no property straight off a Get-LocalUser or Get-LocalGroup that may find nothing', () => {
+    const script = readFileSync(new URL('../../../test/windows/run.ps1', import.meta.url), 'utf8')
+    expect(script).toMatch(/Set-StrictMode -Version 2/)
+    expect(script.match(/\(Get-Local(User|Group)\b[^()]*\)\.\w/g) ?? []).toEqual([])
+  })
+})
+
 // Each PowerShell start takes a second or more on CI's runners.
 // On Linux (CI's checks job): Windows itself runs the scripts end to end in CI's windows job (test/windows/run.ps1).
 describe.skipIf(!pwsh || process.platform === 'win32')('with PowerShell 7', { timeout: 120000 }, () => {
