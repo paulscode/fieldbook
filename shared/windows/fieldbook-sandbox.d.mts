@@ -51,6 +51,12 @@ export declare function waitForAccess(
   writable: readonly string[],
   facts?: { read?: (file: string) => string | undefined; sleep?: (ms: number) => void; now?: () => number; notice?: (line: string) => void; waitMs?: number; missingWaitMs?: number },
 ): string[]
+export declare function runFilePrefix(folder: string): string
+export declare function holdFolders<H>(
+  dir: string,
+  writable: readonly string[],
+  facts: { wait?: (folders: readonly string[]) => (string | undefined)[]; read?: (file: string) => string | undefined; open: (path: string) => H; close: (handle: H) => void; random?: () => string; attempts?: number },
+): { generations: (string | undefined)[]; held: H[] }
 export declare function readProxy(portsDir: string, sessionId: string | undefined, read?: (file: string) => string | undefined): { port: number; secret: string } | undefined
 export declare function commandEnvironment(
   personal: Record<string, string | undefined>,

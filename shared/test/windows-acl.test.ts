@@ -8,7 +8,7 @@ import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
   ace, aclText, addToPath, grantReads, removeReads, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectWayFolders, wayOpen, wayPlan, projectLabel,
-  LINKED_LABEL, linkedFileAce, lookThrough, oneLook, passesIntoProject, plannedGrant, projectPlaces, rewrittenRoot, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
+  LINKED_LABEL, linkedFileAce, lookThrough, MAX_INNER_RECORDS, oneLook, passesIntoProject, relookLinked, restoreInner, settleObjects, plannedGrant, projectPlaces, rewrittenRoot, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
 import type { AclBackend, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
@@ -977,6 +977,147 @@ describe('a project under a folder that passes writes in (T2, T3)', () => {
   })
 })
 
+describe('review 4 of generations and rewrites', () => {
+  const real = 'C:\\dev\\proj'
+  const ACCOUNT = 'S-1-5-21-4075944786-3062019446-399701093-1031'
+  const none = async (): Promise<LinkedFiles> => ({ files: [], count: 0, partial: false, unreadable: [] })
+
+  it("takes an inheritable OWNER RIGHTS write for one that passes in (a command's files belong to its account), and gives it to the person", () => {
+    const dacl = parseSddl('D:AI(A;OICIID;0x1301bf;;;OW)(A;OICIID;FA;;;SY)').dacl
+    if (dacl === null) throw new Error('no DACL')
+    expect(passesIntoProject(parseAce('(A;OICI;0x1301bf;;;OW)'), new Set())).toBe(true)
+    // Fieldbook's own (read only) and one on the folder alone do not pass in.
+    expect(passesIntoProject(parseAce('(A;OICI;RC;;;OW)'), new Set())).toBe(false)
+    expect(passesIntoProject(parseAce('(A;;0x1301bf;;;OW)'), new Set())).toBe(false)
+    expect(aclText('D', rewrittenRoot(dacl, { personSid: PERSON, accountSids: [] }) ?? dacl)).toBe(`D:PAI(A;OICI;0x1301bf;;;${PERSON})(A;OICI;FA;;;SY)`)
+  })
+
+  it('puts a rewritten folder back only onto the folder it rewrote, and only while it is as Fieldbook wrote it; otherwise takes off its own entries alone, leaving the rest', async () => {
+    const under = 'D:AI(A;OICIIOID;GA;;;CO)(A;OICIID;FA;;;SY)'
+    const backend = memoryBackend({ [real]: under })
+    let identity = '1:1'
+    const identified: AclBackend = { ...backend, open: async (path) => ({ read: () => backend.read(path), write: (change) => backend.write(path, change), identity: () => identity, close: () => undefined }) }
+    const { record } = await grantProject(identified, { folder: real, real, ids: IDS, scan: scanOf([]), linked: none })
+    expect(record.rootIdentity).toBe('1:1')
+    expect(record.rootWritten).toBe((backend.state.get(real) ?? '').replace(/S:.*$/, ''))
+    // Another folder at its name now: left.
+    identity = '1:2'
+    const granted = backend.state.get(real)
+    const other = await removeProjectAccess(identified, record)
+    expect(other.failed).toEqual([])
+    expect(other.notes?.[0]).toMatch(/not the folder whose permissions Fieldbook rewrote/)
+    expect(backend.state.get(real)).toBe(granted)
+    // The person gave someone an entry since: Fieldbook's entries go, theirs and the protection stay.
+    identity = '1:1'
+    backend.state.set(real, (granted ?? '').replace('D:PAI', `D:PAI(A;OICI;FA;;;S-1-5-21-1-2-3-4444)`))
+    const changed = await removeProjectAccess(identified, record)
+    expect(changed.notes?.[0]).toMatch(/changed since Fieldbook rewrote them: only Fieldbook's entries were taken off/)
+    const left = parseSddl(backend.state.get(real) ?? '').dacl
+    expect(left?.flags).toBe('PAI')
+    expect(left?.aces.map((entry) => entry.sid)).toEqual(['S-1-5-21-1-2-3-4444', PERSON, 'S-1-5-18'])
+    // As Fieldbook wrote it: put back.
+    backend.state.set(real, granted ?? '')
+    expect((await removeProjectAccess(identified, record)).notes).toEqual([])
+    expect(backend.state.get(real)).toBe('D:AI')
+  })
+
+  it('keeps from commands a hard link made between the look and the write that carries the folder down, and one made during it', async () => {
+    const early = `${real}\\node_modules\\early.js`
+    const late = `${real}\\node_modules\\late.js`
+    const backend = memoryBackend({ [real]: ROOT_BEFORE, [early]: 'D:AI(A;ID;FA;;;SY)', [late]: 'D:AI(A;ID;FA;;;SY)' })
+    const order: string[] = []
+    const watched: AclBackend = { ...backend, write: async (path, change) => (order.push(path), backend.write(path, change)) }
+    const found = [[early], [late]]
+    const { record, failed, notes } = await grantProject(watched, { folder: real, real, ids: IDS, scan: scanOf([]), linked: none, relook: async () => { const files = found.shift() ?? []; return { files, count: files.length, partial: false, unreadable: [] } } })
+    expect(failed).toEqual([])
+    expect(order.indexOf(early)).toBeLessThan(order.indexOf(real))
+    expect(order.indexOf(late)).toBeGreaterThan(order.indexOf(real))
+    for (const path of [early, late]) expect(backend.state.get(path)).toContain(LINKED_LABEL)
+    expect(record.linked?.map((entry) => entry.path)).toEqual([early, late])
+    expect(notes?.join('; ')).toMatch(/1 hard-linked files made since the folder was looked through looked after; 1 hard-linked files made while/)
+    // One that cannot be kept from commands: nothing carried down.
+    const plainBackend = memoryBackend({ [real]: ROOT_BEFORE, [early]: 'D:AI(A;ID;FA;;;SY)' })
+    const refused: AclBackend = { ...plainBackend, write: async (path, change) => (path === early ? Promise.reject(new Error('Access is denied')) : plainBackend.write(path, change)) }
+    await expect(grantProject(refused, { folder: real, real, ids: IDS, scan: scanOf([]), linked: none, relook: async () => ({ files: [early], count: 1, partial: false, unreadable: [] }) })).rejects.toThrow(/could not all be kept from commands/)
+    expect(await refused.read(real)).toBe(ROOT_BEFORE)
+  })
+
+  it('finds the hard links in folders changed since a look, by their times, and in a folder new since', async () => {
+    const tree: Record<string, { name: string; directory: boolean; link: boolean }[]> = { '/p': [{ name: 'a', directory: true, link: false }], '/p/a': [{ name: 'x.js', directory: false, link: false }] }
+    const times: Record<string, number> = { '/p': 1, '/p/a': 1 }
+    const fs = { readdir: async (folder: string) => tree[folder] ?? [], mtime: async (folder: string) => times[folder] ?? 0 }
+    const links = async (path: string): Promise<number> => (path.endsWith('linked.js') ? 2 : 1)
+    const mtimes = new Map<string, number | undefined>([['/p', 1], ['/p/a', 1]])
+    expect((await relookLinked(mtimes, { fs, join: posix.join, links })).files).toEqual([])
+    tree['/p/a']?.push({ name: 'linked.js', directory: false, link: false })
+    tree['/p']?.push({ name: 'new', directory: true, link: false })
+    tree['/p/new'] = [{ name: 'also-linked.js', directory: false, link: false }]
+    times['/p/a'] = 2
+    times['/p'] = 2
+    expect([...(await relookLinked(mtimes, { fs, join: posix.join, links })).files].sort()).toEqual(['/p/a/linked.js', '/p/new/also-linked.js'])
+    // Nothing changed since: nothing read.
+    expect((await relookLinked(mtimes, { fs: { ...fs, readdir: async () => { throw new Error('read again') } }, join: posix.join, links })).files).toEqual([])
+  })
+
+  it("at a new generation, makes what a command made inherit only, and rewrites what others' own entries pass in, recording it; puts it back at Forget", async () => {
+    const made = `${real}\\made.txt`
+    const kept = `${real}\\.git`
+    const unpacked = `${real}\\vendor`
+    const plain = `${real}\\plain.txt`
+    const linked = `${real}\\linked.js`
+    const state: Record<string, { sddl: string; owner: string }> = {
+      [real]: { sddl: ROOT_BEFORE, owner: PERSON },
+      [made]: { sddl: `D:PAI(A;;FA;;;WD)(A;;FA;;;${ACCOUNT})`, owner: ACCOUNT },
+      [kept]: { sddl: `D:AI(D;OICI;0xd0156;;;${GROUP})(A;OICIID;FA;;;SY)`, owner: ACCOUNT },
+      [unpacked]: { sddl: 'D:AI(A;OICI;FA;;;WD)(A;OICIID;FA;;;SY)', owner: PERSON },
+      [plain]: { sddl: 'D:AI(A;ID;FA;;;SY)', owner: PERSON },
+      [linked]: { sddl: `D:P(A;;FA;;;WD)`, owner: ACCOUNT },
+    }
+    const backend: AclBackend = {
+      read: async (path) => state[path]?.sddl ?? Promise.reject(Object.assign(new Error('gone'), { code: 'ENOENT' })),
+      write: async (path, change) => { if (change.dacl !== undefined && state[path] !== undefined) state[path] = { ...state[path], sddl: change.dacl } },
+      owner: async (path) => state[path]?.owner ?? '',
+      open: async (path) => ({ read: async () => state[path]?.sddl ?? '', write: async (change) => { if (change.dacl !== undefined && state[path] !== undefined) state[path] = { ...state[path], sddl: change.dacl } }, owner: async () => state[path]?.owner ?? '', identity: () => `id:${path}`, close: () => undefined }),
+    }
+    const outcome = await settleObjects(backend, real, [made, kept, unpacked, plain, linked], { accountSids: [ACCOUNT], personSid: PERSON, groupSids: [GROUP], skip: new Set([linked.toLowerCase()]) })
+    expect(outcome.failed).toEqual([])
+    expect(state[made]?.sddl).toBe('D:AI')
+    // A .git a command made keeps Fieldbook's deny (and is otherwise as it was: nothing of its own but that).
+    expect(state[kept]?.sddl).toBe(`D:AI(D;OICI;0xd0156;;;${GROUP})(A;OICIID;FA;;;SY)`)
+    expect(state[unpacked]?.sddl).toBe('D:AI(A;OICI;FA;;;S-1-5-11)')
+    expect(state[plain]?.sddl).toBe('D:AI(A;ID;FA;;;SY)')
+    expect(state[linked]?.sddl).toBe('D:P(A;;FA;;;WD)')
+    expect(outcome.inner).toEqual([{ path: unpacked, identity: `id:${unpacked}`, before: 'D:AI(A;OICI;FA;;;WD)', written: 'D:AI(A;OICI;FA;;;S-1-5-11)' }])
+    expect(outcome.notes[0]).toMatch(/looked at the owner and permissions of 4 files and folders in \d+ ms \(1 made by commands set to inherit only, 1 of others' rewritten\)/)
+    expect((await restoreInner(backend, real, outcome.inner)).notes).toEqual([])
+    expect(state[unpacked]?.sddl).toBe('D:AI(A;OICI;FA;;;WD)')
+    // Above the most it records: none more written, and the folder waits, saying why.
+    const many = Array.from({ length: MAX_INNER_RECORDS }, (_, at) => ({ path: `${real}\\x${String(at)}`, before: 'D:', written: 'D:' }))
+    const over = await settleObjects(backend, real, [unpacked], { accountSids: [ACCOUNT], personSid: PERSON, groupSids: [GROUP], skip: new Set(), earlier: many })
+    expect(over.failed[0]).toMatch(/more than 1000 files or folders whose own permissions let others' commands write them/)
+    expect(state[unpacked]?.sddl).toBe('D:AI(A;OICI;FA;;;WD)')
+  })
+
+  it("Forget takes off what a command named of this folder's SIDs (its earlier generations' too), never another project's", async () => {
+    const root = mkdtempSync(join(testFolder(), 'fbown2-'))
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }))
+    writeFileSync(join(root, 'a.txt'), 'x')
+    const NESTED = 'S-1-4-7-7-2'
+    const OLD = 'S-1-4-5-5-2'
+    const file = join(root, 'a.txt')
+    const state: Record<string, string> = { [root]: ROOT_BEFORE, [file]: `D:AI(A;;FA;;;${NESTED})(A;;FA;;;${OLD})(A;;FA;;;${PROJECT_SID})` }
+    const owners: Record<string, string> = { [root]: PERSON, [file]: ACCOUNT }
+    const backend: AclBackend = {
+      read: async (path) => state[path] ?? '',
+      write: async (path, change) => { if (change.dacl !== undefined) state[path] = change.dacl },
+      owner: async (path) => owners[path] ?? PERSON,
+      setOwner: async (path, sid) => { owners[path] = sid },
+    }
+    await returnOwnership(backend, root, [ACCOUNT], PERSON, { join: posix.join, strip: [GROUP, PROJECT_SID, OLD] })
+    expect(state[file]).toBe(`D:AI(A;;FA;;;${NESTED})`)
+  })
+})
+
 describe("the review's cases", () => {
   const real = 'C:\\Users\\you\\proj'
   const inherited = `D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`
@@ -1820,6 +1961,31 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     const plain = (text: string): string => text.replace(/^D:(P?)AI/, 'D:$1').replace(/S:.*$/, '')
     expect(after.map(plain)).toEqual(before.map(plain))
     for (const text of after) expect(parseSddl(text).label?.aces ?? []).toEqual([])
+  })
+
+  it("at a new generation rewrites a person's file whose own entry gives Everyone a write, reads every owner and DACL (said with its time), and Forget puts it back", async () => {
+    const koffi = KOFFI as string
+    const backend = nativeAclBackend(koffi)
+    const personSid = currentUserSid(koffi)
+    const ids = { groupSid: 'S-1-5-21-999999999-888888888-777777777-5555', projectSid: 'S-1-4-41-42-2', personSid }
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-settle-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    mkdirSync(join(project, 'vendor'), { recursive: true })
+    for (let at = 0; at < 50; at += 1) writeFileSync(join(project, 'vendor', `f${String(at)}.txt`), 'x')
+    const open = join(project, 'vendor', 'f0.txt')
+    await addToPath(backend, open, [ace('A', [], 0x1f01ff, 'S-1-1-0')])
+    const before = await backend.read(open)
+    expect(before).toMatch(/\(A;;FA;;;WD\)/)
+    const look = oneLook(project)
+    const granted = await grantProject(backend, { folder: project, real: project, ids, scan: look.scan, linked: look.linked, relook: look.relook, objects: look.objects })
+    expect(granted.failed).toEqual([])
+    expect(granted.notes?.join('; ')).toMatch(/looked at the owner and permissions of 51 files and folders in \d+ ms \(0 made by commands set to inherit only, 1 of others' rewritten\)/)
+    expect(await backend.read(open)).not.toMatch(/;WD\)/)
+    expect(await backend.read(open)).toMatch(/\(A;;FA;;;AU\)/)
+    expect(granted.record.inner?.map((entry) => entry.path)).toEqual([open])
+    expect((await removeProjectAccess(backend, granted.record)).failed).toEqual([])
+    expect((await backend.read(open)).replace(/S:.*$/, '')).toBe(before.replace(/S:.*$/, ''))
   })
 
   it('writes an entry on the way exactly: what is in the folder is not worked out again (SetSecurityInfo would)', async () => {

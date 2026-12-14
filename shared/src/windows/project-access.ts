@@ -1,7 +1,7 @@
 // The supervisor's side of the Windows sandbox's project permissions (acl.ts says what they are): granted the first time
-// a session runs in a folder, kept between sessions (D3: a standing grant, so that a big folder is not gone through
-// again each time), looked through again before each turn for a `.git` or a protected name made since, and recorded
-// so that they can be taken back.
+// a session runs in a folder, kept between sessions (D3: a standing grant), looked through again each time a session
+// begins there (dsh starts one for each prompt that follows an idle spell) for a `.git`, a protected name or a hard
+// link made since, and recorded so that they can be taken back.
 //
 // The runner waits for it. For each folder a command may write in, the supervisor keeps a marker in its state folder,
 // named by the folder's own SID (projectMarkerName: projectWriteSid of the folder alone, which the runner works out the
@@ -17,17 +17,25 @@
 // in a folder whose new `.git` has not been looked for: the folder goes stale when its last session stops, and ready
 // again only once looked through when one begins.
 //
-// Each time a session begins in a folder that is not ready (none runs there, so no command of the folder's does), the
-// folder gets a new generation (F-R3-SEC3-1): a new SID is granted on it and the old one's entries taken off, in one
-// write that Windows carries to everything in it. A file or folder the person moved out of the project since the last
-// session keeps the entries it had, which name only the old SID: no command carries it any more, so none can write it
-// there, by its path or through a link back into the project. The new SID is recorded (pendingProjectSid, its entries
-// in the record's root) before it is written, so that Forget and uninstall take it back even when the write is cut
-// short. A record from before generations has none: its folder gets one at the next session's start.
+// A folder gets a new generation (F-R3-SEC3-1): a new SID granted on it and the old one's entries taken off, in one
+// write that Windows carries to everything in it, so that a file or folder the person moved out of the project keeps
+// only the old SID, which no command carries any more (by its path, or through a link back into the project). Never
+// while a command of the folder runs, a background one included: each runner holds a run file for its folders for as
+// long as it runs (fieldbook-sandbox.mjs holdFolders; commandsRunning), and the old SID stays the folder's until every
+// command that has it has ended. A new generation is given at the folder's first grant; at the first session there
+// since this supervisor started, where no command of it runs; and while it is idle (no session there, no command of it
+// running), at most once every ROTATE_EVERY_MS (#rotateIdle, on a timer, tried again while a command still runs). A
+// session that begins meanwhile waits on `pending`, as at any grant. So what the person moves out of a project stays
+// writable by that project's commands until the next of these: at least until the folder is idle and nothing of it
+// runs, and at most ROTATE_EVERY_MS after that (or, with the supervisor stopped, its first session after it starts).
+// The new SID is recorded (pendingProjectSid, its entries in the record's root) before it is written, so that Forget
+// and uninstall take it back even when the write is cut short; the next grant takes its entry off and keeps the last
+// whole generation. A record from before generations has none: its folder gets one at the next session's start.
 //
-// A session's start goes through the folder once for its hard-linked files and its protected paths both (oneLook), and
-// Windows goes through it once more when a new generation's entries are carried down; the log says how long it took.
-// Nothing walks the folder at each turn.
+// A session's start goes through the folder once for its hard-linked files and its protected paths both (oneLook);
+// at a new generation, Windows goes through it once more carrying the new entries down, and Fieldbook once more for
+// each thing's owner and DACL (settleObjects: about a second for 25,000 files on Server 2019). The log says how long
+// each took. Nothing walks the folder at each turn of a session.
 //
 // What is taken back, and when (DECISIONS-AUTONOMOUS, W3): nothing when a session ends (the grant stands); a folder's
 // all when the person forgets it (forget), and every folder's at uninstall (removeAllAccess, which `fieldbook
@@ -51,6 +59,40 @@ export const WINDOWS_FORGET_REQUEST = 'windows-forget'
 
 /** The most of the runner's notes said in the log at each look (the rest are counted). */
 export const RUNNER_NOTES_PER_CHECK = 20
+
+/** How long an idle folder keeps its generation at least: a new one is given it no sooner (F-R3-SEC3-1). */
+export const ROTATE_EVERY_MS = 10 * 60_000
+
+/** How soon an idle folder's new generation is tried again where a command of it still ran. */
+export const ROTATE_RETRY_MS = 60_000
+
+/** The most a save waits for the access lock: under the runner's ACCESS_WAIT_MS (5 minutes) for a folder. */
+export const LOCK_WAIT_MS = 4 * 60_000
+
+/**
+ * Whether a command of a folder runs now: a run file of the folder's in the markers' folder (the runner holds one for
+ * as long as it runs, fieldbook-sandbox.mjs holdFolders) that cannot be deleted. One that can be is left over (its
+ * runner gone without closing it, which Windows does not let happen, or another program's copy) and goes. Any doubt
+ * (the folder not to be read, a run file refused for any reason) says yes: a new generation then waits.
+ */
+export async function commandsRunning(markersDir: string, real: string): Promise<boolean> {
+  const prefix = `${projectMarkerName(real)}.run-`.toLowerCase()
+  let names: string[]
+  try {
+    names = await readdir(markersDir)
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT'
+  }
+  for (const name of names) {
+    if (!name.toLowerCase().startsWith(prefix)) continue
+    try {
+      await rm(join(markersDir, name))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return true
+    }
+  }
+  return false
+}
 
 /** The record's file name in the state folder. */
 export const ACCESS_RECORD_NAME = 'windows-access.json'
@@ -339,9 +381,10 @@ export async function reapplyAccess(backend: AclBackend, record: AccessRecord, {
  * with `owners` (the sandbox accounts' SIDs), what they made in each project is the person's first.
  * @returns what could not be (the record keeps it).
  */
-export async function removeAllAccess(backend: AclBackend, record: AccessRecord, { owners = [], linked }: { owners?: readonly string[]; linked?: ((path: string) => Promise<LinkedFiles>) | undefined } = {}): Promise<{ readonly record: AccessRecord; readonly failed: readonly string[] }> {
+export async function removeAllAccess(backend: AclBackend, record: AccessRecord, { owners = [], linked }: { owners?: readonly string[]; linked?: ((path: string) => Promise<LinkedFiles>) | undefined } = {}): Promise<{ readonly record: AccessRecord; readonly failed: readonly string[]; readonly notes: readonly string[] }> {
   const groups = recordedGroupSids(record)
   const failed: string[] = []
+  const notes: string[] = []
   const left: ProjectRecord[] = []
   for (const [at, project] of record.projects.entries()) {
     // A file another project links stays protected until that one's turn (or for good, where it is left).
@@ -351,10 +394,11 @@ export async function removeAllAccess(backend: AclBackend, record: AccessRecord,
     // Kept with what is still protected of it, as it now is (links found since recorded too).
     if (removal.failed.length > 0) left.push({ ...project, linked: removal.linked })
     failed.push(...removal.failed)
+    notes.push(...(removal.notes ?? []))
   }
   const readProblems = await removeReads(backend, record.reads, groups)
   failed.push(...readProblems)
-  return { record: { v: 1, projects: left, reads: readProblems.length > 0 ? record.reads : [] }, failed }
+  return { record: { v: 1, projects: left, reads: readProblems.length > 0 ? record.reads : [] }, failed, notes }
 }
 
 export interface WindowsProjectAccessOptions {
@@ -371,6 +415,9 @@ export interface WindowsProjectAccessOptions {
   readonly scan?: (folder: string) => Promise<ProjectScan>
   /** How a folder's hard-linked files are found (tests give their own). */
   readonly linked?: ((folder: string) => Promise<LinkedFiles>) | undefined
+  /** With scan and linked from a test: the hard-linked files made since the look, and every thing in the folder. */
+  readonly relook?: (() => Promise<LinkedFiles>) | undefined
+  readonly objects?: (() => Promise<readonly string[]>) | undefined
   readonly now?: () => number
   /** Told doctor's findings (findings()) each time they change. */
   readonly onFindings?: (findings: readonly CheckFinding[]) => void
@@ -378,6 +425,14 @@ export interface WindowsProjectAccessOptions {
   readonly stopped?: () => boolean
   /** How long each wait for the access lock is before `stopped` is asked again (ms). */
   readonly lockStepMs?: number
+  /** The most a save waits for the access lock before the folder is said failed (LOCK_WAIT_MS). */
+  readonly lockWaitMs?: number
+  /** How long an idle folder keeps a generation at least (ROTATE_EVERY_MS). */
+  readonly rotateEveryMs?: number
+  /** How soon a new generation is tried again where a command of the folder still ran (ROTATE_RETRY_MS). */
+  readonly retryMs?: number
+  /** Whether a command of a folder runs now (commandsRunning by default; tests give their own). */
+  readonly commandsRunning?: (real: string) => Promise<boolean>
 }
 
 interface FolderState {
@@ -387,6 +442,12 @@ interface FolderState {
   readonly running: Set<string>
   /** Its marker says ready (as this supervisor last wrote it). */
   ready: boolean
+  /** A session has begun there since this supervisor started (the first may give it a new generation). */
+  checked: boolean
+  /** When this supervisor last gave it a new generation (ms). */
+  rotatedAt: number
+  /** Its next new generation, when idle. */
+  timer: ReturnType<typeof setTimeout> | undefined
   /** The work under way for it, one after another. */
   work: Promise<void>
 }
@@ -419,6 +480,8 @@ export class WindowsProjectAccess {
   #record: AccessRecord = EMPTY_RECORD
   #ids: Promise<{ readonly groupSid: string; readonly personSid: string; readonly accountSids?: readonly string[] }> | undefined
   #saving: Promise<void> = Promise.resolve()
+  /** The supervisor is stopping (close): no new generation is begun. */
+  #closed = false
   /** Problems of the last grant or refresh, by folder: doctor's "worth a look". */
   readonly #problems = new Map<string, CheckFinding>()
 
@@ -441,24 +504,97 @@ export class WindowsProjectAccess {
       const state = this.#state(real)
       state.running.add(sessionId)
       await this.#queue(state, async () => {
-        // Not ready (stale, failed, or never marked by this supervisor): no command of the folder's runs now, so the
-        // folder may get a new generation.
-        const fresh = !state.ready
         await this.#mark(real, 'pending')
-        await this.#prepare(folder, real, fresh)
+        // The first session there since this supervisor started: a new generation, where no command of the folder
+        // runs (looked for once the folder is pending, so that none starts unseen). Later ones keep the folder's.
+        const rotate = !state.checked && !(await this.#commandsRunning(real))
+        state.checked = true
+        await this.#prepare(folder, real, { rotate, after: 'ready' })
       })
     })
   }
 
-  /** A session stopped there. The last one gone, the folder goes stale. */
+  /**
+   * A session stopped there. The last one gone, the folder goes stale, and a new generation is due for it once it has
+   * been idle long enough (#rotateIdle).
+   */
   stopped(folder: string, sessionId: string): Promise<void> {
     return this.#real(folder).then(async (real) => {
       const state = this.#state(real)
       if (!state.running.delete(sessionId)) return state.work
       await this.#queue(state, async () => {
-        if (state.running.size === 0) await this.#mark(real, 'stale')
+        if (state.running.size > 0) return
+        await this.#mark(real, 'stale')
+        this.#scheduleRotation(state)
       })
     })
+  }
+
+  /**
+   * Give every idle folder that is due a new generation now (#rotateIdle), as its timer would: for tests, and doctor.
+   * @returns once each has had its turn.
+   */
+  async rotateIdle(): Promise<void> {
+    await Promise.all([...this.#folders.values()].map((state) => this.#queue(state, () => this.#rotateIdle(state))))
+  }
+
+  /** The supervisor stops: no new generation is begun from now on (its timers go). */
+  close(): void {
+    this.#closed = true
+    for (const state of this.#folders.values()) {
+      if (state.timer !== undefined) clearTimeout(state.timer)
+      state.timer = undefined
+    }
+  }
+
+  /** When the folder's next new generation is due: ROTATE_EVERY_MS after its last, or `delayMs` from now. */
+  #scheduleRotation(state: FolderState, delayMs?: number): void {
+    if (this.#closed || state.timer !== undefined) return
+    const every = this.#options.rotateEveryMs ?? ROTATE_EVERY_MS
+    const delay = delayMs ?? Math.max(0, state.rotatedAt + every - this.#now())
+    state.timer = setTimeout(() => {
+      state.timer = undefined
+      void this.#queue(state, () => this.#rotateIdle(state))
+    }, delay)
+    state.timer.unref?.()
+  }
+
+  /**
+   * A new generation for an idle folder (F-R3-SEC3-1): no session runs there, its last new generation is
+   * ROTATE_EVERY_MS old or more, and no command of the folder runs (a background one too: its run file). Marked pending
+   * first, so that a command that starts meanwhile waits (and one whose run file came first is seen); stale again
+   * after. Where a command of the folder still runs, nothing changes, and it is tried again in a while: the old SID
+   * stays the folder's until every command that has it has ended.
+   */
+  async #rotateIdle(state: FolderState): Promise<void> {
+    if (this.#closed || this.#options.stopped?.() === true || state.running.size > 0) return
+    const every = this.#options.rotateEveryMs ?? ROTATE_EVERY_MS
+    if (this.#now() - state.rotatedAt < every) {
+      this.#scheduleRotation(state)
+      return
+    }
+    const record = this.#find(state.real)
+    if (record === undefined) return
+    await this.#mark(state.real, 'pending')
+    if (await this.#commandsRunning(state.real)) {
+      await this.#mark(state.real, 'stale')
+      this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
+      return
+    }
+    await this.#prepare(record.folder, state.real, { rotate: true, after: 'stale' })
+  }
+
+  /** Whether a command of the folder runs now (its run file, fieldbook-sandbox.mjs holdFolders); any doubt says yes. */
+  async #commandsRunning(real: string): Promise<boolean> {
+    try {
+      return await (this.#options.commandsRunning ?? ((folder) => commandsRunning(accessMarkersDir(this.#options.stateDir), folder)))(real)
+    } catch {
+      return true
+    }
+  }
+
+  #now(): number {
+    return this.#options.now?.() ?? Date.now()
   }
 
   /**
@@ -522,6 +658,7 @@ export class WindowsProjectAccess {
               // Kept with what is still protected of it, as it now is (links found since recorded too).
               if (removal.failed.length > 0) left.push({ ...project, linked: removal.linked })
               failed.push(...removal.failed)
+              for (const note of removal.notes ?? []) this.#options.log(`windows access: forget: ${note}`)
               await rm(this.#markerFile(project.real), { force: true })
             }
             // Those taken back go from the record as kept then (another writer's changes since kept), those not finished stay.
@@ -614,7 +751,7 @@ export class WindowsProjectAccess {
     const key = keyOf(real)
     let state = this.#folders.get(key)
     if (state === undefined) {
-      state = { real, running: new Set(), ready: false, work: Promise.resolve() }
+      state = { real, running: new Set(), ready: false, checked: false, rotatedAt: Number.NEGATIVE_INFINITY, timer: undefined, work: Promise.resolve() }
       this.#folders.set(key, state)
     }
     return state
@@ -651,7 +788,7 @@ export class WindowsProjectAccess {
    * otherwise (a second session there) it keeps its own. A record with no generation, or one cut short in giving a new
    * one, gets a new one either way.
    */
-  async #prepare(folder: string, real: string, fresh: boolean): Promise<void> {
+  async #prepare(folder: string, real: string, { rotate, after }: { readonly rotate: boolean; readonly after: 'ready' | 'stale' }): Promise<void> {
     const now = this.#options.now?.() ?? Date.now()
     let group: { readonly groupSid: string; readonly personSid: string; readonly accountSids?: readonly string[] }
     try {
@@ -669,12 +806,14 @@ export class WindowsProjectAccess {
       // Granted under another real folder before (the folder dsh names now leads elsewhere): that record stays, apart,
       // until the folder is forgotten or Fieldbook uninstalled.
       const earlier = this.#find(real)
-      const kept = earlier !== undefined && !fresh && earlier.pendingProjectSid === undefined && isGeneration(earlier.generation) && projectWriteSid(real, earlier.generation) === earlier.ids.projectSid ? earlier.generation : undefined
+      // Kept, unless a new one is asked for, or the record has none (from before generations); one cut short in giving
+      // a new generation keeps its last whole one (the half-given one's entry goes in the grant below).
+      const kept = earlier !== undefined && !rotate && isGeneration(earlier.generation) && projectWriteSid(real, earlier.generation) === earlier.ids.projectSid ? earlier.generation : undefined
       const generation = kept ?? newGeneration()
       // The SID the runner gives the command's token is worked out from the folder dsh lets it write in, which is the
       // folder as Windows names it, and the generation its marker names.
       const ids: AccessIds = { groupSid: group.groupSid, personSid: group.personSid, projectSid: projectWriteSid(real, generation) }
-      const first = earlier === undefined || earlier.ids.groupSid !== ids.groupSid || earlier.ids.personSid !== ids.personSid || earlier.ids.projectSid !== ids.projectSid
+      const first = earlier === undefined || earlier.pendingProjectSid !== undefined || earlier.ids.groupSid !== ids.groupSid || earlier.ids.personSid !== ids.personSid || earlier.ids.projectSid !== ids.projectSid
       const accountSids = group.accountSids ?? []
       // What the grant is about to add (the new SID's entry among it), and what the folder's DACL was where it is to be
       // rewritten (something from above passes in), recorded before anything is written: a grant cut short is still
@@ -685,21 +824,24 @@ export class WindowsProjectAccess {
         const provisional: ProjectRecord =
           earlier === undefined
             ? { folder, real, ids, generation, root: planned.root, label: planned.label, protected: [], grantedAt: now, refreshedAt: 0, rootBefore }
-            : { ...earlier, root: [...new Set([...earlier.root, ...planned.root])], label: earlier.label ?? planned.label, pendingGroupSid: ids.groupSid, pendingProjectSid: ids.projectSid, rootBefore }
+            : { ...earlier, root: [...new Set([...earlier.root, ...planned.root])], label: earlier.label ?? planned.label, pendingGroupSid: ids.groupSid, pendingProjectSid: ids.projectSid === earlier.ids.projectSid ? earlier.pendingProjectSid : ids.projectSid, rootBefore }
         await this.#commit((latest) => withProject(latest, provisional))
       } else if (earlier.rootBefore === undefined && rootBefore !== undefined) {
         await this.#commit((latest) => withProject(latest, { ...earlier, rootBefore }))
       }
       // One walk through the folder for its hard-linked files and its protected paths both (oneLook), where no test
       // gives its own; Windows' own walk, carrying the folder's entries down, is apart.
-      const look = this.#options.scan === undefined && this.#options.linked === undefined ? oneLook(real) : { scan: this.#options.scan, linked: this.#options.linked }
+      const look = this.#options.scan === undefined && this.#options.linked === undefined ? oneLook(real) : { scan: this.#options.scan, linked: this.#options.linked, relook: this.#options.relook, objects: this.#options.objects }
       const outcome =
         first || earlier === undefined
-          ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, rootBefore })
-          : await refreshProject(this.#options.backend, { ...earlier, rootBefore }, { now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids })
+          ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, rootBefore, relook: look.relook, objects: look.objects })
+          : await refreshProject(this.#options.backend, { ...earlier, rootBefore }, { now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, relook: look.relook })
       await this.#commit((latest) => withProject(latest, outcome.record))
       const way = await this.#grantWay(real, ids.groupSid)
-      const what = earlier === undefined ? 'granted to the sandbox' : first ? 'granted under a new generation' : 'looked through again'
+      const renewed = outcome.record.ids.projectSid === ids.projectSid && ids.projectSid !== earlier?.ids.projectSid
+      if (renewed) this.#state(real).rotatedAt = now
+      const what = earlier === undefined ? 'granted to the sandbox' : renewed ? 'granted under a new generation (no command of it running)' : first ? 'granted again' : 'looked through again'
+      for (const note of outcome.notes ?? []) this.#options.log(`windows access: ${real}: ${note}`)
       this.#options.log(`windows access: ${real}: ${what} in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths, ${String(outcome.record.linked?.length ?? 0)} hard-linked files kept from being changed)`)
       if (outcome.failed.length > 0) {
         this.#problems.set(keyOf(real), { code: WINDOWS_ACCESS_CODES.incomplete, message: windowsAccessMessage('incomplete', { folder: real, detail: outcome.failed.slice(0, 5).join('; ') }), warning: true })
@@ -712,9 +854,10 @@ export class WindowsProjectAccess {
         this.#options.log(`windows access: ${real}: the folders on the way to it: ${way.failed.slice(0, 5).join('; ')}`)
         this.#options.onFindings?.(this.findings())
       }
-      // A protected path that could not be denied leaves a way out: no command runs there until it can be.
-      const unprotected = outcome.failed.filter((line) => !line.startsWith('could not look in') && !line.includes('were not looked through'))
-      await this.#mark(real, unprotected.length === 0 && outcome.record.ids.projectSid === ids.projectSid && outcome.record.pendingProjectSid === undefined ? { ready: generation } : { failed: windowsAccessMessage('incomplete', { folder: real, detail: (unprotected.length > 0 ? unprotected : outcome.failed).slice(0, 3).join('; ') }) })
+      // A protected path that could not be denied leaves a way out: no command runs there until it can be. Nor where the
+      // folder could not be looked through whole (a .git past what was looked at would have no deny entry).
+      const unprotected = outcome.failed.filter((line) => !line.startsWith('could not look in'))
+      await this.#mark(real, unprotected.length === 0 && outcome.record.ids.projectSid === ids.projectSid && outcome.record.pendingProjectSid === undefined ? (after === 'ready' ? { ready: generation } : 'stale') : { failed: windowsAccessMessage('incomplete', { folder: real, detail: (unprotected.length > 0 ? unprotected : outcome.failed).slice(0, 3).join('; ') }) })
     } catch (error) {
       await this.#failed(real, messageOf(error))
     }
@@ -744,17 +887,27 @@ export class WindowsProjectAccess {
   }
 
   /**
-   * Hold the access lock for `work`, waiting as long as another process holds it (setup, update or uninstall changing
-   * the permissions; the folder's commands wait meanwhile), said once in the log; given up when the supervisor stops.
-   * @throws LockTimeoutError when it stops while waiting.
+   * Hold the access lock for `work`, waiting while another process holds it (setup, update or uninstall changing the
+   * permissions; the folder's commands wait meanwhile), said once in the log, for at most LOCK_WAIT_MS (less than the
+   * runner waits for a folder, so that the folder is said failed, with what to do, before its command gives up); given
+   * up at once when the supervisor stops. Once held, nothing is done if the supervisor is stopping (uninstall may just
+   * have emptied the state folder).
+   * @throws LockTimeoutError when the wait is over or the supervisor stops, saying which file and what to do.
    */
   async #underLock<T>(work: () => Promise<T>): Promise<T> {
+    const deadline = this.#now() + (this.#options.lockWaitMs ?? LOCK_WAIT_MS)
     let said = false
     for (;;) {
       try {
-        return await withAccessLock(this.#options.stateDir, work, { waitMs: this.#options.lockStepMs ?? 1000 })
+        return await withAccessLock(this.#options.stateDir, async () => {
+          if (this.#options.stopped?.() === true) throw new LockTimeoutError('the agent is stopping, so the sandbox\'s record of permissions was not written')
+          return work()
+        }, { waitMs: Math.max(0, Math.min(this.#options.lockStepMs ?? 1000, deadline - this.#now())) })
       } catch (error) {
         if (!(error instanceof LockTimeoutError) || this.#options.stopped?.() === true) throw error
+        if (this.#now() >= deadline) {
+          throw new LockTimeoutError(`${accessLockFile(this.#options.stateDir)} has been held by another process for ${String(Math.round((this.#options.lockWaitMs ?? LOCK_WAIT_MS) / 1000))} s, so Fieldbook could not record the sandbox's permissions. If no fieldbook setup, update or uninstall is running, delete that file`)
+        }
         if (!said) this.#options.log(`windows access: waiting for ${accessLockFile(this.#options.stateDir)} (fieldbook setup, update or uninstall is changing the sandbox's permissions)`)
         said = true
       }

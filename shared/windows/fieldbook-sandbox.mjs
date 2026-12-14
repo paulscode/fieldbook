@@ -13,7 +13,11 @@
 //    says (shared/src/windows/project-access.ts: granted to the sandbox, labelled Low, each `.git` and protected name
 //    denied, looked through again since the last turn), and the command waits while it is not; a ready marker names
 //    the folder's generation, from which its project SID is worked out, and one that names none is refused (an
-//    earlier Fieldbook's); the account's password is read from the file the person's own process kept it in with
+//    earlier Fieldbook's); for as long as this program runs (as long as the command, a background one too), it holds
+//    a run file for each such folder in the markers' folder (holdFolders: deleted when closed, and not deletable by
+//    another program meanwhile), by which the supervisor knows a command of the folder still runs and gives the folder
+//    no new generation (its SID would be taken from the command); the account's password is read from the file the
+//    person's own process kept it in with
 //    DPAPI (CryptUnprotectData: only the person's account can read it back); a window station and desktop for the
 //    second stage are made, new, in a logon session of their own (not the one on the screen, and not the person's own
 //    logon session's station, which another program may have made first: Chromium's sandbox, in VS Code and Edge, does,
@@ -38,9 +42,9 @@
 //      entry for one of those as well as the account's own access. Projects are granted (W3) to the sandbox accounts'
 //      group, for the account's own check, and to the project's SID, for the restricted one, never to the account
 //      itself: so a command can write only in the folders of its own session, not in every project Fieldbook was ever
-//      given. The supervisor grants each folder a new SID (a new generation) whenever a session begins there with none
-//      running, so a file or folder the person moved out of the project since keeps only an SID no command carries any
-//      more. The account's SID is in the list because what a program makes with no security of its own (the named
+//      given. The supervisor gives each folder a new SID (a new generation) from time to time, never while a command
+//      of the folder runs (its run file), so a file or folder the person moved out of the project keeps only an SID no
+//      command carries any more, from the next one on. The account's SID is in the list because what a program makes with no security of its own (the named
 //      pipes Node and Rust programs talk to their child processes through) is writable by its owner alone (measured:
 //      without it, Node cannot start a child with pipes), and Everyone because Windows refuses the command a named pipe
 //      and NUL without it (measured on Server 2019): so a project's folder must give neither of them a write, which the
@@ -437,6 +441,44 @@ export function waitForAccess(dir, writable, { read, sleep = sleepFor, now = Dat
   }
 }
 
+/** The beginning of a run file's name, in the markers' folder, for a folder (the supervisor looks for these). */
+export function runFilePrefix(folder) {
+  return `${projectWriteSid(folder)}.run-`
+}
+
+/**
+ * Wait until every folder commands may write in is ready (waitForAccess), then hold a run file for each, named for the
+ * folder and its generation (`open`: on Windows created new, deleted when closed, its deletion shared with no one), and
+ * read the markers again: where one no longer says ready with the same generation (the supervisor began a new one
+ * between the two reads), the files go and it waits again. The supervisor marks a folder pending before it looks for
+ * run files, so a run file made before this second read is one it sees, and a new generation begun before it is one
+ * this sees. @returns each folder's generation, and the run files held (`close` them, or end this program).
+ */
+export function holdFolders(dir, writable, { wait = (folders) => waitForAccess(dir, folders), read, open, close, random = () => randomBytes(8).toString('hex'), attempts = 20 } = {}) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const generations = wait(writable)
+    const held = []
+    try {
+      writable.forEach((folder, index) => held.push(open(win32.join(dir, `${runFilePrefix(folder)}${generations[index]}-${random()}`))))
+      const again = writable.map((folder) => readAccess(dir, folder, read))
+      if (again.every((state, index) => typeof state === 'object' && state.ready === generations[index])) return { generations, held }
+    } catch (error) {
+      held.forEach(close)
+      throw error
+    }
+    held.forEach(close)
+  }
+  return fail("Fieldbook kept giving a folder new permissions while the command waited to start, so the command was not run")
+}
+
+/** A run file, on Windows: created new, written by this program, deleted when it closes, and not deletable meanwhile. */
+function openRunFile(native, path) {
+  const handle = native.CreateFileW(path, GENERIC_WRITE | DELETE, FILE_SHARE_READ, null, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, null)
+  const address = handle === null ? 0n : BigInt.asUintN(64, BigInt(native.koffi.address(handle)))
+  if (address === 0n || address === 0xffffffffffffffffn) fail(`a run file cannot be made in the folder of the projects' permissions (Windows error ${String(native.GetLastError())}), so the command was not run`)
+  return handle
+}
+
 /** Sleep, the thread held (the runner does nothing else meanwhile). */
 function sleepFor(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
@@ -663,6 +705,13 @@ const QUIET_HARD_ERROR_MODE = 0x8002
 const QUIET_ERROR_MODE = 0x8003
 const UOI_NAME = 2
 const GENERIC_ALL = 0x10000000
+// CreateFileW, for the run files (holdFolders).
+const GENERIC_WRITE = 0x40000000
+const DELETE = 0x10000
+const FILE_SHARE_READ = 0x1
+const CREATE_NEW = 1
+const FILE_ATTRIBUTE_NORMAL = 0x80
+const FILE_FLAG_DELETE_ON_CLOSE = 0x04000000
 const TOKEN_ASSIGN_PRIMARY = 0x1
 const TOKEN_DUPLICATE = 0x2
 const TOKEN_QUERY = 0x8
@@ -733,6 +782,7 @@ export function bindings(koffiFolder) {
     WaitForSingleObject: fn(kernel32, 'WaitForSingleObject', U, [P, U]),
     GetExitCodeProcess: fn(kernel32, 'GetExitCodeProcess', I, [P, P]),
     CreateDirectoryW: fn(kernel32, 'CreateDirectoryW', I, [S, P]),
+    CreateFileW: fn(kernel32, 'CreateFileW', P, [S, U, U, P, U, U, P]),
     CreateToolhelp32Snapshot: fn(kernel32, 'CreateToolhelp32Snapshot', P, [U, U]),
     Thread32First: fn(kernel32, 'Thread32First', I, [P, P]),
     Thread32Next: fn(kernel32, 'Thread32Next', I, [P, P]),
@@ -1149,8 +1199,11 @@ function firstStage(options, rest, { environment, cwd, script }) {
   const { writable, command } = parseDshArguments(rest)
   if (!isPlainWindowsPath(cwd)) fail("the command's folder is not a plain absolute path, so the command was not run")
   if (!isPlainWindowsPath(script)) fail("the runner's own path is not a plain absolute path, so the command was not run")
-  // Each folder's SID, of the generation its marker names; with no markers' folder, its own (granted nowhere by Fieldbook).
-  const generations = options.access !== undefined ? waitForAccess(options.access.dir, writable) : writable.map(() => undefined)
+  const native = bindings(options.koffi)
+  // Each folder's SID, of the generation its marker names, held for as long as this runs (its run files); with no
+  // markers' folder, its own (granted nowhere by Fieldbook).
+  const holding = options.access !== undefined ? holdFolders(options.access.dir, writable, { open: (path) => openRunFile(native, path), close: (handle) => native.CloseHandle(handle) }) : { generations: writable.map(() => undefined), held: [] }
+  const generations = holding.generations
   let proxy
   if (options.proxy !== undefined) {
     proxy = readProxy(options.proxy.portsDir, lookup(environment, 'DSH_SESSION_ID'))
@@ -1168,7 +1221,6 @@ function firstStage(options, rest, { environment, cwd, script }) {
   const instructions = encodePayload(payload)
   if (pipeQuota(instructions) > PAYLOAD_LIMIT) fail('the command and its environment are more than the sandbox passes on, so the command was not run')
   const systemRoot = lookup(environment, 'SystemRoot') ?? 'C:\\Windows'
-  const native = bindings(options.koffi)
   const token = processToken(native, TOKEN_QUERY)
   let person
   try {

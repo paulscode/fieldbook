@@ -4,8 +4,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { aclText, parseSddl } from '../src/windows/acl.ts'
+import type { WindowsProjectAccessOptions } from '../src/windows/project-access.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
-import { accessLockFile, accessMarkersDir, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
+import { accessLockFile, accessMarkersDir, commandsRunning, ROTATE_EVERY_MS, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
 import { LockTimeoutError } from '../src/agent/lock.ts'
 import { readAccess } from '../windows/fieldbook-sandbox.mjs'
@@ -41,7 +42,7 @@ function memoryBackend(initial: Record<string, string>, { failOn }: { failOn?: s
   }
 }
 
-function keeper(backend: AclBackend, { scan, groupSid = GROUP, lockStepMs, stopped }: { scan?: (folder: string) => Promise<ProjectScan>; groupSid?: string; lockStepMs?: number; stopped?: () => boolean } = {}): { access: WindowsProjectAccess; stateDir: string; marker: (folder: string) => string | undefined; logs: string[] } {
+function keeper(backend: AclBackend, { scan, groupSid = GROUP, lockStepMs, stopped, ...extra }: { scan?: (folder: string) => Promise<ProjectScan>; groupSid?: string; lockStepMs?: number; stopped?: () => boolean } & Partial<Omit<WindowsProjectAccessOptions, 'backend' | 'ids' | 'stateDir' | 'log' | 'scan'>> = {}): { access: WindowsProjectAccess; stateDir: string; marker: (folder: string) => string | undefined; logs: string[] } {
   const stateDir = mkdtempSync(join(testFolder(), 'fbwa-'))
   cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
   const logs: string[] = []
@@ -54,6 +55,7 @@ function keeper(backend: AclBackend, { scan, groupSid = GROUP, lockStepMs, stopp
     scan: scan ?? (async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] })),
     ...(lockStepMs === undefined ? {} : { lockStepMs }),
     ...(stopped === undefined ? {} : { stopped }),
+    ...extra,
   })
   // The markers' folder as the runner reads it: by the folder's SID, in win32 terms, which is one file name here.
   const marker = (folder: string): string | undefined => {
@@ -281,48 +283,94 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
   const sidOf = (generation: string | undefined): string => projectWriteSid(PROJECT, generation)
   const grantOf = (sid: string): string => `(A;OICI;0x1301bf;;;${sid})`
 
-  it('gives a folder a new generation each time a session begins there with none running, its old SID taken off in the same write; a second session keeps it', async () => {
+  it('gives a folder a new generation at its first session since the supervisor started, keeps it for later ones, and gives it the next once idle long enough with no command of it running, in one write', async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     const writes: string[] = []
     const watched: AclBackend = { ...backend, write: async (path, change) => (writes.push(path), backend.write(path, change)) }
-    const { access, marker } = keeper(watched)
+    let clock = 1_000_000
+    let running = false
+    const { access, stateDir, marker } = keeper(watched, { now: () => clock, commandsRunning: async () => running })
     await access.open()
     await access.started(PROJECT, 's1')
     const one = access.record.projects[0]?.generation
+    expect(marker(PROJECT)).toBe(`ready ${String(one)}\n`)
+    await access.stopped(PROJECT, 's1')
+    // A later session (each prompt after an idle spell is one): the same generation, nothing carried down again.
+    writes.length = 0
     await access.started(PROJECT, 's2')
     expect(access.record.projects[0]?.generation).toBe(one)
-    await access.stopped(PROJECT, 's1')
+    expect(writes).not.toContain(PROJECT)
     await access.stopped(PROJECT, 's2')
+    // Idle, but not for long enough: kept.
+    clock += ROTATE_EVERY_MS - 1
+    await access.rotateIdle()
+    expect(access.record.projects[0]?.generation).toBe(one)
+    // Long enough, but a command of the folder still runs (a background one): kept, and the folder stale again.
+    clock += 1
+    running = true
+    await access.rotateIdle()
+    expect(access.record.projects[0]?.generation).toBe(one)
+    expect(marker(PROJECT)).toBe('stale\n')
+    // None runs: a new one, in one write of the folder, the old SID's entry gone; the folder stays stale (no session).
+    running = false
     writes.length = 0
-    await access.started(PROJECT, 's3')
+    await access.rotateIdle()
     const two = access.record.projects[0]?.generation
     expect(two).not.toBe(one)
-    expect(marker(PROJECT)).toBe(`ready ${String(two)}\n`)
-    const root = backend.state.get(PROJECT) ?? ''
-    expect(root).toContain(grantOf(sidOf(two)))
-    expect(root).not.toContain(sidOf(one))
-    // One write of the folder: Windows works out once what everything in it inherits.
+    expect(marker(PROJECT)).toBe('stale\n')
     expect(writes.filter((path) => path === PROJECT)).toHaveLength(1)
-    expect(access.record.projects[0]).toMatchObject({ ids: { projectSid: sidOf(two) }, root: expect.arrayContaining([grantOf(sidOf(two))]) as unknown })
-    expect(access.record.projects[0]?.root).not.toContain(grantOf(sidOf(one)))
-    expect(access.record.projects[0]?.pendingProjectSid).toBeUndefined()
-    // A failed folder is not ready either: its next session gives it a new generation too.
-    await access.stopped(PROJECT, 's3')
-    expect((await removeAllAccess(backend, access.record)).failed).toEqual([])
+    expect(backend.state.get(PROJECT)).toContain(grantOf(sidOf(two)))
+    expect(backend.state.get(PROJECT)).not.toContain(sidOf(one))
+    expect(access.record.projects[0]?.earlierSids).toEqual([sidOf(one)])
+    // Not again before ROTATE_EVERY_MS more.
+    await access.rotateIdle()
+    expect(access.record.projects[0]?.generation).toBe(two)
+    // Another supervisor: its first session there gives a new one, where no command of the folder runs; not where one does.
+    const next = new WindowsProjectAccess({ backend, ids: async () => ({ groupSid: GROUP, personSid: PERSON }), stateDir, log: () => undefined, realFolder: async (folder) => folder, scan: async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] }), commandsRunning: async () => true })
+    await next.open()
+    await next.started(PROJECT, 's3')
+    expect(next.record.projects[0]?.generation).toBe(two)
+    expect(marker(PROJECT)).toBe(`ready ${String(two)}\n`)
+    const third = new WindowsProjectAccess({ backend, ids: async () => ({ groupSid: GROUP, personSid: PERSON }), stateDir, log: () => undefined, realFolder: async (folder) => folder, scan: async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] }), commandsRunning: async () => false })
+    await third.open()
+    await third.started(PROJECT, 's4')
+    expect(third.record.projects[0]?.generation).not.toBe(two)
+    expect((await removeAllAccess(backend, third.record)).failed).toEqual([])
     expect(backend.state.get(PROJECT)).toBe(BEFORE)
   })
 
-  it("records a new generation's SID before writing it: one cut short is taken back at uninstall, and replaced at the next start", async () => {
+  it('gives an idle folder its next generation on a timer, and none once the supervisor stops', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access } = keeper(backend, { rotateEveryMs: 30, commandsRunning: async () => false })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = access.record.projects[0]?.generation
+    await access.stopped(PROJECT, 's1')
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    await access.settled()
+    const two = access.record.projects[0]?.generation
+    expect(two).not.toBe(one)
+    await access.started(PROJECT, 's2')
+    access.close()
+    await access.stopped(PROJECT, 's2')
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    await access.settled()
+    expect(access.record.projects[0]?.generation).toBe(two)
+  })
+
+  it("records a new generation's SID before writing it: one cut short is taken back at uninstall, and its entry goes at the next session, which keeps the last whole generation", async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     let refuse = false
     const flaky: AclBackend = { ...backend, write: async (path, change) => (refuse && path === PROJECT ? Promise.reject(new Error('the supervisor was stopped')) : backend.write(path, change)) }
-    const { access, stateDir, marker } = keeper(flaky)
+    let clock = 1_000_000
+    const { access, stateDir, marker } = keeper(flaky, { now: () => clock, commandsRunning: async () => false })
     await access.open()
     await access.started(PROJECT, 's1')
     await access.stopped(PROJECT, 's1')
     const one = access.record.projects[0]?.generation
     refuse = true
-    await access.started(PROJECT, 's2')
+    clock += ROTATE_EVERY_MS
+    await access.rotateIdle()
     expect(marker(PROJECT)).toMatch(/^failed /)
     const kept = await readAccessRecord(accessRecordFile(stateDir))
     const pending = kept.projects[0]?.pendingProjectSid
@@ -336,15 +384,13 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
     expect((await removeAllAccess(backend, kept)).failed).toEqual([])
     expect(backend.state.get(PROJECT)).toBe(BEFORE)
     for (const [path, text] of copy) backend.state.set(path, text)
-    // Or the next session's start: a third generation, the first two's entries gone.
+    // Or the next session: the last whole generation kept, the half-given one's entry gone.
     refuse = false
-    await access.stopped(PROJECT, 's2')
-    await access.started(PROJECT, 's3')
-    const three = access.record.projects[0]?.generation
-    expect(marker(PROJECT)).toBe(`ready ${String(three)}\n`)
-    expect(backend.state.get(PROJECT)).not.toContain(sidOf(one))
+    await access.started(PROJECT, 's2')
+    expect(marker(PROJECT)).toBe(`ready ${String(one)}\n`)
     expect(backend.state.get(PROJECT)).not.toContain(String(pending))
-    expect(backend.state.get(PROJECT)).toContain(grantOf(sidOf(three)))
+    expect(backend.state.get(PROJECT)).toContain(grantOf(sidOf(one)))
+    expect(access.record.projects[0]?.pendingProjectSid).toBeUndefined()
   })
 
   it('records what a folder under one that passes writes in was before its first write, so that a grant cut short puts it back (T2)', async () => {
@@ -748,6 +794,73 @@ describe('the access lock, across processes (SEC4)', () => {
     expect(backend.state.get(PROJECT)).toBe(BEFORE)
     expect(marker(PROJECT)).toMatch(/^failed .*Another process holds/)
     rmSync(accessLockFile(stateDir))
+  })
+
+  it("keeps another process's change to the record made while a grant is under way (between the start's catching up and its save)", async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const other = { folder: OTHER, real: OTHER, ids: { groupSid: GROUP, personSid: PERSON, projectSid: projectWriteSid(OTHER) }, root: [], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }
+    let stateDir = ''
+    const { access, stateDir: dir } = keeper(backend, {
+      // The grant takes seconds: meanwhile setup (another process, holding the lock) records another folder.
+      scan: async (folder) => {
+        await withAccessLock(stateDir, async () => {
+          const seen = await readAccessRecord(accessRecordFile(stateDir))
+          await writeAccessRecord(accessRecordFile(stateDir), { ...seen, projects: [...seen.projects, other] })
+        })
+        return { paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] }
+      },
+    })
+    stateDir = dir
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const kept = await readAccessRecord(accessRecordFile(stateDir))
+    expect(kept.projects.map((project) => project.real).sort()).toEqual([OTHER, PROJECT])
+  })
+
+  it('waits for the lock for a bounded time, then says the folder failed, with the lock file and what to do', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access, stateDir, marker } = keeper(backend, { lockStepMs: 20, lockWaitMs: 150 })
+    await access.open()
+    writeFileSync(accessLockFile(stateDir), `${process.pid}\n`)
+    await access.started(PROJECT, 's1')
+    expect(backend.state.get(PROJECT)).toBe(BEFORE)
+    expect(marker(PROJECT)).toMatch(/^failed .*windows-access\.lock has been held by another process for 0 s.*If no fieldbook setup, update or uninstall is running, delete that file/)
+    expect(access.findings()).toMatchObject([{ code: 'windows-access-failed' }])
+    rmSync(accessLockFile(stateDir))
+  })
+
+  it('writes nothing, once it has the lock, when the supervisor is stopping (uninstall may have just emptied the state folder)', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let stopping = false
+    const { access, stateDir } = keeper(backend, { stopped: () => stopping })
+    await access.open()
+    stopping = true
+    await access.started(PROJECT, 's1')
+    expect(existsSync(accessRecordFile(stateDir))).toBe(false)
+    expect(backend.state.get(PROJECT)).toBe(BEFORE)
+  })
+
+  it('does not say a folder is ready that could not be looked through whole (a .git past what was looked at)', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access, marker } = keeper(backend, { scan: async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 200_000, partial: true, unreadable: [] }) })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    expect(marker(PROJECT)).toMatch(/^failed .*could not be looked through whole/)
+  })
+
+  it('tells a command of a folder runs by a run file that cannot be deleted; one that can is left over, and goes', async () => {
+    const dir = mkdtempSync(join(testFolder(), 'run-files-'))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const prefix = `${projectMarkerName(PROJECT)}.run-`
+    expect(await commandsRunning(dir, PROJECT)).toBe(false)
+    writeFileSync(join(dir, `${prefix}${'a'.repeat(32)}-1`), '')
+    writeFileSync(join(dir, `${projectMarkerName(OTHER)}.run-${'a'.repeat(32)}-1`), '')
+    expect(await commandsRunning(dir, PROJECT)).toBe(false)
+    expect(readdirSync(dir)).toEqual([`${projectMarkerName(OTHER)}.run-${'a'.repeat(32)}-1`])
+    // One that cannot be deleted (here a folder of that name; on Windows a run file a runner holds): running.
+    mkdirSync(join(dir, `${prefix}${'b'.repeat(32)}-2`))
+    expect(await commandsRunning(dir, PROJECT)).toBe(true)
+    expect(await commandsRunning(join(dir, 'none'), PROJECT)).toBe(false)
   })
 
   it('gives up waiting when the supervisor stops, and reads nothing', async () => {

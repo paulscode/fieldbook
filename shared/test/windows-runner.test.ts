@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 import {
   choosePowerShell, commandEnvironment, commandLine, decodeOptions, environmentBlock, FAILURE_STATUS, isPlainWindowsPath, isSid,
   cacheVariables, encodePayload, handlesLine, NAME, noteFailure, PAYLOAD_VARIABLE, parseDshArguments, pipeQuota, profileVariables, projectWriteSid as runnerProjectSid,
-  quoteArgument, readPayload, readProxy, readAccess, runner, outcomeNote, RUNNER_NOTES_LIMIT, RUNNER_NOTES_NAME, RunnerError, SECOND_STAGE_START_MS, STATUS_DLL_INIT_FAILED, stage2Environment,
+  holdFolders, quoteArgument, readPayload, runFilePrefix, readProxy, readAccess, runner, outcomeNote, RUNNER_NOTES_LIMIT, RUNNER_NOTES_NAME, RunnerError, SECOND_STAGE_START_MS, STATUS_DLL_INIT_FAILED, stage2Environment,
   checkCommandFolder, unreachableFolder, waitForAccess, watchSecondStage, windowsPowerShell,
 } from '../windows/fieldbook-sandbox.mjs'
 import {
@@ -286,6 +286,41 @@ describe("the folders' permissions", () => {
     const sequence: Record<string, string[]> = { [marker(PROJECT)]: [READY, 'stale', READY], [marker(OTHER)]: ['pending', READY, READY] }
     waitForAccess(dir, [PROJECT, OTHER], { read: (file) => `${sequence[file]?.shift() ?? READY}\n`, now: () => clock, sleep: (ms) => (clock += ms), notice: () => undefined })
     expect(clock).toBe(400)
+  })
+})
+
+describe("the run files (a command of a folder runs)", () => {
+  const dir = 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\state\\windows-access'
+  const OTHER = 'C:\\Users\\you\\other'
+  const marker = (folder: string): string => `${dir}\\${runnerProjectSid(folder)}`
+
+  it('holds a run file per folder, named for it and its generation, and reads the markers again after making them', () => {
+    const [one, two] = [newGeneration(), newGeneration()]
+    const opened: string[] = []
+    const closed: string[] = []
+    const files: Record<string, string> = { [marker(PROJECT)]: `ready ${one}\n`, [marker(OTHER)]: `ready ${two}\n` }
+    const held = holdFolders(dir, [PROJECT, OTHER], { read: (file) => files[file], open: (path) => (opened.push(path), path), close: (path) => closed.push(path), random: () => 'r'.repeat(16), wait: () => [one, two] })
+    expect(held.generations).toEqual([one, two])
+    expect(opened).toEqual([`${dir}\\${runFilePrefix(PROJECT)}${one}-${'r'.repeat(16)}`, `${dir}\\${runFilePrefix(OTHER)}${two}-${'r'.repeat(16)}`])
+    expect(runFilePrefix(PROJECT)).toBe(`${projectMarkerName(PROJECT)}.run-`)
+    expect(held.held).toEqual(opened)
+    expect(closed).toEqual([])
+  })
+
+  it('lets its run files go and waits again where the supervisor began a new generation between the two reads; closes them on a failure', () => {
+    const [one, two] = [newGeneration(), newGeneration()]
+    const reads = [`pending\n`, `ready ${two}\n`]
+    const waits = [[one], [two]]
+    const closed: string[] = []
+    let made = 0
+    const held = holdFolders(dir, [PROJECT], { read: () => reads.shift(), open: () => `h${String((made += 1))}`, close: (handle) => closed.push(handle), wait: () => waits.shift() ?? [] })
+    expect(held).toEqual({ generations: [two], held: ['h2'] })
+    expect(closed).toEqual(['h1'])
+    const failing: string[] = []
+    expect(refusal(() => holdFolders(dir, [PROJECT, OTHER], { read: () => undefined, open: (path) => { if (path.includes(runnerProjectSid(OTHER))) throw new RunnerError('cannot'); return 'first' }, close: (handle) => failing.push(handle), wait: () => [one, two] }))).toBe('cannot')
+    expect(failing).toEqual(['first'])
+    // A marker that never stays the same: refused, saying why.
+    expect(refusal(() => holdFolders(dir, [PROJECT], { read: () => 'pending\n', open: () => 'x', close: () => undefined, wait: () => [one], attempts: 3 }))).toMatch(/kept giving a folder new permissions/)
   })
 })
 

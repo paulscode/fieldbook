@@ -1366,6 +1366,7 @@ class Supervisor {
     await this.#checkpoints.dispose().catch((error: unknown) => this.#log.note(`checkpoints: ${messageOf(error)}`))
     await this.#network?.dispose().catch((error: unknown) => this.#log.note(`network: ${messageOf(error)}`))
     this.#network = undefined
+    this.#windowsAccess?.close()
     await this.#windowsAccess?.settled().catch(() => undefined)
     this.#gateway?.close()
     this.#gateway = undefined

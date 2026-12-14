@@ -575,6 +575,7 @@ export async function removeWindowsSandbox(context: WindowsSandboxContext & { re
           await writeAccessRecord(recordFile, result.record)
           return result
         }, { waitMs: context.lockWaitMs ?? 30_000 })
+        for (const note of removed.notes) context.say.detail(note)
         if (removed.failed.length === 0) done.push(`Took back the sandbox's permissions on ${record.projects.length === 1 ? 'one folder' : `${record.projects.length} folders`} and on Fieldbook's own`)
         else problems.push(`some of the sandbox's permissions could not be taken back (${removed.failed.slice(0, 3).join('; ')})`)
       } catch (error) {
