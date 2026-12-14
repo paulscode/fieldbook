@@ -79,7 +79,7 @@ export async function withAccessLock<T>(stateDir: string, operation: () => Promi
  * read) must not leave the supervisor without its record for good.
  * @throws LockTimeoutError when stopped while waiting; what open throws.
  */
-export async function openUnderAccessLock(access: Pick<WindowsProjectAccess, 'open'>, stateDir: string, { waitMs = 10 * 60_000, stepMs = 10_000, stopped = () => false, log = () => undefined, unlockedRead = false }: { waitMs?: number; stepMs?: number; stopped?: () => boolean; log?: (line: string) => void; unlockedRead?: (read: boolean) => void } = {}): Promise<void> {
+export async function openUnderAccessLock(access: Pick<WindowsProjectAccess, 'open'>, stateDir: string, { waitMs = 10 * 60_000, stepMs = 10_000, stopped = () => false, log = () => undefined, unlockedRead }: { waitMs?: number; stepMs?: number; stopped?: () => boolean; log?: (line: string) => void; unlockedRead?: (read: boolean) => void } = {}): Promise<void> {
   const deadline = Date.now() + waitMs
   let said = false
   for (;;) {
