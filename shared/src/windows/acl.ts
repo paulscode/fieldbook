@@ -267,6 +267,16 @@ export function sameAce(a: Ace, b: Ace): boolean {
 const isExplicit = (entry: Ace): boolean => !entry.flags.includes('ID')
 
 /**
+ * A DACL written exactly, its auto-inherited flag (AI) kept: NtSetSecurityObject sets it only where the descriptor
+ * also asks for it (SE_DACL_AUTO_INHERIT_REQ, SDDL's AR), and otherwise clears it (measured on CI's Windows: an exact
+ * write of D:PAI left D:P). The person's folders keep the flags they had.
+ */
+function keepingAutoInherited<T extends { readonly dacl?: string | undefined }>(change: T): T {
+  const dacl = change.dacl?.replace(/^D:([A-Z]*)(?=\(|$)/, (whole, flags: string) => (flags.includes('AI') && !flags.includes('AR') ? `D:${flags.replace('AI', 'ARAI')}` : whole))
+  return { ...change, dacl }
+}
+
+/**
  * Whether adding or taking off these entries changes only the object itself: none is carried down (no OI or CI), so
  * what is in a folder inherits the same either way, and the change may be written exactly (writeExact).
  */
@@ -610,7 +620,7 @@ export async function addToPath(backend: AclBackend, path: string, wanted: reado
     const change = { dacl: merged.added.length > 0 ? aclText('D', merged.acl) : undefined, label: labelSet && label !== undefined ? `S:${label.raw}` : undefined }
     // exactIfFlat: nothing added that is carried down (isFlatChange) is written exactly, where the backend can, so that
     // Windows does not work out again what everything under the folder inherits (SetSecurityInfo walks all of it).
-    if (exactIfFlat && !labelSet && isFlatChange(merged.added) && target.writeExact !== undefined) await target.writeExact(change)
+    if (exactIfFlat && !labelSet && isFlatChange(merged.added) && target.writeExact !== undefined) await target.writeExact(keepingAutoInherited(change))
     else await target.write(change)
     return { added: merged.added.map((entry) => entry.raw), labelBefore: labelSet ? explicitLabel?.raw : undefined, labelSet }
   })
@@ -644,7 +654,7 @@ export async function removeFromPath(backend: AclBackend, path: string, named: r
       const written = acl !== null && rewrite && !acl.flags.includes('AI') && !acl.flags.includes('P') ? { ...acl, flags: `${acl.flags}AI` } : acl
       await before?.()
       const change = { dacl: (removed.length > 0 || rewrite) && written !== null ? aclText('D', written) : undefined, label: labelText }
-      if (exactIfFlat && !rewrite && labelText === undefined && isFlatChange(removed) && target.writeExact !== undefined) await target.writeExact(change)
+      if (exactIfFlat && !rewrite && labelText === undefined && isFlatChange(removed) && target.writeExact !== undefined) await target.writeExact(keepingAutoInherited(change))
       else await target.write(change)
       return removed.length
     })

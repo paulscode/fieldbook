@@ -945,7 +945,8 @@ describe('read grants and tool folders', () => {
       }),
     }
     expect(await removeReads(backend, [{ path: 'D:\\work', added: [`(A;;0x100080;;;${GROUP})`] }], [GROUP])).toEqual([])
-    expect(state.get('D:\\work')).toBe(`D:AI${projectGrant}(A;OICIID;FA;;;${PERSON})`)
+    // Written exactly, asking Windows to keep AI (AR: keepingAutoInherited).
+    expect(state.get('D:\\work')).toBe(`D:ARAI${projectGrant}(A;OICIID;FA;;;${PERSON})`)
     expect(used).toEqual(['exact D:\\work'])
     // A read's own carried-down entry (Fieldbook's Node), named in the record, still goes.
     state.set('C:\\fb\\node', `D:AI(A;OICI;0x1200a9;;;${GROUP})(A;OICIID;FA;;;${PERSON})`)
@@ -968,11 +969,12 @@ describe('read grants and tool folders', () => {
     const reads = await grantReads(backend, [], [{ path: 'C:\\a', aces: [ace('A', [], RIGHTS.folderOnTheWay, GROUP)] }, { path: 'C:\\b', aces: [ace('A', ['OI', 'CI'], RIGHTS.readExecute, GROUP)] }])
     expect(reads.failed).toEqual([])
     expect(used).toEqual(['exact C:\\a', 'write C:\\b'])
-    expect(state.get('C:\\a')).toBe(`D:AI(A;;0x100080;;;${GROUP})(A;OICIID;FA;;;${PERSON})`)
+    // Written exactly, asking Windows to keep AI (AR: keepingAutoInherited).
+    expect(state.get('C:\\a')).toBe(`D:ARAI(A;;0x100080;;;${GROUP})(A;OICIID;FA;;;${PERSON})`)
     used.length = 0
     expect(await removeReads(backend, reads.reads, [GROUP])).toEqual([])
     expect(used).toEqual(['exact C:\\a', 'write C:\\b'])
-    expect(state.get('C:\\a')).toBe(`D:AI(A;OICIID;FA;;;${PERSON})`)
+    expect(state.get('C:\\a')).toBe(`D:ARAI(A;OICIID;FA;;;${PERSON})`)
   })
 
   it("lists the PATH's folders in the profile, a tool manager's whole folder where its entry holds shims, and leaves out Fieldbook's and the app aliases", () => {
@@ -1593,11 +1595,13 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     }
     const childBefore = await backend.read(child)
     expect(childBefore).not.toContain(other)
+    const folderFlags = /^D:([A-Z]*)\(/.exec(await backend.read(folder))?.[1]
     // The entry on the way, given and taken back: the folder has it, then not; the child is as it was throughout.
     const granted = await grantReads(backend, [], [{ path: folder, aces: [ace('A', [], RIGHTS.folderOnTheWay, group)] }])
     expect(granted.failed).toEqual([])
     expect(await backend.read(folder)).toMatch(new RegExp(`\\(A;;0x100080;;;${group}\\)`))
     expect(await backend.read(folder)).not.toMatch(/^D:P/)
+    expect(/^D:([A-Z]*)\(/.exec(await backend.read(folder))?.[1]).toBe(folderFlags)
     expect(await backend.read(child)).toBe(childBefore)
     expect(await removeReads(backend, granted.reads, [group])).toEqual([])
     expect(await backend.read(folder)).not.toContain(group)
@@ -1619,19 +1623,23 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     // Protected, as a profile's root is: nothing inherited from above.
     const target = await backend.open!(folder)
     try {
-      await target.writeExact!({ dacl: `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;${personSid})` })
+      // AR with AI: NtSetSecurityObject keeps AI only where it is asked for (as Fieldbook's exact writes ask).
+      await target.writeExact!({ dacl: `D:PARAI(A;OICI;FA;;;SY)(A;OICI;FA;;;${personSid})` })
     } finally {
       target.close()
     }
-    expect(await backend.read(folder)).toMatch(/^D:PAI/)
+    // Protected and auto-inherited, as a profile's root is: the flags it must keep.
+    const flagsOf = (text: string): string => /^D:([A-Z]*)\(/.exec(text)?.[1] ?? ''
+    const flags = flagsOf(await backend.read(folder))
+    expect(flags).toBe('PAI')
     const granted = await grantReads(backend, [], [{ path: folder, aces: [ace('A', [], RIGHTS.folderOnTheWay, group)] }])
     expect(granted.failed).toEqual([])
     const after = await backend.read(folder)
-    expect(after).toMatch(/^D:PAI/)
+    expect(flagsOf(after)).toBe(flags)
     expect(after).toMatch(new RegExp(`\\(A;;0x100080;;;${group}\\)`))
     expect(await removeReads(backend, granted.reads, [group])).toEqual([])
     const removed = await backend.read(folder)
-    expect(removed).toMatch(/^D:PAI/)
+    expect(flagsOf(removed)).toBe(flags)
     expect(removed).not.toContain(group)
   })
 })
