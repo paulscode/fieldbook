@@ -893,6 +893,7 @@ describe('read grants and tool folders', () => {
     expect(wayPlan(home, `${home}\\proj`, GROUP)).toEqual([])
     expect(wayPlan(home, home, GROUP)).toEqual([])
     expect(wayPlan(home, 'D:\\src\\proj', GROUP)).toEqual([])
+    expect(wayPlan('\\\\server\\home\\you', '\\\\server\\home\\you\\AppData\\Local\\Fieldbook\\data\\node', GROUP)).toEqual([])
     // Not a folder that only starts with the profile's name.
     expect(wayPlan(home, `${home}2\\a\\b`, GROUP)).toEqual([])
     expect(wayPlan(`${home}\\`, `${home.toUpperCase()}\\A\\B`, GROUP).map((step) => step.path)).toEqual([`${home}\\A`])
@@ -902,7 +903,9 @@ describe('read grants and tool folders', () => {
     // C:\Users as Windows has it, a drive's folder anyone may read, and folders kept to their owner.
     expect(wayOpen('D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)', GROUP)).toBe(true)
     expect(wayOpen('D:AI(A;OICIID;GR;;;AU)', GROUP)).toBe(true)
-    expect(wayOpen(`D:(A;;0x100080;;;${GROUP})(A;;FA;;;${PERSON})`, GROUP)).toBe(true)
+    // The group's own entry does not count: such a folder is planned again (no change), and so recorded again.
+    expect(wayOpen(`D:(A;;0x100080;;;${GROUP})(A;;FA;;;${PERSON})`, GROUP)).toBe(false)
+    expect(wayOpen(`D:(A;;0x100080;;;${GROUP})(D;;0x100000;;;${GROUP})(A;;FA;;;BU)`, GROUP)).toBe(false)
     expect(wayOpen(`D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;${PERSON})`, GROUP)).toBe(false)
     // The attributes without SYNCHRONIZE (an earlier setup's), inherit-only, or for a SID the accounts do not hold.
     expect(wayOpen(`D:(A;;0x80;;;${GROUP})`, GROUP)).toBe(false)
@@ -916,8 +919,38 @@ describe('read grants and tool folders', () => {
   it('lists the folders on the way to a project, below the drive and above the project, but those of another project', () => {
     expect(projectWayFolders('C:\\Users\\you\\fb\\tmp\\proj\\', [])).toEqual(['C:\\Users', 'C:\\Users\\you', 'C:\\Users\\you\\fb', 'C:\\Users\\you\\fb\\tmp'])
     expect(projectWayFolders('D:\\proj', [])).toEqual([])
+    // Never on a share (a mapped drive's real path), nor a \\?\ or \\.\ path: nothing there is read or written.
+    expect(projectWayFolders('\\\\server\\share\\a\\b\\proj', [])).toEqual([])
+    expect(projectWayFolders('\\\\?\\C:\\Users\\you\\proj', [])).toEqual([])
+    expect(projectWayFolders('\\\\?\\UNC\\server\\share\\proj', [])).toEqual([])
+    expect(projectWayFolders('\\\\.\\C:\\a\\proj', [])).toEqual([])
     expect(projectWayFolders('D:\\work\\a\\inner', ['D:\\Work', 'D:\\work\\a\\inner'])).toEqual([])
     expect(projectWayFolders('D:\\work\\a\\inner', ['D:\\work\\a\\inner', 'D:\\wor'])).toEqual(['D:\\work', 'D:\\work\\a'])
+  })
+
+  it("takes back the group's entries that are not carried down, never a project's own grant on the same folder", async () => {
+    // A folder on the way that is a project too, whose own removal was held back (its hard-linked files): its grant
+    // stays until that project's own turn; the way's entry goes, exactly.
+    const projectGrant = `(A;OICI;0x1301bf;;;${GROUP})`
+    const state = new Map<string, string>([['D:\\work', `D:AI(A;;0x100080;;;${GROUP})${projectGrant}(A;OICIID;FA;;;${PERSON})`]])
+    const used: string[] = []
+    const backend: AclBackend = {
+      read: async (path) => state.get(path) ?? 'D:',
+      write: async (path, change) => void (used.push(`write ${path}`), change.dacl !== undefined && state.set(path, change.dacl)),
+      open: async (path) => ({
+        read: async () => state.get(path) ?? 'D:',
+        write: async (change) => void (used.push(`write ${path}`), change.dacl !== undefined && state.set(path, change.dacl)),
+        writeExact: async (change) => void (used.push(`exact ${path}`), change.dacl !== undefined && state.set(path, change.dacl)),
+        close: () => undefined,
+      }),
+    }
+    expect(await removeReads(backend, [{ path: 'D:\\work', added: [`(A;;0x100080;;;${GROUP})`] }], [GROUP])).toEqual([])
+    expect(state.get('D:\\work')).toBe(`D:AI${projectGrant}(A;OICIID;FA;;;${PERSON})`)
+    expect(used).toEqual(['exact D:\\work'])
+    // A read's own carried-down entry (Fieldbook's Node), named in the record, still goes.
+    state.set('C:\\fb\\node', `D:AI(A;OICI;0x1200a9;;;${GROUP})(A;OICIID;FA;;;${PERSON})`)
+    expect(await removeReads(backend, [{ path: 'C:\\fb\\node', added: [`(A;OICI;0x1200a9;;;${GROUP})`] }], [GROUP])).toEqual([])
+    expect(state.get('C:\\fb\\node')).toBe(`D:AI(A;OICIID;FA;;;${PERSON})`)
   })
 
   it('writes an entry that is not carried down exactly, and one that is the way that carries it down', async () => {
@@ -1572,5 +1605,33 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     // The control: the same entry written the way that works inheritance out puts the child's entry back.
     await addToPath(backend, folder, [ace('A', [], RIGHTS.folderOnTheWay, group)])
     expect(await backend.read(child)).toContain(other)
+  })
+
+  it('keeps a protected DACL protected (a profile root) through an exact add and an exact removal', async () => {
+    const koffi = KOFFI as string
+    const backend = nativeAclBackend(koffi)
+    const personSid = currentUserSid(koffi)
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-way-protected-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const folder = join(base, 'profile')
+    mkdirSync(join(folder, 'child'), { recursive: true })
+    const group = 'S-1-5-21-999999999-888888888-777777777-5555'
+    // Protected, as a profile's root is: nothing inherited from above.
+    const target = await backend.open!(folder)
+    try {
+      await target.writeExact!({ dacl: `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;${personSid})` })
+    } finally {
+      target.close()
+    }
+    expect(await backend.read(folder)).toMatch(/^D:PAI/)
+    const granted = await grantReads(backend, [], [{ path: folder, aces: [ace('A', [], RIGHTS.folderOnTheWay, group)] }])
+    expect(granted.failed).toEqual([])
+    const after = await backend.read(folder)
+    expect(after).toMatch(/^D:PAI/)
+    expect(after).toMatch(new RegExp(`\\(A;;0x100080;;;${group}\\)`))
+    expect(await removeReads(backend, granted.reads, [group])).toEqual([])
+    const removed = await backend.read(folder)
+    expect(removed).toMatch(/^D:PAI/)
+    expect(removed).not.toContain(group)
   })
 })

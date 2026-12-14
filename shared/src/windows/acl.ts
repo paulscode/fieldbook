@@ -620,14 +620,14 @@ export async function addToPath(backend: AclBackend, path: string, wanted: reado
  * Take entries off a path's DACL: those named (SDDL, compared as grants), and any explicit entry for one of `sids`.
  * A path that is gone is left. @returns how many were taken off.
  */
-export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }, { rewrite = false, root, before, exactIfFlat = false }: { readonly rewrite?: boolean; readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined; readonly exactIfFlat?: boolean } = {}): Promise<number> {
+export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }, { rewrite = false, root, before, exactIfFlat = false, sidsFlatOnly = false }: { readonly rewrite?: boolean; readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined; readonly exactIfFlat?: boolean; readonly sidsFlatOnly?: boolean } = {}): Promise<number> {
   try {
     return await withTarget(backend, path, root === undefined ? undefined : { root }, async (target) => {
       const text = await target.read()
       const now = parseSddl(text)
       const wanted = named.map(parseAce)
       const theirs = new Set(sids.map(normalSid))
-      const { acl, removed } = now.dacl === null ? { acl: null, removed: [] } : removeAces(now.dacl, (entry) => wanted.some((one) => sameAce(one, entry)) || theirs.has(entry.sid))
+      const { acl, removed } = now.dacl === null ? { acl: null, removed: [] } : removeAces(now.dacl, (entry) => wanted.some((one) => sameAce(one, entry)) || (theirs.has(entry.sid) && (!sidsFlatOnly || isFlatChange([entry]))))
       let labelText: string | undefined
       if (label !== undefined) {
         const set = parseAce(label.set)
@@ -1380,7 +1380,7 @@ function unique(items: readonly string[]): string[] {
 export function wayPlan(home: string, folder: string, groupSid: string): { readonly path: string; readonly aces: readonly Ace[] }[] {
   const homeKey = trimmed(home).toLowerCase()
   const target = trimmed(folder)
-  if (!target.toLowerCase().startsWith(`${homeKey}\\`)) return []
+  if (!onDrive(target) || !onDrive(trimmed(home)) || !target.toLowerCase().startsWith(`${homeKey}\\`)) return []
   const steps: { path: string; aces: Ace[] }[] = []
   let at = trimmed(home)
   for (const part of target.slice(homeKey.length + 1).split('\\').slice(0, -1)) {
@@ -1399,9 +1399,11 @@ const DENY_ACE_TYPES = new Set(['D', 'OD', 'XD'])
 const GENERIC_WAY = 0x10000000 | 0x80000000 | 0x20000000
 
 /**
- * Whether a folder's DACL already lets the sandbox accounts reach it on the way to a project: an entry that applies to
- * the folder itself (not inherit-only) allows FILE_READ_ATTRIBUTES and SYNCHRONIZE (or a generic read) to the group or
- * to a SID every account holds, and no such entry denies either. An entry it cannot read counts against.
+ * Whether a folder's DACL already lets the sandbox accounts reach it on the way to a project, by others' entries: an
+ * entry that applies to the folder itself (not inherit-only) allows FILE_READ_ATTRIBUTES and SYNCHRONIZE (or a generic
+ * read) to a SID every account holds, and none denies either to those or to the group. The group's own allow does not
+ * count: such a folder is planned all the same (granting it again changes nothing), so that an entry written and not
+ * recorded (a setup cut short) is recorded again.
  */
 export function wayOpen(sddl: string, groupSid: string): boolean {
   const { dacl } = parseSddl(sddl)
@@ -1413,9 +1415,14 @@ export function wayOpen(sddl: string, groupSid: string): boolean {
     if (entry.mask === undefined) return false
     const generic = (entry.mask & GENERIC_WAY) !== 0
     if (DENY_ACE_TYPES.has(entry.type) && (generic || (entry.mask & RIGHTS.folderOnTheWay) !== 0)) return false
-    if (entry.type === 'A' && (generic || (entry.mask & RIGHTS.folderOnTheWay) === RIGHTS.folderOnTheWay)) allowed = true
+    if (entry.type === 'A' && entry.sid !== group && (generic || (entry.mask & RIGHTS.folderOnTheWay) === RIGHTS.folderOnTheWay)) allowed = true
   }
   return allowed
+}
+
+/** A plain path on a drive (`X:\…`): never a share (`\\server\share`), nor a `\\?\` or `\\.\` path. */
+function onDrive(path: string): boolean {
+  return /^[A-Za-z]:\\/.test(path)
 }
 
 /**
@@ -1425,6 +1432,9 @@ export function wayOpen(sddl: string, groupSid: string): boolean {
  */
 export function projectWayFolders(folder: string, projectRoots: readonly string[]): string[] {
   const target = trimmed(folder)
+  // Not on a share (a mapped drive's real path is one: \\server\share\…): nothing there is read or written, so that
+  // no folder name is ever taken for a server to connect to as the person.
+  if (!onDrive(target)) return []
   const roots = projectRoots.map((root) => trimmed(root).toLowerCase())
   const inProject = (path: string): boolean => roots.some((root) => path.toLowerCase() === root || path.toLowerCase().startsWith(`${root}\\`))
   const folders: string[] = []
@@ -1450,8 +1460,9 @@ export async function projectWayPlan(backend: AclBackend, folder: string, groupS
     try {
       if (!wayOpen(await backend.read(path), groupSid)) steps.push({ path, aces: [ace('A', [], RIGHTS.folderOnTheWay, groupSid)] })
     } catch (error) {
-      // Gone (a recorded project removed since): nothing to reach.
-      if (isGone(error)) continue
+      // Gone (a recorded project removed since): nothing to reach. A link (a mount point, a junction): never written
+      // through, and not said each time either (the runner names a folder it cannot reach).
+      if (isGone(error) || isLinkNow(error)) continue
       failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
@@ -1503,9 +1514,10 @@ export async function removeReads(backend: AclBackend, reads: readonly PathRecor
   const failed: string[] = []
   for (const entry of reads) {
     try {
-      // Only the entries Fieldbook added, and its group's: the attributes entries on the person's own folders are
-      // matched by SID, never everything on those folders.
-      await removeFromPath(backend, entry.path, entry.added, groupSids, undefined, { exactIfFlat: true })
+      // The entries Fieldbook added, and its group's entries that are not carried down (the attributes on the folders
+      // on the way): never a carried-down one of the group's that was not added here (a project's own grant, where the
+      // folder is a project as well, whose removal may have been held back for its hard-linked files).
+      await removeFromPath(backend, entry.path, entry.added, groupSids, undefined, { exactIfFlat: true, sidsFlatOnly: true })
     } catch (error) {
       failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
     }

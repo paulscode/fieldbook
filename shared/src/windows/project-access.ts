@@ -237,7 +237,7 @@ export function readsCovered(record: AccessRecord, { groupSid, home, readFolders
  * every recorded project granted again under the group's SID now, the entries of an earlier group taken off.
  * @returns the new record, and what failed.
  */
-export async function reapplyAccess(backend: AclBackend, record: AccessRecord, { groupSid, personSid, home, readFolders, now = Date.now(), scan }: { groupSid: string; personSid: string; home: string; readFolders: readonly string[]; now?: number; scan?: (folder: string) => Promise<ProjectScan> }): Promise<{ readonly record: AccessRecord; readonly failed: readonly string[] }> {
+export async function reapplyAccess(backend: AclBackend, record: AccessRecord, { groupSid, personSid, home, readFolders, now = Date.now(), scan, save }: { groupSid: string; personSid: string; home: string; readFolders: readonly string[]; now?: number; scan?: (folder: string) => Promise<ProjectScan>; save?: (record: AccessRecord) => Promise<void> }): Promise<{ readonly record: AccessRecord; readonly failed: readonly string[] }> {
   const failed: string[] = []
   const old = recordedGroupSids(record).filter((sid) => sid !== groupSid)
   let reads: readonly PathRecord[] = record.reads
@@ -253,7 +253,10 @@ export async function reapplyAccess(backend: AclBackend, record: AccessRecord, {
     ways.push(...way.steps)
     failed.push(...way.failed)
   }
-  const granted = await grantReads(backend, reads, [...readPlan(home, readFolders, groupSid), ...ways])
+  const plan = [...readPlan(home, readFolders, groupSid), ...ways]
+  // Recorded before they are written (`save`: setup's record), so that a setup cut short leaves none unrecorded.
+  await save?.({ ...record, reads: withPlannedReads(reads, plan) })
+  const granted = await grantReads(backend, reads, plan)
   failed.push(...granted.failed)
   const projects: ProjectRecord[] = []
   for (const [at, project] of record.projects.entries()) {

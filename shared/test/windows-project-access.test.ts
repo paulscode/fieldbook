@@ -200,6 +200,66 @@ describe('WindowsProjectAccess', () => {
     expect(backend.state.get(home)).toBe(`D:AI(A;;0x100080;;;${newGroup})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`)
   })
 
+  it('reads and writes nothing on the way to a project on a share (a mapped drive, whose real path is \\\\server\\share)', async () => {
+    const real = '\\\\server\\share\\a\\proj'
+    const backend = memoryBackend({ [real]: BEFORE, [`${real}\\.git`]: BEFORE })
+    const touched: string[] = []
+    const watched: AclBackend = {
+      ...backend,
+      read: async (path) => (touched.push(path), backend.read(path)),
+      write: async (path, change) => (touched.push(`write ${path}`), backend.write(path, change)),
+    }
+    const stateDir = mkdtempSync(join(testFolder(), 'fbwa-'))
+    cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
+    const access = new WindowsProjectAccess({ backend: watched, ids: async () => ({ groupSid: GROUP, personSid: PERSON }), stateDir, log: () => undefined, realFolder: async (folder) => (folder === 'Z:\\a\\proj' ? real : folder), scan: async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] }) })
+    await access.open()
+    await access.started('Z:\\a\\proj', 's1')
+    expect(touched.filter((path) => !path.replace(/^write /, '').toLowerCase().startsWith(real.toLowerCase()))).toEqual([])
+    expect(access.record.reads).toEqual([])
+    // Nor setup's grant again.
+    touched.length = 0
+    const again = await reapplyAccess(watched, access.record, { groupSid: 'S-1-5-21-1-2-3-2020', personSid: PERSON, home: 'C:\\Users\\you', readFolders: [], scan: async () => ({ paths: [], folders: 1, partial: false, unreadable: [] }) })
+    expect(touched.filter((path) => !path.replace(/^write /, '').toLowerCase().startsWith(real.toLowerCase()))).toEqual([])
+    expect(again.record.reads).toEqual([])
+  })
+
+  it('passes over a folder on the way that is a link now (a mount point, a junction): nothing written through it, nothing said', async () => {
+    const home = 'C:\\Users\\you'
+    const deep = `${home}\\mnt\\proj`
+    const backend = memoryBackend({ 'C:\\Users': 'D:(A;;0x1200a9;;;BU)', [home]: BEFORE, [deep]: BEFORE, [`${deep}\\.git`]: BEFORE })
+    const writes: string[] = []
+    const linked: AclBackend = {
+      ...backend,
+      read: async (path) => {
+        if (path === `${home}\\mnt`) throw Object.assign(new Error(`${path} is a link now`), { link: true })
+        return backend.read(path)
+      },
+      write: async (path, change) => (writes.push(path), backend.write(path, change)),
+    }
+    const { access } = keeper(linked)
+    await access.open()
+    await access.started(deep, 's1')
+    expect(writes).not.toContain(`${home}\\mnt`)
+    expect(access.findings()).toEqual([])
+    expect(access.record.reads.map((entry) => entry.path)).toEqual([home])
+  })
+
+  it('setup records the folders on the way before it writes them: a setup cut short leaves them recorded', async () => {
+    const home = 'C:\\Users\\you'
+    const deep = `${home}\\src\\proj`
+    const backend = memoryBackend({ 'C:\\Users': 'D:(A;;0x1200a9;;;BU)', [home]: BEFORE, [`${home}\\src`]: BEFORE, [deep]: BEFORE, [`${deep}\\.git`]: BEFORE })
+    const { access } = keeper(backend)
+    await access.open()
+    await access.started(deep, 's1')
+    await access.settled()
+    const newGroup = 'S-1-5-21-1-2-3-2020'
+    const saved: string[][] = []
+    // Killed at its first write (the stand-in throws out of the whole run there).
+    const killed: AclBackend = { ...backend, write: async (path, change) => { if (change.dacl?.includes(newGroup) === true) throw new Error('killed'); await backend.write(path, change) } }
+    await reapplyAccess(killed, access.record, { groupSid: newGroup, personSid: PERSON, home, readFolders: [], save: async (record) => void saved.push(record.reads.flatMap((entry) => entry.added.filter((text) => text.includes(newGroup)).map(() => entry.path))) })
+    expect(saved[0]).toEqual([home, `${home}\\src`])
+  })
+
   it('takes a forgotten folder back, its marker with it', async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     const { access, marker } = keeper(backend)
