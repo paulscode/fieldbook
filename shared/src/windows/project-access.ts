@@ -67,7 +67,7 @@ interface LinkedFileRecord {
   readonly v: 1
   readonly originals: readonly string[]
   /** Each file: its path, its original's index, its identity, its other names. */
-  readonly files: readonly (readonly [string, number, string | null, readonly string[]])[]
+  readonly files: readonly (readonly [string, number, string | null, readonly string[], (1 | undefined)?])[]
 }
 
 /** The file a project's hard-linked files are kept in, by its project's SID (one per folder). */
@@ -92,7 +92,7 @@ export async function readAccessRecord(file: string): Promise<AccessRecord> {
       }
       try {
         const kept = JSON.parse(await readFile(linkedRecordFile(file, rest), 'utf8')) as LinkedFileRecord
-        const linked: LinkedRecord[] = kept.files.map(([path, original, identity, names]) => ({ path, original: kept.originals[original] ?? '', ...(identity === null ? {} : { identity }), ...(names.length === 0 ? {} : { names }) }))
+        const linked: LinkedRecord[] = kept.files.map(([path, original, identity, names, stale]) => ({ path, original: kept.originals[original] ?? '', ...(identity === null ? {} : { identity }), ...(names.length === 0 ? {} : { names }), ...(stale === 1 ? { stale: true as const } : {}) }))
         projects.push({ ...rest, linked })
       } catch {
         // Its hard-linked files' record is gone: looked for again at the next refresh (what each was is then guessed).
@@ -116,7 +116,7 @@ export async function writeAccessRecord(file: string, record: AccessRecord): Pro
     }
     const originals = [...new Set(project.linked.map((entry) => entry.original))]
     const index = new Map(originals.map((original, at) => [original, at]))
-    const content = JSON.stringify({ v: 1, originals, files: project.linked.map((entry) => [entry.path, index.get(entry.original) ?? 0, entry.identity ?? null, entry.names ?? []]) } satisfies LinkedFileRecord)
+    const content = JSON.stringify({ v: 1, originals, files: project.linked.map((entry) => (entry.stale === true ? [entry.path, index.get(entry.original) ?? 0, entry.identity ?? null, entry.names ?? [], 1] : [entry.path, index.get(entry.original) ?? 0, entry.identity ?? null, entry.names ?? []])) } satisfies LinkedFileRecord)
     const target = linkedRecordFile(file, project)
     kept.add(target)
     if (linkedWritten.get(target) !== content) {
@@ -145,8 +145,16 @@ export async function writeAccessRecord(file: string, record: AccessRecord): Pro
  */
 export function linkedLookups(projects: readonly ProjectRecord[]): { readonly knownOriginal: (identity: string) => string | undefined; readonly keep: (identity: string) => boolean } {
   const byIdentity = new Map<string, string>()
-  for (const project of projects) for (const entry of project.linked ?? []) if (entry.identity !== undefined && !byIdentity.has(entry.identity)) byIdentity.set(entry.identity, entry.original)
-  return { knownOriginal: (identity) => byIdentity.get(identity), keep: (identity) => byIdentity.has(identity) }
+  // Held: a record of a file the project still names (not one kept only for another's sake: SEC3's last to lose it).
+  const held = new Set<string>()
+  for (const project of projects) {
+    for (const entry of project.linked ?? []) {
+      if (entry.identity === undefined) continue
+      if (!byIdentity.has(entry.identity)) byIdentity.set(entry.identity, entry.original)
+      if (entry.stale !== true) held.add(entry.identity)
+    }
+  }
+  return { knownOriginal: (identity) => byIdentity.get(identity), keep: (identity) => held.has(identity) }
 }
 
 /** Every group SID the record names: an earlier setup's too. */
@@ -259,6 +267,8 @@ function keyOf(folder: string): string {
 export class WindowsProjectAccess {
   readonly #options: WindowsProjectAccessOptions
   readonly #folders = new Map<string, FolderState>()
+  /** The work on every folder's permissions, one after another (#locked). */
+  #everything: Promise<void> = Promise.resolve()
   /** Each folder dsh named, as Windows names it: one lookup, shared by a session's start and stop, in their order. */
   readonly #reals = new Map<string, Promise<string>>()
   #record: AccessRecord = EMPTY_RECORD
@@ -455,8 +465,20 @@ export class WindowsProjectAccess {
   }
 
   #queue(state: FolderState, work: () => Promise<void>): Promise<void> {
-    const next = state.work.then(work).catch((error: unknown) => this.#options.log(`windows access: ${state.real}: ${messageOf(error)}`))
+    const next = state.work.then(() => this.#locked(work)).catch((error: unknown) => this.#options.log(`windows access: ${state.real}: ${messageOf(error)}`))
     state.work = next
+    return next
+  }
+
+  /**
+   * Work on one folder's permissions, one at a time across all folders (SEC3): a folder's hard-linked files may be
+   * another's too, so one folder's grant (protecting a file, then writing what is carried down) must never interleave
+   * with another's Forget or refresh (putting that file back from a record read before the grant was saved). What
+   * another project's record says (keep, knownOriginal) is read inside, from the record as it is then.
+   */
+  #locked(work: () => Promise<void>): Promise<void> {
+    const next = this.#everything.then(work)
+    this.#everything = next.catch(() => undefined)
     return next
   }
 

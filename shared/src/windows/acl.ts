@@ -659,6 +659,11 @@ export interface LinkedRecord {
   readonly original: string
   /** Its other names when it was protected (outside the project: pnpm's store), to put it back through. */
   readonly names?: readonly string[] | undefined
+  /**
+   * Not found in the project at its last whole look, and kept only because another project's record has the file:
+   * it does not count for that one in turn (so that the last to lose it puts it back).
+   */
+  readonly stale?: true | undefined
 }
 
 /** The label Fieldbook gives a hard-linked file: Medium, explicit, so the project's inherited Low label does not apply. */
@@ -782,7 +787,14 @@ export async function protectLinkedFiles(backend: AclBackend, real: string, grou
           // A record from before this design (no original): taken as none.
           if (was !== undefined && typeof was.original !== 'string') was = undefined
           const now = await target.read()
-          if (was !== undefined && protectedFor(now, [groupSid])) continue
+          if (was !== undefined && protectedFor(now, [groupSid])) {
+            // Found again: no longer kept for another's sake only.
+            if (was.stale === true) {
+              const { stale: _stale, ...held } = was
+              current.set(path.toLowerCase(), held)
+            }
+            continue
+          }
           const original =
             was?.original ??
             (identity === undefined ? undefined : (ownOriginal.get(identity) ?? knownOriginal?.(identity))) ??
@@ -843,7 +855,7 @@ export async function protectLinkedFiles(backend: AclBackend, real: string, grou
       // Another granted project's record has it (and what it was): that one puts it back, in its turn. Kept here too,
       // never dropped: two projects deciding at once must not each leave it to the other.
       if (entry.identity !== undefined && keep?.(entry.identity) === true) {
-        kept.push(entry)
+        kept.push({ ...entry, stale: true })
         continue
       }
       try {
@@ -985,6 +997,8 @@ export async function restoreLinked(backend: AclBackend, entry: LinkedRecord, re
   // never recorded may still hold it), never because no name is known.
   const gone = async (): Promise<'done' | 'kept'> => {
     if (entry.identity !== undefined && backend.exists !== undefined) return (await backend.exists(entry.identity, entry.path)) === 'gone' ? 'done' : 'kept'
+    // A record with no identity where the backend can tell identities (only after a failure): never taken for gone.
+    if (entry.identity === undefined && backend.exists !== undefined) return 'kept'
     return everyNameGone && (entry.names?.length ?? 0) > 0 ? 'done' : 'kept'
   }
   let target: AclTarget

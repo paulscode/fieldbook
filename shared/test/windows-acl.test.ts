@@ -11,8 +11,8 @@ import {
   LINKED_LABEL, linkedFileAce, projectPlaces, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
-import type { AclBackend, LinkedRecord, ProjectScan } from '../src/windows/acl.ts'
-import { accessRecordFile, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
+import type { AclBackend, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
+import { accessRecordFile, linkedLookups, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { testFolder } from './test-folder.ts'
 
 const cleanup: (() => void)[] = []
@@ -555,6 +555,8 @@ describe('hard-linked files in a project (SEC3)', () => {
     const { identity: _identity, names: _names, ...noIdentity } = first.record.linked?.[0] as LinkedRecord
     // Not written (it cannot be told to be this file), and not taken for gone (no name of it is known).
     expect(await restoreLinked(fs.backend, noIdentity, real, [GROUP], { projectRoots: [real], rootGranted: false })).toBe('kept')
+    // Nor where every name it had is gone: where it is cannot be told without its identity.
+    expect(await restoreLinked(fs.backend, { ...noIdentity, names: ['C:\\Users\\you\\gone\\x.js'] }, real, [GROUP], { projectRoots: [real], rootGranted: false })).toBe('kept')
     expect(fs.get(p1)?.dacl).toContain('D:P')
   })
 
@@ -690,6 +692,76 @@ describe('hard-linked files in a project (SEC3)', () => {
     expect(removal.failed).toEqual([])
     // Its own walks and writes open it a few times; the places check once, not once per file.
     expect(rootOpens).toBeLessThanOrEqual(5)
+  })
+
+  /** A WindowsProjectAccess over the virtual file system, its record as given. */
+  async function accessOver(fs: ReturnType<typeof virtualNtfs>, backend: AclBackend, records: readonly ProjectRecord[], finder: (folder: string) => Promise<LinkedFiles>) {
+    const stateDir = mkdtempSync(join(testFolder(), 'linked-lock-'))
+    cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
+    await writeAccessRecord(accessRecordFile(stateDir), { v: 1, projects: records, reads: [] })
+    const access = new WindowsProjectAccess({ backend, ids: async () => ({ groupSid: GROUP, personSid: PERSON, accountSids: [] }), stateDir, log: () => undefined, realFolder: async (folder) => folder, linked: finder, scan: scanOf([]) })
+    await access.open()
+    void fs
+    return access
+  }
+
+  it("never lets one folder's Forget put back a file while another folder's grant of it is under way (one lock for all)", async () => {
+    const { fs, storeFile, b, finder, records } = await twoProjects()
+    // B not granted yet: only A recorded. B's grant will stop before writing its folder until let go.
+    let letGo: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => { letGo = resolve })
+    const open = fs.backend.open as NonNullable<AclBackend['open']>
+    const gated: AclBackend = {
+      ...fs.backend,
+      open: async (path, options) => {
+        const target = await open(path, options)
+        if (path.toLowerCase() !== b.toLowerCase()) return target
+        return { ...target, write: async (change) => { await gate; await target.write(change) } }
+      },
+    }
+    const access = await accessOver(fs, gated, [records[0] as ProjectRecord], finder)
+    const granting = access.started(b, 'session-b')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const forgetting = access.forget(real)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    letGo()
+    await Promise.all([granting, forgetting])
+    await access.settled()
+    // B still links X and is granted: X stays protected.
+    expect(access.record.projects.map((project) => project.real)).toEqual([b])
+    expect(fs.get(storeFile)?.dacl).toContain('D:P')
+  })
+
+  it('Forget of a folder and one inside it, both linking a file: the last of them puts the file back', async () => {
+    const { fs, storeFile } = storeTree()
+    fs.unlink(`${real}\\a\\LICENSE.md`)
+    const inner = `${real}\\a`
+    const p1 = `${real}\\a\\LICENSE`
+    const finder = linkedOf([p1])
+    const outer = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: finder, projectRoots: [real, inner] })
+    const innerGrant = await grantProject(fs.backend, { folder: inner, real: inner, ids: { ...IDS, projectSid: 'S-1-4-9-9-2' }, scan: scanOf([]), linked: finder, projectRoots: [real, inner] })
+    const access = await accessOver(fs, fs.backend, [outer.record, innerGrant.record], finder)
+    const result = await access.forgetUnlessRunning(real)
+    expect(result !== 'busy' && result.failed).toEqual([])
+    expect(access.record.projects).toEqual([])
+    expect(fs.get(storeFile)?.dacl).not.toContain('D:P')
+  })
+
+  it('when two projects both stop linking a file, the last to look puts it back (one kept only for the other does not count)', async () => {
+    const { fs, storeFile, inA, inB, records } = await twoProjects()
+    fs.unlink(inA)
+    fs.unlink(inB)
+    const none = linkedOf([])
+    const [a, b] = records as [ProjectRecord, ProjectRecord]
+    const roots = [real, b.real]
+    const a1 = await refreshProject(fs.backend, { ...a, linkedAgain: true }, { scan: scanOf([]), linked: none, keep: linkedLookups([b]).keep, projectRoots: roots })
+    expect(fs.get(storeFile)?.dacl).toContain('D:P')
+    expect(a1.record.linked?.[0]?.stale).toBe(true)
+    const b1 = await refreshProject(fs.backend, { ...b, linkedAgain: true }, { scan: scanOf([]), linked: none, keep: linkedLookups([a1.record]).keep, projectRoots: roots })
+    expect(fs.get(storeFile)?.dacl).not.toContain('D:P')
+    expect(b1.record.linked).toEqual([])
+    const a2 = await refreshProject(fs.backend, { ...a1.record, linkedAgain: true }, { scan: scanOf([]), linked: none, keep: linkedLookups([b1.record]).keep, projectRoots: roots })
+    expect(a2.record.linked).toEqual([])
   })
 
   it('takes nothing back at Forget when its look for hard links is not whole', async () => {

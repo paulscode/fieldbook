@@ -56,6 +56,7 @@ const NAME_SURROGATE = 0x20000000
 const FileInternalInformation = 6
 const FileAttributeTagInformation = 35
 const FileFsVolumeInformation = 1
+const FileFsAttributeInformation = 5
 
 const STATUS_SUCCESS = 0
 const STATUS_BUFFER_OVERFLOW = 0x80000005
@@ -195,6 +196,16 @@ function ntCreate(native: Native, root: bigint | undefined, name: string, access
   const io = Buffer.alloc(16)
   const status = (native.NtCreateFile(out, access >>> 0, attributes, io, null, FILE_ATTRIBUTE_NORMAL, share, FILE_OPEN, (options | FILE_SYNCHRONOUS_IO_NONALERT) >>> 0, null, 0) as number) >>> 0
   return status === STATUS_SUCCESS ? out.readBigUInt64LE(0) : status
+}
+
+/** The file system of the volume a handle is on (FileFsAttributeInformation: `NTFS`, `ReFS`, …); '' where unknown. */
+function fileSystemName(native: Native, handle: bigint): string {
+  const out = Buffer.alloc(12 + 2 * 64)
+  const io = Buffer.alloc(16)
+  const status = (native.NtQueryVolumeInformationFile(handle, io, out, out.length, FileFsAttributeInformation) as number) >>> 0
+  if (status !== STATUS_SUCCESS && status !== STATUS_BUFFER_OVERFLOW) return ''
+  const length = Math.min(out.readUInt32LE(8), out.length - 12)
+  return out.toString('utf16le', 12, 12 + length)
 }
 
 /** NtCreateFile by file ID (an 8-byte name) relative to a volume's root: the handle, or the NTSTATUS. */
@@ -861,6 +872,9 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
       if (typeof rootHandle !== 'bigint') return 'unknown'
       try {
         if (this.identity(rootHandle).volume !== volume) return 'unknown'
+        // A file's 64-bit ID (FileInternalInformation) names one file for good only on NTFS (its sequence number in
+        // it): on ReFS (a Dev Drive, where pnpm's store is advised) it is not to be relied on. Anything else: unknown.
+        if (fileSystemName(native, rootHandle) !== 'NTFS') return 'unknown'
         const id = Buffer.alloc(8)
         id.writeBigUInt64LE(fileId, 0)
         const status = ntCreateById(native, rootHandle, id)
@@ -869,7 +883,9 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
           return 'present'
         }
         // No file of that ID (or of that ID's sequence: a record used again is another file).
-        if (status === STATUS_INVALID_PARAMETER || status === STATUS_OBJECT_NAME_NOT_FOUND || status === STATUS_FILE_DELETED || status === STATUS_NOT_FOUND || status === STATUS_DELETE_PENDING) return 'gone'
+        // (Delete pending: it may yet stay, if a handle to it is closed without the delete: unknown, below.)
+        if (status === STATUS_INVALID_PARAMETER || status === STATUS_OBJECT_NAME_NOT_FOUND || status === STATUS_FILE_DELETED || status === STATUS_NOT_FOUND) return 'gone'
+        if (status === STATUS_DELETE_PENDING) return 'unknown'
         // Refused, or anything else: it may well be there.
         return 'present'
       } finally {
