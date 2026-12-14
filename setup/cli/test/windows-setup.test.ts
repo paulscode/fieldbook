@@ -4,11 +4,12 @@
 // windows job runs them there too; what needs Windows itself is test/windows/run.ps1.
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { accessRecordFile, fieldbookPaths, WINDOWS_RUNNER_SOURCE, windowsRunnerPath, windowsSandboxAccounts } from '@fieldbook/shared'
-import type { AclBackend } from '@fieldbook/shared'
+import { accessLockFile, accessRecordFile, agentFiles, fieldbookPaths, makeRunFolder, readStoppedOnPurpose, WINDOWS_RUNNER_SOURCE, windowsRunnerPath, windowsSandboxAccounts } from '@fieldbook/shared'
+import { ControlServer } from '../../../shared/src/agent/control.ts'
+import type { AccessRecord, AclBackend } from '@fieldbook/shared'
 import pin from '../../../pin/pin.json' with { type: 'json' }
 import { isOurLauncher, launcherText, PIN_COPY, windowsLauncherText } from '../src/core.ts'
 import type * as InstallDsh from '../src/install-dsh.ts'
@@ -18,7 +19,7 @@ import { parseWindowsProcesses } from '../src/processes.ts'
 import { bootstrapHolder, LOCK_HOLDER_VARIABLE } from '../src/setup-lock.ts'
 import { windowsBuild, windowsVersionLine, isOnPath } from '../src/system.ts'
 import { userPathScript } from '../src/windows-path.ts'
-import { ACCESS_SKIPPED_BUSY, askForWindowsSandbox, parseSandboxRegistry, removeWindowsSandbox, setUpForPerson, setUpWindowsSandbox } from '../src/windows-setup.ts'
+import { ACCESS_KEPT_WHY, ACCESS_SKIPPED_BUSY, ACCESS_STALE, ACCESS_STALE_WHY, accessStale, askForWindowsSandbox, parseSandboxRegistry, removeWindowsSandbox, setUpForPerson, setUpWindowsSandbox } from '../src/windows-setup.ts'
 import type { ProgramResult, WindowsSandboxAsk, WindowsSandboxFinding, WindowsSandboxSetup } from '../src/windows-setup.ts'
 
 // npm's install of DeepSeek Harness: the real one, but where a test stands in for it (the order of setup's steps).
@@ -384,10 +385,20 @@ describe("the sandbox's administrator step (before the install) and step 2, with
     mkdirSync(paths.stateDir, { recursive: true })
     writeFileSync(accessRecordFile(paths.stateDir), recorded)
     const { finding } = await setUpWindowsSandbox(setup, { ...before, accountsReady: true })
-    expect(finding).toMatchObject({ kind: 'works', record: { groupSid: GROUP } })
+    // Set up, but not as it should be: no read of this DeepSeek Harness, Node or runner is recorded under the group.
+    expect(finding).toMatchObject({ kind: 'works', record: { groupSid: GROUP }, accessSkipped: 'stale', why: ACCESS_STALE_WHY })
     expect(access).toEqual(['agent busy'])
     expect(readFileSync(accessRecordFile(paths.stateDir), 'utf8')).toBe(recorded)
     expect(said).toContain(`warn ${ACCESS_SKIPPED_BUSY}`)
+    // Where those given before cover them, under this group: they stand, and it says so.
+    const runnerDir = dirname(windowsRunnerPath(paths.dataDir))
+    const covered: AccessRecord = { v: 1, projects: [project], reads: [setup.nodeDir, setup.dshDir, runnerDir].map((path) => ({ path, added: [`(A;OICI;0x1200a9;;;${GROUP})`] })) }
+    expect(accessStale(covered, GROUP, [setup.nodeDir, `${setup.dshDir}\\`, runnerDir])).toBe(false)
+    expect(accessStale(covered, 'S-1-5-21-9-9-9-9', [setup.nodeDir])).toBe(true)
+    expect(accessStale({ ...covered, projects: [{ ...project, ids: { ...project.ids, groupSid: 'S-1-5-21-9-9-9-9' } }] }, GROUP, [setup.nodeDir])).toBe(true)
+    writeFileSync(accessRecordFile(paths.stateDir), JSON.stringify(covered))
+    const kept = await setUpWindowsSandbox(setup, { ...before, accountsReady: true })
+    expect(kept.finding).toMatchObject({ kind: 'works', accessSkipped: 'kept', why: ACCESS_KEPT_WHY })
   }
 
   it("step 2's own failures (koffi, the group, the grants) are not offered again: no administrator prompt would fix them", async () => {
@@ -497,6 +508,142 @@ describe("setup's order on Windows, with Windows' programs and npm stood in for"
   })
 })
 
+describe("setup's step 2 on Windows and the running agent (SEC4), with Windows' programs, koffi's calls and npm stood in for", () => {
+  let root = ''
+  let cwd = ''
+  beforeEach(() => {
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'fieldbook-windows-agent-')))
+    // Windows' paths (C:\fb\...): off Windows, files of those names in the working folder, which is the test's own.
+    cwd = process.cwd()
+    process.chdir(root)
+  })
+  afterEach(() => {
+    process.chdir(cwd)
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const ACCOUNTS = ['S-1-5-21-1-2-3-1005', 'S-1-5-21-1-2-3-1006']
+  // A process ID no process has (above Linux's pid_max, and odd, which Windows' never are).
+  const GONE_PID = 4_194_305
+
+  /**
+   * `fieldbook setup --install-only --yes` where the sandbox is set up for this person already, DeepSeek Harness is to
+   * be installed (npm stood in for), and a stand-in agent runs that stays after its first stop (as one started again
+   * would), and goes at its second (`goes`) or not at all (a supervisor still there once stopped: another, or one
+   * that did not go). What was asked, in order: the agent's stops (with the word left then) among the permissions'
+   * reads and writes (with the word left then, and whether the access lock was held).
+   */
+  async function setUp({ goes }: { goes: boolean }) {
+    const bundle = join(root, 'bundle')
+    mkdirSync(join(bundle, 'pin'), { recursive: true })
+    mkdirSync(join(bundle, 'dsh-plugins'))
+    writeFileSync(join(bundle, 'fieldbook.js'), '// the core\n')
+    const repoPin = fileURLToPath(new URL('../../../pin', import.meta.url))
+    for (const name of PIN_COPY) writeFileSync(join(bundle, 'pin', name), readFileSync(join(repoPin, name)))
+    writeFileSync(join(bundle, 'dsh-plugins', 'fieldbook-guard.mjs'), readFileSync(fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))))
+    // On Windows, a profile folder of the test's own; elsewhere, Windows' paths taken as names in the working folder.
+    const profile = process.platform === 'win32' ? join(root, 'profile') : 'C:\\Users\\you'
+    if (process.platform === 'win32') mkdirSync(profile)
+    const env = { FIELDBOOK_HOME: `${profile}\\fb`, USERPROFILE: profile, SystemRoot: process.env['SystemRoot'] ?? 'C:\\Windows', PATH: process.env['PATH'] }
+    const paths = fieldbookPaths(env, { platform: 'win32' })
+    mkdirSync(paths.nodeDir(pin.node.version), { recursive: true })
+    writeFileSync(join(paths.nodeDir(pin.node.version), 'node.exe'), '')
+    mkdirSync(paths.dataDir, { recursive: true })
+    writeFileSync(join(paths.dataDir, 'made-folders'), '')
+    // Set up for this person: the passwords kept.
+    const accounts = windowsSandboxAccounts(paths.configDir)
+    mkdirSync(paths.configDir, { recursive: true })
+    writeFileSync(accounts.offline.passwordFile, 'x')
+    writeFileSync(accounts.online.passwordFile, 'x')
+    mkdirSync(paths.stateDir, { recursive: true })
+    const record = `${JSON.stringify({ v: 1, projects: [], reads: [] })}\n`
+    writeFileSync(accessRecordFile(paths.stateDir), record)
+    const asked: string[] = []
+    const word = async (): Promise<string> => (await readStoppedOnPurpose(paths))?.by ?? 'no word'
+    let listening: ControlServer | undefined
+    await makeRunFolder(paths.runDir)
+    {
+      const files = agentFiles(paths)
+      const server = await ControlServer.listen(files.socket, files.socketLock, {
+        ping: () => ({ supervisorPid: GONE_PID }),
+        status: () => ({ state: 'ready', supervisorPid: GONE_PID, startedAt: '2026-12-03T10:00:00.000Z', dataDir: paths.dataDir, sessionsRunning: 0, jobsRunning: 0 }),
+        stop: async (request) => {
+          asked.push(`agent stop${request['ifIdle'] === true ? ' if idle' : ''} (${await word()})`)
+          // Gone at its second stop: the one before the permissions.
+          if (goes && asked.filter((line) => line.startsWith('agent stop')).length === 2) setImmediate(() => void listening?.close())
+          return { stopping: true }
+        },
+      })
+      if (!(server instanceof ControlServer)) throw new Error('a supervisor already listens')
+      listening = server
+    }
+    const backend: AclBackend = {
+      read: async (path) => {
+        asked.push(`read ${path} (${await word()}, ${existsSync(accessLockFile(paths.stateDir)) ? 'locked' : 'unlocked'})`)
+        return 'D:(A;;FA;;;SY)'
+      },
+      write: async (path) => {
+        asked.push(`write ${path} (${await word()}, ${existsSync(accessLockFile(paths.stateDir)) ? 'locked' : 'unlocked'})`)
+      },
+    }
+    vi.mocked(installDsh).mockImplementationOnce(() => Promise.resolve(''))
+    const run = (file: string, args: readonly string[]): Promise<ProgramResult> => {
+      const encoded = args[args.indexOf('-EncodedCommand') + 1]
+      const decoded = encoded === undefined || args.indexOf('-EncodedCommand') === -1 ? '' : Buffer.from(encoded, 'base64').toString('utf16le')
+      if (file.endsWith('reg.exe')) return Promise.resolve({ code: 0, stdout: `    PersonSid    REG_SZ    ${PERSON}\r\n    AccountSids    REG_MULTI_SZ    ${ACCOUNTS.join('\\0')}\r\n` })
+      if (decoded.includes(' -Check')) return Promise.resolve({ code: 0, stdout: `{"dpapi":true,"dpapiError":"","seclogon":"Manual","languageMode":"FullLanguage","personSid":"${PERSON}","groupSid":"${GROUP}","accountSids":${JSON.stringify(ACCOUNTS)}}\r\n` })
+      return Promise.resolve({ code: 0, stdout: '' })
+    }
+    let stdout = ''
+    let stderr = ''
+    let code: number
+    try {
+      code = await main(['setup', '--install-only', '--yes'], {
+        out: (text) => (stdout += text),
+        err: (text) => (stderr += text),
+        env,
+        cwd: root,
+        interactive: false,
+        sharedTerminal: false,
+        script: join(bundle, 'fieldbook.js'),
+        platform: 'win32',
+        undoGit: () => Promise.resolve('2.50.0'),
+        signals: { on: () => () => undefined },
+        runProgram: run,
+        windowsNative: () => ({ personSid: () => PERSON, groupSid: () => GROUP, accountSids: () => ACCOUNTS, backend: () => backend }),
+        windowsRunnerCheck: () => Promise.resolve({ ok: true, ms: 1 } as never),
+        accessLockWaitMs: 300,
+      })
+    } finally {
+      await listening?.close().catch(() => undefined)
+    }
+    return { code, asked, said: stdout + stderr, record, recordNow: readFileSync(accessRecordFile(paths.stateDir), 'utf8'), wordAfter: await readStoppedOnPurpose(paths) }
+  }
+
+  it("stops an idle agent before the permissions (word left that setup stopped it, the access lock held), and takes the word back at the end", async () => {
+    const { asked, said, record, recordNow, wordAfter } = await setUp({ goes: true })
+    const writes = asked.filter((line) => line.startsWith('write '))
+    // Its stop before DeepSeek Harness's install, then the one as the supervisor decides (if idle), then the permissions.
+    expect(asked.slice(0, 2), said).toEqual(['agent stop (fieldbook setup)', 'agent stop if idle (fieldbook setup)'])
+    expect(writes.length).toBeGreaterThan(0)
+    expect(writes.every((line) => line.endsWith('(fieldbook setup, locked)'))).toBe(true)
+    expect(recordNow).not.toBe(record)
+    expect(said).toContain("Stopped the agent, which nothing used, while setup gives the sandbox's permissions again")
+    expect(wordAfter).toBeUndefined()
+  })
+
+  // (A supervisor that does not answer at all is taken for alive by supervisorAlive the same way: its own test, in
+  // shared's; agent.where's runtime folder cannot be told this home's here, with Windows' paths off Windows.)
+  it('gives no permission, and leaves the record as it was, where a supervisor is still there once stopped', async () => {
+    const { asked, said, record, recordNow, wordAfter } = await setUp({ goes: false })
+    expect(asked, said).toEqual(['agent stop (fieldbook setup)', 'agent stop if idle (fieldbook setup)'])
+    expect(recordNow).toBe(record)
+    expect(said).toContain(ACCESS_SKIPPED_BUSY)
+    expect(said).toContain(ACCESS_STALE)
+    expect(wordAfter).toBeUndefined()
+  })
+})
+
 describe("uninstall's taking away of the sandbox, with Windows' programs and calls stood in for", () => {
   let root = ''
   beforeEach(() => {
@@ -550,6 +697,34 @@ describe("uninstall's taking away of the sandbox, with Windows' programs and cal
     expect(removed.problems.join(' ')).toMatch(/could not be taken back.*not installed/)
     expect(removed.problems.join(' ')).toMatch(/accounts were left/)
     expect(ran).toEqual(['reg query'])
+  })
+
+  // SEC4: never beside a supervisor reading or writing the record (one starting while uninstall runs, say).
+  it('takes the grants back under the access lock, and gives up, taking nothing back, while another process holds it', async () => {
+    const { paths, context } = await home()
+    const seen: string[] = []
+    const backend: AclBackend = {
+      read: () => {
+        seen.push(`read ${existsSync(accessLockFile(paths.stateDir)) ? 'locked' : 'unlocked'}`)
+        return Promise.resolve(`D:(A;OICI;0x1301bf;;;${GROUP})(A;;FA;;;SY)`)
+      },
+      write: () => {
+        seen.push(`write ${existsSync(accessLockFile(paths.stateDir)) ? 'locked' : 'unlocked'}`)
+        // Refused: the accounts are then left, and no elevated step runs (which needs Windows).
+        return Promise.reject(new Error('access denied'))
+      },
+    }
+    const native = { ...context.native, backend: () => backend }
+    await removeWindowsSandbox({ ...context, native })
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen.every((line) => line.endsWith(' locked'))).toBe(true)
+    expect(existsSync(accessLockFile(paths.stateDir))).toBe(false)
+    // Held by another live process (this one stands for it) for longer than the wait.
+    seen.length = 0
+    writeFileSync(accessLockFile(paths.stateDir), `${process.pid}\n`)
+    const removed = await removeWindowsSandbox({ ...context, native, lockWaitMs: 200 })
+    expect(seen).toEqual([])
+    expect(removed.problems.join(' ')).toMatch(/not taken back: Another process holds/)
   })
 
   it('leaves the accounts where a grant could not be taken back, and keeps the passwords', async () => {

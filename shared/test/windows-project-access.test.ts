@@ -5,8 +5,9 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { aclText, parseSddl } from '../src/windows/acl.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
-import { accessMarkersDir, accessRecordFile, linkedLookups, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
+import { accessLockFile, accessMarkersDir, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
+import { LockTimeoutError } from '../src/agent/lock.ts'
 import { readAccess } from '../windows/fieldbook-sandbox.mjs'
 import { testFolder } from './test-folder.ts'
 
@@ -369,5 +370,58 @@ describe('uninstall that cannot finish a project (SEC3)', () => {
     const { record, failed } = await removeAllAccess(backend, { v: 1, projects: [project], reads: [] }, { linked: async () => ({ files: [linked], count: 1, partial: false, unreadable: [] }) })
     expect(failed.length).toBeGreaterThan(0)
     expect(record.projects[0]?.linked?.map((entry) => [entry.path, entry.original])).toEqual([[linked, BEFORE]])
+  })
+})
+
+describe('the access lock, across processes (SEC4)', () => {
+  /** A state folder of its own, and a keeper whose first read (open) says what the record held then. */
+  function stateWithRecord(text: string): { readonly stateDir: string; readonly opened: string[]; readonly access: { open: () => Promise<void> } } {
+    const stateDir = mkdtempSync(join(testFolder(), 'access-lock-'))
+    cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
+    writeFileSync(accessRecordFile(stateDir), text)
+    const opened: string[] = []
+    return { stateDir, opened, access: { open: async () => void opened.push(`${readFileSync(accessRecordFile(stateDir), 'utf8')} (${existsSync(accessLockFile(stateDir)) ? 'locked' : 'unlocked'})`) } }
+  }
+
+  it("the supervisor's first read of the record waits while setup holds the lock, and reads what setup wrote", async () => {
+    const { stateDir, opened, access } = stateWithRecord('old')
+    let release!: () => void
+    const held = withAccessLock(stateDir, async () => {
+      await new Promise<void>((resolve) => (release = resolve))
+      writeFileSync(accessRecordFile(stateDir), 'new')
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const said: string[] = []
+    const opening = openUnderAccessLock(access, stateDir, { waitMs: 10_000, stepMs: 50, log: (line) => said.push(line) })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(opened).toEqual([])
+    release()
+    await held
+    await opening
+    expect(opened).toEqual(['new (locked)'])
+    expect(said).toEqual([`windows access: waiting for ${accessLockFile(stateDir)} (fieldbook setup, update or uninstall is changing the sandbox's permissions)`])
+    expect(existsSync(accessLockFile(stateDir))).toBe(false)
+  })
+
+  it('takes over a lock whose holder is gone at once, and reads the record without it after the whole wait where the holder cannot be told gone', async () => {
+    const gone = stateWithRecord('kept')
+    // A process ID no process has (above Linux's pid_max, and odd, which Windows' never are).
+    writeFileSync(accessLockFile(gone.stateDir), '4194305\n')
+    await openUnderAccessLock(gone.access, gone.stateDir, { waitMs: 60_000, stepMs: 50 })
+    expect(gone.opened).toEqual(['kept (locked)'])
+    // Named by this very process, as a holder whose ID went to another process would be: never taken for gone.
+    const stuck = stateWithRecord('kept')
+    writeFileSync(accessLockFile(stuck.stateDir), `${process.pid}\n`)
+    const said: string[] = []
+    await openUnderAccessLock(stuck.access, stuck.stateDir, { waitMs: 200, stepMs: 50, log: (line) => said.push(line) })
+    expect(stuck.opened).toEqual(['kept (locked)'])
+    expect(said.at(-1)).toBe(`windows access: ${accessLockFile(stuck.stateDir)} was held for 0 s; the record is read without it`)
+  })
+
+  it('gives up waiting when the supervisor stops, and reads nothing', async () => {
+    const { stateDir, opened, access } = stateWithRecord('kept')
+    writeFileSync(accessLockFile(stateDir), `${process.pid}\n`)
+    await expect(openUnderAccessLock(access, stateDir, { waitMs: 60_000, stepMs: 50, stopped: () => true })).rejects.toBeInstanceOf(LockTimeoutError)
+    expect(opened).toEqual([])
   })
 })

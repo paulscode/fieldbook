@@ -5,18 +5,18 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { accessRecordFile, agentFiles, checkGuardPlugin, defaultConfig, runDirName, fieldbookPaths, makeRunFolder, readInstall, readStoppedOnPurpose, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
+import { accessLockFile, accessRecordFile, agentFiles, checkGuardPlugin, defaultConfig, runDirName, fieldbookPaths, makeRunFolder, readInstall, readStoppedOnPurpose, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
 import type { AclBackend, FieldbookPaths } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { UNINSTALL_HELP, uninstallDshDir } from '../src/commands/uninstall.ts'
 import { UPDATE_HELP } from '../src/commands/update.ts'
-import { ACCESS_SKIPPED_BUSY, ACCESS_SKIPPED_FIX } from '../src/windows-setup.ts'
+import { ACCESS_SKIPPED_BUSY, ACCESS_SKIPPED_FIX, ACCESS_SKIPPED_LOCKED } from '../src/windows-setup.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { launcherText, PIN_COPY } from '../src/core.ts'
 import { main } from '../src/main.ts'
 import { dshProjectKey, questionFolder } from '../src/question.ts'
-import { ControlServer } from '../../../shared/src/agent/control.ts'
+import { ControlRefusal, ControlServer } from '../../../shared/src/agent/control.ts'
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
 const REPO_GUARD = fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))
@@ -471,12 +471,16 @@ describe('fieldbook update', () => {
     expect(repair.stdout).toContain("✓ Repaired Fieldbook's core 0.1.0 and its pin files")
     expect(await checkGuardPlugin(guard)).toEqual([])
   })
+
   /**
    * SEC4: a Fieldbook home set up with Windows' sandbox, its DeepSeek Harness to install again, and a record of the
    * folders' permissions; update run with koffi's calls stood in for: what was asked, in order (the stand-in agent's
-   * stops among the permissions' reads and writes), and the record before and after.
+   * stops among the permissions' reads and writes, each with whether the access lock was held), and the record before
+   * and after. The stand-in agent says no session runs at its looks; at each stop it refuses as busy where
+   * `sessionsAtStop` has a session then, and is gone after its stop number `goesAtStop` (until then it is still there,
+   * as one started again meanwhile would be).
    */
-  async function windowsUpdate(agent: { sessionsRunning: number[]; goesAtStop?: number } | undefined) {
+  async function windowsUpdate(agent: { sessionsAtStop: number[]; goesAtStop?: number } | undefined, { holdLock = false }: { holdLock?: boolean } = {}) {
     const nodeDir = privateNode()
     await saveConfig(paths.configJson, defaultConfig('YOUR-SERVER.local'))
     const sandbox = { windowsRunner: join(paths.dataDir, 'windows', 'fieldbook-runner.mjs'), koffi: join(paths.dshDir('0.2.2-rc.5'), 'node_modules', 'koffi'), groupSid: 'S-1-5-21-1-2-3-1009' }
@@ -485,20 +489,20 @@ describe('fieldbook update', () => {
     mkdirSync(paths.stateDir, { recursive: true })
     writeFileSync(accessRecordFile(paths.stateDir), record)
     const asked: string[] = []
-    // An agent whose supervisor is still there after its stop (as one started again meanwhile would be) until its stop
-    // number `goesAtStop`, with the sessions it says run at each look.
+    const locked = (): string => (existsSync(accessLockFile(paths.stateDir)) ? 'locked' : 'unlocked')
     let listening: ControlServer | undefined
     if (agent !== undefined) {
       await makeRunFolder(paths.runDir)
       const files = agentFiles(paths)
-      let looks = 0
       let stops = 0
       const server = await ControlServer.listen(files.socket, files.socketLock, {
         ping: () => ({ supervisorPid: GONE_PID }),
-        status: () => ({ state: 'ready', supervisorPid: GONE_PID, startedAt: '2026-12-03T10:00:00.000Z', dataDir: paths.dataDir, sessionsRunning: agent.sessionsRunning[Math.min(looks++, agent.sessionsRunning.length - 1)] ?? 0, jobsRunning: 0 }),
-        stop: async () => {
-          asked.push(`agent stop (${(await readStoppedOnPurpose(paths))?.by ?? 'no word'})`)
+        status: () => ({ state: 'ready', supervisorPid: GONE_PID, startedAt: '2026-12-03T10:00:00.000Z', dataDir: paths.dataDir, sessionsRunning: 0, jobsRunning: 0 }),
+        stop: async (request) => {
+          const busy = (agent.sessionsAtStop[stops] ?? 0) > 0
           stops += 1
+          asked.push(`agent stop${request['ifIdle'] === true ? ' if idle' : ''} (${(await readStoppedOnPurpose(paths))?.by ?? 'no word'})${busy ? ': busy' : ''}`)
+          if (busy) throw new ControlRefusal('busy', 'A session is running.')
           if (stops === agent.goesAtStop) setImmediate(() => void listening?.close())
           return { stopping: true }
         },
@@ -508,16 +512,18 @@ describe('fieldbook update', () => {
     }
     const backend: AclBackend = {
       read: (path) => {
-        asked.push(`read ${path}`)
+        asked.push(`read ${path} (${locked()})`)
         return Promise.resolve('D:(A;;FA;;;SY)')
       },
       write: (path) => {
-        asked.push(`write ${path}`)
+        asked.push(`write ${path} (${locked()})`)
         return Promise.resolve()
       },
     }
     const out = io()
-    const update = { ...out, env: { ...out.env, USERPROFILE: 'C:\\Users\\you' }, windowsNative: () => ({ personSid: () => 'S-1-5-21-1-2-3-1001', groupSid: () => sandbox.groupSid, accountSids: () => [], backend: () => backend }) }
+    const update = { ...out, env: { ...out.env, USERPROFILE: 'C:\\Users\\you' }, windowsNative: () => ({ personSid: () => 'S-1-5-21-1-2-3-1001', groupSid: () => sandbox.groupSid, accountSids: () => [], backend: () => backend }), accessLockWaitMs: 300 }
+    // Another process's hold of the access lock, for the whole run: this test's own process, alive, names it.
+    if (holdLock) writeFileSync(accessLockFile(paths.stateDir), `${process.pid}\n`)
     // The runner's path is a Windows one (windowsRunnerPath): off Windows, a file of that name in the working folder,
     // which is the test's own meanwhile.
     const cwd = process.cwd()
@@ -531,12 +537,14 @@ describe('fieldbook update', () => {
     return { asked, stdout: out.stdout, record, recordNow: readFileSync(accessRecordFile(paths.stateDir), 'utf8') }
   }
 
-  it("Windows: gives the sandbox's permissions again only once the agent, stopped before the install and started again since, is stopped again", async () => {
-    const { asked, stdout, record, recordNow } = await windowsUpdate({ sessionsRunning: [0], goesAtStop: 2 })
-    // Stopped before DeepSeek Harness's install, and again right before the permissions: none read or written before.
-    expect(asked.slice(0, 2)).toEqual(['agent stop (fieldbook update)', 'agent stop (fieldbook update)'])
+  it("Windows: gives the sandbox's permissions again only once the agent, stopped before the install and started again since, is stopped again, under the access lock", async () => {
+    const { asked, stdout, record, recordNow } = await windowsUpdate({ sessionsAtStop: [0, 0], goesAtStop: 2 })
+    // Stopped (as the supervisor decides: if idle) before DeepSeek Harness's install, and again right before the
+    // permissions, under the lock; none read or written before, and every one under the lock.
+    expect(asked.slice(0, 2)).toEqual(['agent stop if idle (fieldbook update)', 'agent stop if idle (fieldbook update)'])
     expect(asked.slice(2).some((line) => line.startsWith('write '))).toBe(true)
-    expect(asked.slice(2).every((line) => !line.startsWith('agent'))).toBe(true)
+    expect(asked.slice(2).every((line) => !line.startsWith('agent') && line.endsWith('(locked)'))).toBe(true)
+    expect(existsSync(accessLockFile(paths.stateDir))).toBe(false)
     expect(recordNow).not.toBe(record)
     expect(stdout).toContain('✓ The sandbox may read DeepSeek Harness again')
   })
@@ -550,17 +558,27 @@ describe('fieldbook update', () => {
   })
 
   it('Windows: gives no permission, and leaves the record as it was, where a session began in the agent during the install; and says to run setup again', async () => {
-    const { asked, stdout, record, recordNow } = await windowsUpdate({ sessionsRunning: [0, 0, 1] })
-    expect(asked).toEqual(['agent stop (fieldbook update)'])
+    const { asked, stdout, record, recordNow } = await windowsUpdate({ sessionsAtStop: [0, 1] })
+    expect(asked).toEqual(['agent stop if idle (fieldbook update)', 'agent stop if idle (fieldbook update): busy'])
     expect(recordNow).toBe(record)
     expect(stdout).toContain(`! ${ACCESS_SKIPPED_BUSY} Until they are, the sandbox may not read the DeepSeek Harness just installed.`)
     expect(stdout).toContain(ACCESS_SKIPPED_FIX)
     expect(stdout).not.toContain('The sandbox may read DeepSeek Harness again')
   })
+
   it('Windows: gives no permission where a supervisor is still there once stopped (another, or one that did not go)', async () => {
-    const { asked, stdout, record, recordNow } = await windowsUpdate({ sessionsRunning: [0] })
-    expect(asked).toEqual(['agent stop (fieldbook update)', 'agent stop (fieldbook update)'])
+    const { asked, stdout, record, recordNow } = await windowsUpdate({ sessionsAtStop: [0, 0] })
+    expect(asked).toEqual(['agent stop if idle (fieldbook update)', 'agent stop if idle (fieldbook update)'])
     expect(recordNow).toBe(record)
     expect(stdout).toContain(`! ${ACCESS_SKIPPED_BUSY}`)
+  })
+
+  it('Windows: gives no permission while another process holds the access lock (a supervisor reading the record, say), and says so', async () => {
+    const { asked, stdout, record, recordNow } = await windowsUpdate(undefined, { holdLock: true })
+    expect(asked).toEqual([])
+    expect(recordNow).toBe(record)
+    expect(stdout).toContain(`! ${ACCESS_SKIPPED_LOCKED}`)
+    // Left as the other process holds it.
+    expect(existsSync(accessLockFile(paths.stateDir))).toBe(true)
   })
 })

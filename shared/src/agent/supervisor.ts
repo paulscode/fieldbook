@@ -87,7 +87,7 @@ import { AgentCheckpoints } from '../checkpoints/agent.ts'
 import { throughProxy } from '../config.ts'
 import { isSeatbeltRunner } from '../seatbelt-runner.ts'
 import { currentUserSid, localAccountSid, localGroupSid, nativeAclBackend } from '../windows/acl-native.ts'
-import { WINDOWS_FORGET_REQUEST, WindowsProjectAccess } from '../windows/project-access.ts'
+import { openUnderAccessLock, WINDOWS_FORGET_REQUEST, WindowsProjectAccess } from '../windows/project-access.ts'
 import { windowsForgetHandler } from '../windows/forget.ts'
 import { readWindowsProxyPort } from '../windows/proxy-port.ts'
 import { isWindowsRunner, WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT } from '../windows/runner.ts'
@@ -125,6 +125,8 @@ export interface ServeAgentOptions {
   readonly idleCheckMs?: number
   /** How long dsh has to stop after SIGTERM before SIGKILL. 10 s when left out. */
   readonly stopTimeoutMs?: number
+  /** Windows: how long the first read of the folders' permissions' record waits for the access lock. 10 min when left out. */
+  readonly accessLockWaitMs?: number
   /** How long dsh has to print its ready line. 60 s when left out. */
   readonly readyTimeoutMs?: number
   /** The longest a `stop` without force waits for running sessions. Ten minutes when left out. */
@@ -1030,7 +1032,8 @@ class Supervisor {
       onFindings: (findings) => this.#takeWarnings('windowsAccess', findings),
     })
     try {
-      await access.open()
+      // Under the access lock: never while setup, update or uninstall is changing the permissions and the record.
+      await openUnderAccessLock(access, this.#options.paths.stateDir, { stopped: () => this.#stopped, log: (line) => this.#log.note(line), ...(this.#options.accessLockWaitMs === undefined ? {} : { waitMs: this.#options.accessLockWaitMs }) })
       this.#windowsAccess = access
     } catch (error) {
       this.#log.note(`windows access: could not read the record of the folders' permissions, so commands wait until it can: ${messageOf(error)}`)

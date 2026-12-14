@@ -18,10 +18,12 @@
 // uninstall` runs before setup's elevated step removes the group). After setup made the group anew (its SID changes
 // with a new install), every recorded folder is granted again under the new SID and the old entries taken off
 // (reapplyAccess), at setup and when the supervisor finds the SID changed.
-import { readdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm } from 'node:fs/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { dirname, join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
+import { LockTimeoutError, withLock } from '../agent/lock.ts'
 import { EMPTY_RECORD, grantProject, grantReads, plannedGrant, readPlan, refreshProject, removeProjectAccess, removeReads } from './acl.ts'
 import type { AccessIds, AccessRecord, AclBackend, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import type { LinkedFiles } from '../linked-files.ts'
@@ -43,6 +45,60 @@ export const ACCESS_MARKERS_NAME = 'windows-access'
 /** Where the record is kept. */
 export function accessRecordFile(stateDir: string): string {
   return join(stateDir, ACCESS_RECORD_NAME)
+}
+
+/** The lock file's name in the state folder (SEC4). */
+export const ACCESS_LOCK_FILE_NAME = 'windows-access.lock'
+
+/**
+ * The lock that one process at a time holds to read the record and change what it records, across processes (SEC4):
+ * setup and update around their stop of the agent, reapplyAccess and the record's write; uninstall around
+ * removeAllAccess; the supervisor around its first read of the record (open), which it keeps in memory from then on.
+ * So a supervisor that starts while setup gives the permissions again either is seen alive by setup (which then gives
+ * none), or waits and reads the record setup wrote. Not setup.lock: setup holds that in step 6 while it waits for the
+ * agent it starts.
+ */
+export function accessLockFile(stateDir: string): string {
+  return join(stateDir, ACCESS_LOCK_FILE_NAME)
+}
+
+/**
+ * Run `operation` holding the access lock (the state folder made first, as the record's write would).
+ * @throws LockTimeoutError when another live process holds it for longer than `waitMs`.
+ */
+export async function withAccessLock<T>(stateDir: string, operation: () => Promise<T>, { waitMs = 30_000 }: { waitMs?: number } = {}): Promise<T> {
+  await mkdir(stateDir, { recursive: true, mode: 0o700 })
+  return withLock(accessLockFile(stateDir), operation, { waitMs })
+}
+
+/**
+ * The supervisor's first read of the record (WindowsProjectAccess.open) under the access lock, waited for in steps of
+ * `stepMs` up to `waitMs` (minutes: setup may be giving many folders their permissions again), and given up early
+ * when `stopped` says the supervisor is stopping. After the whole wait it reads the record without the lock, and says
+ * so: a holder that cannot be told dead (its process ID given to another process, where the start time cannot be
+ * read) must not leave the supervisor without its record for good.
+ * @throws LockTimeoutError when stopped while waiting; what open throws.
+ */
+export async function openUnderAccessLock(access: Pick<WindowsProjectAccess, 'open'>, stateDir: string, { waitMs = 10 * 60_000, stepMs = 10_000, stopped = () => false, log = () => undefined }: { waitMs?: number; stepMs?: number; stopped?: () => boolean; log?: (line: string) => void } = {}): Promise<void> {
+  const deadline = Date.now() + waitMs
+  let said = false
+  for (;;) {
+    try {
+      await withAccessLock(stateDir, () => access.open(), { waitMs: Math.max(0, Math.min(stepMs, deadline - Date.now())) })
+      return
+    } catch (error) {
+      if (!(error instanceof LockTimeoutError)) throw error
+      if (stopped()) throw error
+      if (Date.now() >= deadline) {
+        log(`windows access: ${accessLockFile(stateDir)} was held for ${String(Math.round(waitMs / 1000))} s; the record is read without it`)
+        await access.open()
+        return
+      }
+      if (!said) log(`windows access: waiting for ${accessLockFile(stateDir)} (fieldbook setup, update or uninstall is changing the sandbox's permissions)`)
+      said = true
+      await sleep(10)
+    }
+  }
 }
 
 /** Where the markers are, which the runner reads (its `access.dir`). */

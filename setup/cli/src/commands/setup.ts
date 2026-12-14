@@ -51,6 +51,7 @@ import {
   stopAgentIfIdle,
   supervisorAlive,
   waitForApproval,
+  windowsKoffiFolder,
   writeFileAtomic,
   writeInstall,
   writePlanCopies,
@@ -631,6 +632,8 @@ class Setup {
         dryRun: this.#options.dryRun,
         say: this.#windowsSay(),
         stopAgent: () => this.#stopAgentForAccess(),
+        lockWaitMs: this.#io.accessLockWaitMs,
+        ...(this.#io.windowsNative === undefined ? {} : { native: this.#io.windowsNative(windowsKoffiFolder(this.#paths.dshDir(pin.dsh.version))) }),
       },
       before,
     )
@@ -642,7 +645,8 @@ class Setup {
       if (ran.ok) this.#report.ok(`A command ran through the sandbox (${String(ran.ms)} ms).`)
       else this.#report.warn(`Fieldbook's sandbox is set up, but a command could not run through it: ${ran.message}`, "The agent's commands fail the same way until it can. fieldbook doctor runs it again.")
     }
-    if (finding.kind === 'works') this.#events({ type: 'sandbox', ok: true, headline: "Fieldbook's sandbox is set up" })
+    // Set up, but its permissions not given again this run: said, and not as working where those before fall short.
+    if (finding.kind === 'works') this.#events(finding.why === undefined ? { type: 'sandbox', ok: true, headline: "Fieldbook's sandbox is set up" } : { type: 'sandbox', ok: finding.accessSkipped !== 'stale', headline: `Fieldbook's sandbox is set up, but ${finding.why}`, again: true })
     return finding === before ? finding : this.#windowsSaid(before, finding)
   }
 

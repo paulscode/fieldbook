@@ -13,7 +13,7 @@
 //   5. removing the old versions once nothing uses them, and a new Node, which today only setup.sh can install.
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { agentStatus, canonicalJson, clearStoppedOnPurpose, isWindowsSandboxRecord, makeRunFolder, markStoppedOnPurpose, planStart, readInstall, stopAgent, supervisorAlive, windowsKoffiFolder, writeFileAtomic, writeInstall } from '@fieldbook/shared'
+import { agentStatus, canonicalJson, clearStoppedOnPurpose, isWindowsSandboxRecord, makeRunFolder, markStoppedOnPurpose, planStart, readInstall, stopAgentIfIdle, supervisorAlive, windowsKoffiFolder, writeFileAtomic, writeInstall } from '@fieldbook/shared'
 import type { FieldbookPaths, InstallRecord } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
@@ -21,7 +21,7 @@ import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, nodeFilesSha256, readLauncher, readOwnPin } from '../core.ts'
 import { checkDshInstall, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { checkNodeFiles, nodeDirOf } from '../node-files.ts'
-import { ACCESS_SKIPPED_BUSY, ACCESS_SKIPPED_FIX, grantWindowsReadsAgain, installRunner } from '../windows-setup.ts'
+import { ACCESS_SKIPPED_BUSY, ACCESS_SKIPPED_FIX, ACCESS_SKIPPED_LOCKED, grantWindowsReadsAgain, installRunner } from '../windows-setup.ts'
 import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
 import { processSignals } from '../signals.ts'
 import { Report, tilde } from '../report.ts'
@@ -172,9 +172,9 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
     if (install.sandbox !== null && isWindowsSandboxRecord(install.sandbox)) {
       // A supervisor that did not answer (busy giving a big folder its permissions, say) is not taken for none.
       const stopAgent = async (): Promise<'stopped' | 'busy'> => ((await stopIfIdle(paths, report)) && !(await supervisorAlive(paths).catch(() => true)) ? 'stopped' : 'busy')
-      const regranted = await grantWindowsReadsAgain(paths, env, { nodeDir: paths.nodeDir(install.node.version), dshDir: root }, { stopAgent, native: io.windowsNative?.(windowsKoffiFolder(root)) })
+      const regranted = await grantWindowsReadsAgain(paths, env, { nodeDir: paths.nodeDir(install.node.version), dshDir: root }, { stopAgent, native: io.windowsNative?.(windowsKoffiFolder(root)), lockWaitMs: io.accessLockWaitMs })
       if (regranted === 'done') report.ok("The sandbox may read DeepSeek Harness again")
-      else if (regranted === 'busy') report.warn(`${ACCESS_SKIPPED_BUSY} Until they are, the sandbox may not read the DeepSeek Harness just installed.`, ACCESS_SKIPPED_FIX)
+      else if (regranted === 'busy' || regranted === 'locked') report.warn(`${regranted === 'busy' ? ACCESS_SKIPPED_BUSY : ACCESS_SKIPPED_LOCKED} Until they are, the sandbox may not read the DeepSeek Harness just installed.`, ACCESS_SKIPPED_FIX)
       else report.warn(`The sandbox may not read the DeepSeek Harness just installed: ${regranted.failed}`, 'Run fieldbook setup again: it gives the sandbox its permissions anew.')
     }
   }
@@ -250,22 +250,21 @@ function say(report: Report, dryRun: boolean, what: string, repaired: string[]):
 }
 
 /**
- * Stop the agent where no session runs in it, leaving word that it was stopped on purpose (stopped.ts) before the stop,
- * so that no VS Code window starts it again by itself with what is being repaired; the word is taken back if the stop
- * fails.
+ * Stop the agent where no session runs in it, as its supervisor decides (stopAgentIfIdle: a turn that starts between a
+ * look and the stop keeps it running), leaving word that it was stopped on purpose (stopped.ts) before the stop, so
+ * that no VS Code window starts it again by itself with what is being repaired; the word is taken back where it was not
+ * stopped.
  * @returns whether it is stopped (or was not running).
  */
 async function stopIfIdle(paths: FieldbookPaths, report: Report): Promise<boolean> {
   const status = await agentStatus(paths).catch(() => undefined)
   if (status === undefined) return true
-  if (status.state === 'ready' && status.sessionsRunning !== 0) return false
   await makeRunFolder(paths.runDir)
   await markStoppedOnPurpose(paths, 'fieldbook update')
-  try {
-    await stopAgent(paths, { timeoutMs: 0 })
-  } catch {
+  const outcome = await stopAgentIfIdle(paths).catch((): 'busy' => 'busy')
+  if (outcome !== 'stopped') {
     await clearStoppedOnPurpose(paths)
-    return false
+    return outcome === 'not-running'
   }
   report.note('Stopped the agent. VS Code windows do not start it again by themselves: Start the agent there, or fieldbook run, starts it with the repaired files.')
   return true

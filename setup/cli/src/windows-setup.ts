@@ -21,10 +21,12 @@ import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, win32 } from 'node:path'
 import {
+  ACCESS_LOCK_FILE_NAME,
   accessRecordFile,
   currentUserSid,
   localAccountSid,
   localGroupSid,
+  LockTimeoutError,
   nativeAclBackend,
   readAccessRecord,
   reapplyAccess,
@@ -37,10 +39,11 @@ import {
   windowsKoffiFolder,
   windowsRunnerPath,
   windowsSandboxAccounts,
+  withAccessLock,
   writeAccessRecord,
   writeFileAtomic,
 } from '@fieldbook/shared'
-import type { AclBackend, CommandsNetwork, FieldbookPaths, WindowsSandboxRecord } from '@fieldbook/shared'
+import type { AccessRecord, AclBackend, CommandsNetwork, FieldbookPaths, WindowsSandboxRecord } from '@fieldbook/shared'
 import {
   elevatedExitMessage,
   elevatedLaunch,
@@ -73,6 +76,11 @@ export interface WindowsSandboxFinding {
   readonly accountsReady?: boolean
   /** What install.json records, once it works. */
   readonly record?: WindowsSandboxRecord
+  /**
+   * `works`, but step 2 gave no permission again (the agent was working, or the access lock was held): `kept` where
+   * those given before cover this run's, `stale` where they do not (`why` says so).
+   */
+  readonly accessSkipped?: 'kept' | 'stale'
   /** No setting is unusable: the sandbox gives each (the shape setup's choice of the network reads). */
   readonly unusable: Readonly<Partial<Record<CommandsNetwork, string>>>
 }
@@ -265,8 +273,26 @@ export type StopAgentFirst = () => Promise<'stopped' | 'not-running' | 'busy'>
 
 /** Said where a session runs (or the agent is there and would not stop), and the permissions were not given again. */
 export const ACCESS_SKIPPED_BUSY = "The agent is working (a session is running in it, or it did not answer), and it gives folders the sandbox's permissions too, so they were not given again now."
+/** Said where another process held the access lock for longer than setup or update waits. */
+export const ACCESS_SKIPPED_LOCKED = `Another Fieldbook process (an agent starting, or another setup, update or uninstall) held ${ACCESS_LOCK_FILE_NAME} in the state folder, so the sandbox's permissions were not given again now.`
+/** Said, after either, where the grants made before are not for this Node, DeepSeek Harness, runner and group. */
+export const ACCESS_STALE = "The grants made before are not for this DeepSeek Harness, Node or sandbox group, so the agent's commands may fail until they are given again."
+/** The finding's `why` then: the sandbox is set up, but not yet usable as it is. */
+export const ACCESS_STALE_WHY = "its permissions were not given again this run (the agent was working, or another process held their lock), and those given before are not for this DeepSeek Harness, Node or group: the agent's commands may fail until setup runs again"
+/** The finding's `why` where those given before still cover everything. */
+export const ACCESS_KEPT_WHY = 'its permissions were not given again this run (the agent was working, or another process held their lock); those given before stand'
 /** What to do then. */
 export const ACCESS_SKIPPED_FIX = 'Run fieldbook setup again once no session is running (fieldbook agent status says): it gives them then.'
+
+/**
+ * Whether the grants a record holds miss something this run would give: a read of Node, DeepSeek Harness or the runner's
+ * folder under the group's SID now, or a folder granted under another group's SID.
+ */
+export function accessStale(record: AccessRecord, groupSid: string, readFolders: readonly string[]): boolean {
+  const key = (path: string): string => path.replace(/\\+$/, '').toLowerCase()
+  const granted = new Set(record.reads.filter((entry) => entry.added.some((text) => text.endsWith(`;${groupSid})`))).map((entry) => key(entry.path)))
+  return readFolders.some((folder) => !granted.has(key(folder))) || record.projects.some((project) => project.ids.groupSid !== groupSid)
+}
 
 /** Everything step 2 needs. */
 export interface WindowsSandboxSetup extends WindowsSandboxContext {
@@ -276,6 +302,8 @@ export interface WindowsSandboxSetup extends WindowsSandboxContext {
   readonly dryRun: boolean
   /** Stop the agent before the permissions are given again (StopAgentFirst). */
   readonly stopAgent: StopAgentFirst
+  /** How long to wait for the access lock: 30 s when left out. */
+  readonly lockWaitMs?: number | undefined
   /** For tests: the SIDs and the permissions' backend (koffi's when left out). */
   readonly native?: WindowsNative
 }
@@ -414,39 +442,57 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
   if (group === undefined) return { finding: { ...none, kind: 'failed', why: `the group ${WINDOWS_SANDBOX_GROUP} is not there` }, changes }
   const home = setup.env['USERPROFILE']
   if (home === undefined || !win32.isAbsolute(home)) return { finding: { ...none, kind: 'failed', why: 'USERPROFILE does not say where your profile folder is' }, changes }
-  // Never while the agent's supervisor may be changing the same permissions, or writing the same record.
-  if ((await setup.stopAgent()) === 'busy') {
-    say.warn(ACCESS_SKIPPED_BUSY, ACCESS_SKIPPED_FIX)
-    return { finding: { ...none, kind: 'works', record: { windowsRunner: runner.path, koffi, groupSid: group } }, changes }
-  }
+  const record = { windowsRunner: runner.path, koffi, groupSid: group }
+  const readFolders = [setup.nodeDir, setup.dshDir, dirname(runner.path)]
   const recordFile = accessRecordFile(paths.stateDir)
-  const before2 = await readAccessRecord(recordFile)
-  let applied: Awaited<ReturnType<typeof reapplyAccess>>
+  // Under the access lock, from the agent's stop to the record's write: never while the agent's supervisor may be
+  // changing the same permissions, or reading or writing the same record (a supervisor that starts meanwhile waits).
+  let outcome: Awaited<ReturnType<typeof reapplyAccess>> | 'busy' | 'locked' | { readonly error: unknown }
   try {
-    applied = await reapplyAccess(native.backend(), before2, { groupSid: group, personSid, home, readFolders: [setup.nodeDir, setup.dshDir, dirname(runner.path)] })
+    outcome = await withAccessLock(paths.stateDir, async () => {
+      if ((await setup.stopAgent()) === 'busy') return 'busy'
+      let applied: Awaited<ReturnType<typeof reapplyAccess>>
+      try {
+        applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid: group, personSid, home, readFolders })
+      } catch (error) {
+        return { error }
+      }
+      await writeAccessRecord(recordFile, applied.record)
+      return applied
+    }, { waitMs: setup.lockWaitMs ?? 30_000 })
   } catch (error) {
-    return { finding: { ...none, kind: 'failed', why: `the sandbox's permissions could not be given: ${messageOf(error)}` }, changes }
+    if (!(error instanceof LockTimeoutError)) throw error
+    outcome = 'locked'
   }
-  await writeAccessRecord(recordFile, applied.record)
+  if (outcome === 'busy' || outcome === 'locked') {
+    // The grants made before stand; where they are not for this DeepSeek Harness, Node and group, commands fail
+    // until setup runs again.
+    const stale = accessStale(await readAccessRecord(recordFile), group, readFolders)
+    say.warn(outcome === 'busy' ? ACCESS_SKIPPED_BUSY : ACCESS_SKIPPED_LOCKED, ...(stale ? [ACCESS_STALE] : []), ACCESS_SKIPPED_FIX)
+    return { finding: { ...none, kind: 'works', record, why: stale ? ACCESS_STALE_WHY : ACCESS_KEPT_WHY, accessSkipped: stale ? 'stale' : 'kept' }, changes }
+  }
+  if ('error' in outcome) return { finding: { ...none, kind: 'failed', why: `the sandbox's permissions could not be given: ${messageOf(outcome.error)}` }, changes }
+  const applied = outcome
   for (const problem of applied.failed.slice(0, 10)) say.detail(`not done: ${problem}`)
   const projects = applied.record.projects.length
   if (applied.failed.length > 0) say.warn(`Some of the sandbox's permissions could not be given (${applied.failed.length}): the folders concerned wait, or refuse commands, until they can.`)
   else say.ok(`The sandbox may read Fieldbook's Node, DeepSeek Harness and its runner${projects === 0 ? '' : `, and write in the ${projects === 1 ? 'folder' : `${projects} folders`} sessions ran in`}`)
-  return { finding: { ...none, kind: 'works', record: { windowsRunner: runner.path, koffi, groupSid: group } }, changes }
+  return { finding: { ...none, kind: 'works', record }, changes }
 }
 
 /**
  * update, after it installed DeepSeek Harness again: the sandbox's permissions given again as setup gives them each run
  * (reapplyAccess: the reads of Node, DeepSeek Harness and the runner, and every recorded folder), through koffi in the
  * DeepSeek Harness just installed, once the agent is stopped (StopAgentFirst).
- * @returns `done`; `busy` where a session runs, and nothing was given; what went wrong otherwise.
+ * @returns `done`; `busy` where a session runs, and nothing was given; `locked` where another process held the access
+ * lock too long (nothing given); what went wrong otherwise.
  */
 export async function grantWindowsReadsAgain(
   paths: FieldbookPaths,
   env: NodeJS.ProcessEnv,
   { nodeDir, dshDir }: { nodeDir: string; dshDir: string },
-  { stopAgent, native: given }: { readonly stopAgent: StopAgentFirst; readonly native?: WindowsNative | undefined },
-): Promise<'done' | 'busy' | { readonly failed: string }> {
+  { stopAgent, native: given, lockWaitMs = 30_000 }: { readonly stopAgent: StopAgentFirst; readonly native?: WindowsNative | undefined; readonly lockWaitMs?: number | undefined },
+): Promise<'done' | 'busy' | 'locked' | { readonly failed: string }> {
   const home = env['USERPROFILE']
   if (home === undefined || !win32.isAbsolute(home)) return { failed: 'USERPROFILE does not say where your profile folder is' }
   try {
@@ -454,13 +500,16 @@ export async function grantWindowsReadsAgain(
     const groupSid = native.groupSid()
     if (groupSid === undefined) return { failed: `the group ${WINDOWS_SANDBOX_GROUP} is not there` }
     const personSid = native.personSid()
-    // Never while the agent's supervisor may be changing the same permissions, or writing the same record.
-    if ((await stopAgent()) === 'busy') return 'busy'
     const recordFile = accessRecordFile(paths.stateDir)
-    const applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid, personSid, home, readFolders: [nodeDir, dshDir, dirname(windowsRunnerPath(paths.dataDir))] })
-    await writeAccessRecord(recordFile, applied.record)
-    return applied.failed.length === 0 ? 'done' : { failed: applied.failed.slice(0, 3).join('; ') }
+    // Under the access lock, from the agent's stop to the record's write (as setup's step 2).
+    return await withAccessLock(paths.stateDir, async () => {
+      if ((await stopAgent()) === 'busy') return 'busy'
+      const applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid, personSid, home, readFolders: [nodeDir, dshDir, dirname(windowsRunnerPath(paths.dataDir))] })
+      await writeAccessRecord(recordFile, applied.record)
+      return applied.failed.length === 0 ? 'done' : { failed: applied.failed.slice(0, 3).join('; ') }
+    }, { waitMs: lockWaitMs })
   } catch (error) {
+    if (error instanceof LockTimeoutError) return 'locked'
     return { failed: messageOf(error) }
   }
 }
@@ -487,7 +536,7 @@ export async function personSidOf(run: RunProgram, systemRoot: string): Promise<
  * taken back, or could not even be tried (no koffi: DeepSeek Harness gone), the accounts stay, and that is a problem
  * the caller stops on; and the elevated step is always told whose they are, and leaves another person's (exit 8).
  */
-export async function removeWindowsSandbox(context: WindowsSandboxContext & { readonly dshDir: string | undefined; readonly say: WindowsSay; readonly native?: WindowsSandboxSetup['native'] }): Promise<WindowsSandboxRemoval> {
+export async function removeWindowsSandbox(context: WindowsSandboxContext & { readonly dshDir: string | undefined; readonly say: WindowsSay; readonly native?: WindowsSandboxSetup['native']; readonly lockWaitMs?: number }): Promise<WindowsSandboxRemoval> {
   const done: string[] = []
   const problems: string[] = []
   const { paths } = context
@@ -500,12 +549,18 @@ export async function removeWindowsSandbox(context: WindowsSandboxContext & { re
     else {
       try {
         native = context.native ?? nativeOf(windowsKoffiFolder(context.dshDir))
-        const removed = await removeAllAccess(native.backend(), record, { owners: native.accountSids() })
-        await writeAccessRecord(recordFile, removed.record)
+        const calls = native
+        // Under the access lock, the record read again inside it: never beside a supervisor reading or writing it.
+        const removed = await withAccessLock(paths.stateDir, async () => {
+          const result = await removeAllAccess(calls.backend(), await readAccessRecord(recordFile), { owners: calls.accountSids() })
+          await writeAccessRecord(recordFile, result.record)
+          return result
+        }, { waitMs: context.lockWaitMs ?? 30_000 })
         if (removed.failed.length === 0) done.push(`Took back the sandbox's permissions on ${record.projects.length === 1 ? 'one folder' : `${record.projects.length} folders`} and on Fieldbook's own`)
         else problems.push(`some of the sandbox's permissions could not be taken back (${removed.failed.slice(0, 3).join('; ')})`)
       } catch (error) {
-        problems.push(`Windows' calls (koffi) could not be made, so the sandbox's permissions on your folders were not taken back: ${messageOf(error)}`)
+        if (error instanceof LockTimeoutError) problems.push(`the sandbox's permissions on your folders were not taken back: ${error.message}`)
+        else problems.push(`Windows' calls (koffi) could not be made, so the sandbox's permissions on your folders were not taken back: ${messageOf(error)}`)
       }
     }
   }

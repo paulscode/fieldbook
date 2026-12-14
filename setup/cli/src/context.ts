@@ -82,6 +82,8 @@ export interface Io {
   readonly windowsRunnerCheck?: (options: Omit<WindowsRunnerOptions, 'network'>) => Promise<RunnerCheck>
   /** On Windows, the calls through koffi (in the DeepSeek Harness at `koffi`) that update gives permissions with: koffi's when left out. */
   readonly windowsNative?: (koffi: string) => WindowsNative
+  /** On Windows, how long setup and update wait for the access lock (withAccessLock): 30 s when left out (tests give less). */
+  readonly accessLockWaitMs?: number
 }
 
 /**
