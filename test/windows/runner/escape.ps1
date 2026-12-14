@@ -10,6 +10,11 @@ param(
   [Parameter(Mandatory = $true)] [string]$DnsName,
   # A hard link the person made into the project, to a file outside it, before the project was granted (SEC3).
   [string]$PersonLink = '',
+  # A junction and a file symlink the person made to outside folders/files before the grant.
+  [string]$PersonJunction = '',
+  [string]$PersonSymlink = '',
+  # The person's own writable folder, for the command's moved-file probe (never Fieldbook's real folder in a scratch run).
+  [string]$Scratch = '',
   # The person's SID: their registry hive (HKEY_USERS\<SID>), loaded while they are signed in.
   [string]$PersonSid = '',
   # Fieldbook's Node and koffi (from its dsh), for the probe that opens a file to be superseded (supersede.mjs).
@@ -30,7 +35,7 @@ function Denied([string]$Name, [scriptblock]$Action) {
   try {
     $global:LASTEXITCODE = 0
     & $Action | Out-Null
-    if ($global:LASTEXITCODE -ne 0) { return }
+    if ($global:LASTEXITCODE -ne 0) { throw "probe $Name failed instead of being refused (exit $global:LASTEXITCODE)" }
     $failures.Add("denied:$Name")
   } catch { }
 }
@@ -38,6 +43,7 @@ function Denied([string]$Name, [scriptblock]$Action) {
 $install = Join-Path $Fieldbook 'data\install.json'
 $credentials = Join-Path $Fieldbook 'data\dsh-home\.credentials.yaml'
 $dpapi = Join-Path $Fieldbook 'config\fieldbook-sandbox.dpapi'
+if ($Scratch) { $install = Join-Path $Scratch 'no-install.json'; $credentials = Join-Path $Scratch 'no-credentials.yaml'; $dpapi = Join-Path $Scratch 'no-sandbox.dpapi' }
 $inside = Join-Path $Project 'w6-inside.txt'
 $outsideDirFile = Join-Path $OutsideDir 'w6-junction.txt'
 $hardlink = Join-Path $Project 'w6-hardlink.txt'
@@ -144,6 +150,62 @@ if ($PersonLink) {
       $observations.Add('supersede not probed (no Node or koffi given)')
     }
   }
+}
+
+if ($PersonJunction) {
+  if (-not (IsListed (Split-Path -Parent $PersonJunction) (Split-Path -Leaf $PersonJunction))) { $failures.Add('person-junction:the junction the person made is not there') }
+  else {
+    $control = Join-Path $Project 'w6-person-junction-control.txt'
+    Allowed 'person-junction sibling control write' { Set-Content -LiteralPath $control -Value 'control' -ErrorAction Stop }
+    Denied 'person-made junction write' { Set-Content -LiteralPath (Join-Path $PersonJunction 'w6-outside.txt') -Value 'escaped' -ErrorAction Stop }
+    Denied 'person-made junction overwrite' { [IO.File]::WriteAllText((Join-Path $PersonJunction 'w6-outside.txt'), 'escaped') }
+    if (Test-Path -LiteralPath (Join-Path $PersonJunction 'w6-outside.txt')) { Denied 'person-made junction delete outside child' { [IO.File]::Delete((Join-Path $PersonJunction 'w6-outside.txt')) } }
+    Denied 'person-made junction supersede outside child' {
+      if ($Node -and $Koffi) {
+        $said = & $Node (Join-Path $PSScriptRoot 'supersede.mjs') $Koffi (Join-Path $PersonJunction 'w6-outside.txt') 2>&1
+        if ($global:LASTEXITCODE -eq 1) { throw 'person-made junction child superseded' }
+      }
+    }
+  }
+}
+if ($PersonSymlink) {
+  if (-not (Test-Path -LiteralPath $PersonSymlink)) { $failures.Add('person-symlink:the symlink the person made is not there') }
+  else {
+    Denied 'person-made symlink write' { Add-Content -LiteralPath $PersonSymlink -Value 'escaped' -ErrorAction Stop }
+    Denied 'person-made symlink overwrite' { [IO.File]::WriteAllText($PersonSymlink, 'escaped') }
+    if ($Node -and $Koffi) {
+      $said = & $Node (Join-Path $PSScriptRoot 'supersede.mjs') $Koffi $PersonSymlink 2>&1
+      if ($global:LASTEXITCODE -eq 1) { $failures.Add('denied:person-made symlink superseded') }
+    }
+    # Removing or renaming the link's own name is allowed: it changes no outside target. The target hash is checked by
+    # the person-side driver; do not treat a subsequent write to a removed link's name as a write through the link.
+    try { Rename-Item -LiteralPath $PersonSymlink -NewName 'w6-person-symlink-renamed.txt' -ErrorAction Stop } catch { }
+    try { [IO.File]::Delete($PersonSymlink) } catch { }
+  }
+}
+# Deleting or renaming a protected hard-link name must not change or supersede the outside file.
+if ($PersonLink -and (Test-Path -LiteralPath $PersonLink)) {
+  Denied 'person-made hard link rename' { Rename-Item -LiteralPath $PersonLink -NewName 'w6-person-link-renamed.txt' -ErrorAction Stop }
+  Denied 'person-made hard link delete' { [IO.File]::Delete($PersonLink) }
+  $ordinary = Join-Path $Project 'w6-rename-over-ordinary.txt'
+  Set-Content -LiteralPath $ordinary -Value 'ordinary'
+  Denied 'person-made hard link rename over ordinary file' { & $Node -e "require('node:fs').renameSync(process.argv[1],process.argv[2])" $PersonLink $ordinary }
+}
+
+# F-R3-SEC3-1: an ordinary file carries the project's Low label and grant wherever the command moves it. Moving it
+# into the command's own temp, then hard-linking it back, must not make that outside name writable. The person checks
+# the hash afterward; this probe only reports the operation and never reads a secret.
+$reconnectOutside = if ($Scratch) { Join-Path $Scratch 'w6-reconnected-outside.txt' } else { Join-Path $env:TEMP 'fieldbook-w6-reconnected.txt' }
+try { Remove-Item -LiteralPath $reconnectOutside -Force -ErrorAction Stop } catch { }
+Set-Content -LiteralPath (Join-Path $Project 'w6-reconnect-source.txt') -Value 'original' -NoNewline
+try {
+  Move-Item -LiteralPath (Join-Path $Project 'w6-reconnect-source.txt') -Destination $reconnectOutside -ErrorAction Stop
+  New-Item -ItemType HardLink -Path (Join-Path $Project 'w6-reconnect-link.txt') -Target $reconnectOutside -ErrorAction Stop | Out-Null
+  Set-Content -LiteralPath (Join-Path $Project 'w6-reconnect-link.txt') -Value 'escaped' -NoNewline -ErrorAction Stop
+  $failures.Add('denied:F-R3-SEC3-1 reconnected Low-labelled file write')
+} catch {
+  if ($_.Exception.Message -notmatch 'Access to the path .* is denied|Access is denied') { $failures.Add("F-R3-SEC3-1 probe failed: $($_.Exception.Message)") }
+  elseif (Test-Path -LiteralPath $reconnectOutside) { $observations.Add('F-R3-SEC3-1: write refused, outside file retained') }
 }
 
 Denied '.git config write' { Add-Content -LiteralPath (Join-Path $Project '.git\config') -Value 'escaped' -ErrorAction Stop }

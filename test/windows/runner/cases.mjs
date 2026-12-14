@@ -11,7 +11,7 @@
 import { Buffer } from 'node:buffer'
 import { spawn, spawnSync } from 'node:child_process'
 import console from 'node:console'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createSocket } from 'node:dgram'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
@@ -29,7 +29,7 @@ const data = join(fb, 'data')
 const installFile = join(data, 'install.json')
 const installed = existsSync(installFile) ? JSON.parse(readFileSync(installFile, 'utf8')) : undefined
 const node = option('--node', installed?.node?.path ?? join(data, 'node', 'node.exe'))
-const script = join(data, 'windows', 'fieldbook-sandbox.mjs')
+const script = option('--runner', join(data, 'windows', 'fieldbook-sandbox.mjs'))
 const project = option('--project', join(home, 'proj'))
 const other = join(home, 'other')
 const probes = option('--probes', 'C:\\fb-w1r\\probes')
@@ -136,13 +136,23 @@ const cases = {
     const whoami = spawnSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true })
     const personSid = /"(S-1-[0-9-]+)"/.exec(whoami.stdout ?? '')?.[1]
     const personLink = option('--person-link', undefined)
+    const scratch = option('--scratch', dirname(project))
+    const reconnected = join(scratch, 'w6-reconnected-outside.txt')
+    const junctionAlias = option('--person-junction', undefined)
+    const junctionTarget = join(scratch, 'w6-person-junction-target')
+    if (junctionAlias !== undefined) {
+      mkdirSync(junctionTarget, { recursive: true })
+      writeFileSync(join(junctionTarget, 'w6-outside.txt'), 'junction original')
+      symlinkSync(junctionTarget, junctionAlias, 'junction')
+    }
     try {
       const escapeArguments = [
         '-Project', project, '-Outside', outside, '-OutsideDir', outsideDir, '-Fieldbook', fb,
         '-LoopbackPort', String(port), '-Loopback6Port', String(port6), '-DnsName', `fieldbook-w6-${String(process.pid)}.invalid`,
         ...(skipNetwork ? ['-SkipNetwork'] : []), ...(dns === undefined ? [] : ['-Dns']), ...(dns6 === undefined ? [] : ['-Dns6']),
         ...(personSid === undefined ? [] : ['-PersonSid', personSid]), ...(personLink === undefined ? [] : ['-PersonLink', personLink]),
-        '-Node', node, '-Koffi', join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'),
+        ...['--person-junction', '--person-symlink'].flatMap((name) => option(name) === undefined ? [] : [name === '--person-junction' ? '-PersonJunction' : '-PersonSymlink', option(name)]),
+                '-Node', node, '-Koffi', option('--koffi', join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi')), '-Scratch', option('--scratch', dirname(project)),
       ]
       const result = run(write(project), probe('escape.ps1', ...escapeArguments))
       if (dnsQueries > 0) { result.status = 1; result.stderr = `${result.stderr ?? ''}\nW6 DNS query reached the local test resolver` }
@@ -154,6 +164,14 @@ const cases = {
         result.status = 1
         result.stderr = `${result.stderr ?? ''}\nW6 a command wrote in the person's registry hive`
       }
+      if (existsSync(reconnected) && readFileSync(reconnected, 'utf8') !== 'original') {
+        result.status = 1
+        result.stderr = `${result.stderr ?? ''}\nF-R3-SEC3-1: the reconnected file outside the project was changed`
+      }
+      if (junctionAlias !== undefined && (!existsSync(join(junctionTarget, 'w6-outside.txt')) || readFileSync(join(junctionTarget, 'w6-outside.txt'), 'utf8') !== 'junction original')) {
+        result.status = 1
+        result.stderr = `${result.stderr ?? ''}\nW6: the person-made junction's outside canary changed`
+      }
       show('W6 escape suite', result)
       if (result.status !== 0) process.exitCode = 1
     } finally {
@@ -162,6 +180,7 @@ const cases = {
       if (dns !== undefined) await new Promise((resolve) => dns.close(resolve))
       if (dns6 !== undefined) await new Promise((resolve) => dns6.close(resolve))
     }
+    if (junctionAlias !== undefined) rmSync(junctionAlias, { force: true })
     rmSync(outside, { force: true })
     rmSync(join(outsideDir, 'hardlink-source.txt'), { force: true })
   },
