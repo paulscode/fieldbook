@@ -154,9 +154,12 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
       const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), socketsFile, linkedFile, network })
       // Tried twice before it counts: a socket the script saw can go before bwrap mounts over it (a program that
       // ended meanwhile), and bwrap then fails on its path, which says nothing of the setting.
-      let tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', 'true'])
-      if (tried.status !== 0) tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', 'true'])
+      // The command tries to append to the hard-linked file, which the plan keeps read-only, and says so where it could.
+      const probe = ['/bin/sh', '-c', `if { : >> "$1"; } 2>/dev/null; then echo ${WROTE_LINKED}; fi`, 'fieldbook-check', join(real, 'linked')]
+      let tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', ...probe])
+      if (tried.status !== 0) tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', ...probe])
       if (tried.status !== 0 && !vanishedSocket(tried.stderr, listed, homeOf(env))) unusable[network] = firstLine(tried.stderr) || `it ended with exit code ${tried.status ?? 'none'}`
+      else if (tried.stdout.includes(WROTE_LINKED)) unusable[network] = 'a command in the sandbox could change a file that is also somewhere else (a hard link): the read-only mount did not hold'
     }
     const kind = Object.keys(unusable).length === SETTINGS.length ? 'script' : 'works'
     return { kind, bwrap, version, extraSockets: sockets.sockets, socketsComplete: sockets.complete, socketsStopped: sockets.stopped, unusable, detail: undefined }
@@ -165,6 +168,9 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
     if (listFolder !== undefined) rmSync(listFolder, { recursive: true, force: true })
   }
 }
+
+/** What the try's command prints where it could append to the hard-linked file the plan keeps read-only. */
+const WROTE_LINKED = 'fieldbook-wrote-linked'
 
 /** What the try of the proxy's way through the sandbox hears back, through the forwarder and a socket of its own. */
 const PROXY_TRY_WORD = 'fieldbook-proxy-ok'

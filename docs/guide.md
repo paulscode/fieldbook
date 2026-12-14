@@ -502,21 +502,27 @@ began it: unprompted activity is never silent.
 The agent runs commands (tests, builds, `git status`) in a sandbox, where the sandbox can start (doctor and the
 Privacy panel say whether it does). In the sandbox, commands:
 
-- can write only in the session's folder. Files in the folder that are **hard links** (the same file is also
-  somewhere else, as pnpm links `node_modules` into its store, which every other project on the computer uses) would
-  be changed everywhere they are by a command that changed them, so Fieldbook keeps commands from changing, moving or
-  removing them: they can still read them, so removing or reinstalling `node_modules` is a command to run outside the
-  sandbox, or set `package-import-method=copy` in the project's `.npmrc` and install again (packages are then copies,
-  which commands may change). On Windows, Fieldbook puts them back as they were when you forget the folder. On Linux
-  and macOS, Fieldbook looks the folder through when a session starts there and before each tool call where it has not
-  yet; until it has, commands can only read the folder, and say so. Where many such files are in one folder that holds
-  nothing else of yours (pnpm's `node_modules/.pnpm/<package>`, or `node_modules/.pnpm` itself in a big project),
-  that folder is kept read-only whole; and where the folder cannot be looked through whole (a folder in it you cannot
-  read, or more than two million files), or has such files in too many places, commands can only read it. Fieldbook looks
-  again before a tool call when something is new at the top of the folder or in a folder on the way to those files
-  (such as an install that ran outside the sandbox), and every ten minutes; a hard link made deeper while a session
-  runs (an install in a terminal, in a workspace's package) is kept read-only from that next look, not before. Doctor says which folders have them, and what is kept read-only. Commands
-  are also told to have pnpm copy or clone packages rather than link them;
+- can write only in the session's folder. Files in the folder that are **hard links** to files outside it (the same
+  file is also somewhere else, as pnpm links `node_modules` into its store, which every other project on the computer
+  uses) would be changed everywhere they are by a command that changed them, so Fieldbook keeps commands from changing,
+  moving or removing them: they can still read them, so removing or reinstalling `node_modules` is a command to run
+  outside the sandbox. To have pnpm copy packages instead (which commands may then change), set
+  `packageImportMethod: copy` in the project's `pnpm-workspace.yaml` and install again (pnpm 10 and later; pnpm 12 no
+  longer reads `package-import-method` from `.npmrc`). Files whose every name is in the folder (cargo's `target`,
+  ccache, `cp -al`) are the project's own and stay writable. On Windows, Fieldbook puts them back as they were when you
+  forget the folder. On Linux and macOS, Fieldbook looks the folder through when a session starts there and before
+  each tool call where it has not yet; until it has, commands can only read the folder, and say so. Where many such
+  files are in one folder that holds nothing else of yours (pnpm's `node_modules/.pnpm/<package>`, or
+  `node_modules/.pnpm` itself in a big project), that folder is kept read-only whole; and where the folder cannot be
+  looked through whole (a folder in it you cannot read, a name that is not valid UTF-8, or more than two million
+  files), or has such files in too many places, commands can only read it. Before each tool call Fieldbook also looks
+  at what is new at the top of the folder and in the folders on the way to those files; where that could be a hard
+  link (an install that ran outside the sandbox), commands can only read the folder until a new look ends. A hard
+  link made deeper while a session runs (an install in a terminal, in a workspace's package) is kept read-only from
+  Fieldbook's next look (within ten minutes, or the next session), not before. Doctor says which folders have them,
+  and what is kept read-only. Commands are also told to have pnpm and uv copy or clone packages rather than link them
+  (`npm_config_package_import_method` and `pnpm_config_package_import_method` set to `clone-or-copy`,
+  `UV_LINK_MODE=copy`);
 - cannot see Fieldbook's own files (the token among them) or your desktop session (the screen, keyboard and clipboard
   of the session you are logged in to);
 - see the project's `.git` and editor settings as read-only;

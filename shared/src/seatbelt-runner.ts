@@ -62,7 +62,7 @@ import { posix } from 'node:path'
 import type { CommandsNetwork } from './config.ts'
 import type { FieldbookPaths } from './paths.ts'
 import { realFolder } from './own-folders.ts'
-import { isInside, NOT_LOOKED_WHY, PACKAGE_IMPORT_METHOD } from './sandbox-runner.ts'
+import { isInside, NOT_LOOKED_WHY, PACKAGE_COPY_UNSET, PACKAGE_COPY_VARIABLES } from './sandbox-runner.ts'
 import { shellQuote } from './shell.ts'
 
 /** What the script needs to know. Every path is absolute and is written into the script as it is. */
@@ -520,10 +520,10 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
     "trap 'exit 129' HUP",
     "trap 'exit 130' INT",
     "trap 'exit 143' TERM",
-    `unset ${UNSET_VARIABLES.join(' ')} ${PACKAGE_IMPORT_METHOD[0].toUpperCase()}`,
-    '# pnpm clones or copies packages into node_modules, never hard-links them to its store.',
-    `${PACKAGE_IMPORT_METHOD[0]}=${PACKAGE_IMPORT_METHOD[1]}`,
-    `export ${PACKAGE_IMPORT_METHOD[0]}`,
+    `unset ${[...UNSET_VARIABLES, ...PACKAGE_COPY_UNSET].join(' ')}`,
+    '# pnpm and uv clone or copy packages into the project, never hard-link them to their stores.',
+    ...PACKAGE_COPY_VARIABLES.map(([name, value]) => `${name}=${value}`),
+    `export ${PACKAGE_COPY_VARIABLES.map(([name]) => name).join(' ')}`,
     'TMPDIR=$t',
     'PATH=$b${PATH:+:$PATH}',
     'export TMPDIR PATH',

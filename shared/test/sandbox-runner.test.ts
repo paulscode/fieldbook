@@ -183,7 +183,10 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
   // With /run empty, the folders NixOS and Guix System keep their programs in, again, where they exist.
   const SYSTEM_PROGRAMS = ['/run/current-system', '/run/wrappers', '/run/setuid-programs', '/run/opengl-driver'].flatMap((folder) => ['--ro-bind-try', folder, folder])
   // pnpm told to clone or copy packages, never to hard-link them to its store (the other case of the name taken away).
-  const PNPM = ['--unsetenv', 'NPM_CONFIG_PACKAGE_IMPORT_METHOD', '--setenv', 'npm_config_package_import_method', 'clone-or-copy']
+  const PNPM = [
+    ...['NPM_CONFIG_PACKAGE_IMPORT_METHOD', 'PNPM_CONFIG_PACKAGE_IMPORT_METHOD'].flatMap((name) => ['--unsetenv', name]),
+    ...['--setenv', 'npm_config_package_import_method', 'clone-or-copy', '--setenv', 'pnpm_config_package_import_method', 'clone-or-copy', '--setenv', 'UV_LINK_MODE', 'copy'],
+  ]
   const ASK = [...UNSET, '--new-session', '--unshare-ipc', '--tmpfs', '/tmp', '--tmpfs', '/run', ...PNPM, ...SYSTEM_PROGRAMS, '--unshare-net']
   // With "allow", what name lookups take in /run, and the file /etc/resolv.conf leads to on this computer when that is there.
   const resolvConf = existsSync('/etc/resolv.conf') ? realpathSync('/etc/resolv.conf') : ''

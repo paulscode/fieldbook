@@ -389,11 +389,20 @@ export function socketFoldersToHide(sockets: readonly string[]): string[] {
 const SCRIPT_NAME = 'fieldbook-sandbox'
 
 /**
- * What every command's environment says of how pnpm puts packages into node_modules: cloned where the file system can,
- * copied otherwise, never hard-linked to its store (pnpm reads `npm_config_*` variables, in any case: the other case is
- * taken away). Measured with pnpm 10.30: the default links on ext4; with this, the files have one name.
+ * What every command's environment says of how package managers put packages into a project: cloned where the file
+ * system can, copied otherwise, never hard-linked to their stores. pnpm 10 reads `npm_config_*` (measured with 10.28 and
+ * 10.30: the default links on ext4; with it, the files have one name) and ignores `pnpm_config_*`; pnpm 12 reads
+ * `pnpm_config_*` and ignores `npm_config_*` (measured with 12.29): both are set, and the upper-case forms, which pnpm
+ * also reads, taken away. uv links from its cache by default on Linux: UV_LINK_MODE=copy.
  */
-export const PACKAGE_IMPORT_METHOD: readonly [string, string] = ['npm_config_package_import_method', 'clone-or-copy']
+export const PACKAGE_COPY_VARIABLES: readonly (readonly [string, string])[] = [
+  ['npm_config_package_import_method', 'clone-or-copy'],
+  ['pnpm_config_package_import_method', 'clone-or-copy'],
+  ['UV_LINK_MODE', 'copy'],
+]
+
+/** The upper-case forms of pnpm's two, which pnpm also reads, taken away from commands. */
+export const PACKAGE_COPY_UNSET: readonly string[] = ['NPM_CONFIG_PACKAGE_IMPORT_METHOD', 'PNPM_CONFIG_PACKAGE_IMPORT_METHOD']
 
 /** Why a command can only read a folder the supervisor has no plan for (linked-protection.ts). */
 export const NOT_LOOKED_WHY = "Fieldbook has not yet looked through it for files that are also somewhere else (hard links, such as pnpm's node_modules), which it keeps commands from changing: it does before the next tool call"
@@ -598,10 +607,8 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '--new-session',
     '--unshare-ipc',
     ...emptied.flatMap((folder) => ['--tmpfs', folder]),
-    '--unsetenv',
-    PACKAGE_IMPORT_METHOD[0].toUpperCase(),
-    '--setenv',
-    ...PACKAGE_IMPORT_METHOD,
+    ...PACKAGE_COPY_UNSET.flatMap((name) => ['--unsetenv', name]),
+    ...PACKAGE_COPY_VARIABLES.flatMap(([name, value]) => ['--setenv', name, value]),
     ...again(SYSTEM_PROGRAM_FOLDERS),
     ...(network === 'allow' ? again(NAME_LOOKUP) : ['--unshare-net']),
   ]

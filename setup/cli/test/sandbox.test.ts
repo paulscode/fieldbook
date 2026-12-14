@@ -122,6 +122,16 @@ describe('checkSandbox', () => {
     expect(sandboxRecordOf(found, 'x')).toEqual({ sandbox: { bwrap, extraSockets: found.extraSockets, unusable: found.unusable }, sandboxProblem: undefined })
   })
 
+  it('records a setting where a command could append to the hard-linked file the plan keeps read-only', async () => {
+    mkdirSync(join(root, 'home'))
+    // A stand-in that runs the command with no mounts at all: the file the try's plan names stays writable.
+    const bwrap = fakeBwrap('while [ "$1" != -- ]; do shift; done\nshift\nexec "$@"')
+    const found = await checkSandbox({ paths: paths(), env: env(), bwrap, socketTimeMs: 2000 })
+    const wrote = 'a command in the sandbox could change a file that is also somewhere else (a hard link): the read-only mount did not hold'
+    expect(found.unusable).toMatchObject({ ask: wrote, allow: wrote })
+    expect(found.kind).toBe('script')
+  })
+
   it('tries the script with many sockets found, as the agent runs it: the list in a file, not written into the script', async () => {
     mkdirSync(join(root, 'home'))
     // 1,500 sockets in a folder of their own, each in a folder below it: written into the script, they made it, one

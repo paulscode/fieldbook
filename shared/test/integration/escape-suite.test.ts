@@ -181,6 +181,14 @@ function suite(kind: 'linux' | 'macos', skip: string | undefined): void {
         writeFileSync(join(harness.project, 'other.js'), 'other\n')
         expectRefused(harness.command(commandProbe('rename', [join(harness.project, 'other.js'), link])), 'a rename over it')
         expect(readFileSync(store, 'utf8')).toBe('store\n')
+        // Nor through another case of its path, where the file system finds it so (APFS, as macOS formats it).
+        if (kind === 'macos') {
+          const otherCase = join(harness.project, 'NODE_MODULES', '.PNPM', 'PKG@1.0.0', 'NODE_MODULES', 'PKG', 'INDEX.JS')
+          expect(existsSync(otherCase), 'APFS finds the other case').toBe(true)
+          expectRefused(harness.command(commandProbe('append', [otherCase])), 'a write through another case of its path')
+          expectRefused(harness.command(commandProbe('rename', [join(harness.project, 'NODE_MODULES', '.PNPM'), join(harness.project, 'node_modules', 'moved')])), 'a rename of its folder through another case')
+          expect(readFileSync(store, 'utf8')).toBe('store\n')
+        }
         // Nor through a second hard link made in the sandbox.
         expectRefused(harness.command(commandProbe('hardlink', [link, join(harness.project, 'second.js')])), 'a second hard link')
         expect(readFileSync(store, 'utf8')).toBe('store\n')
@@ -273,13 +281,14 @@ describe.skipIf(pnpm === undefined || process.platform === 'win32')('pnpm on thi
         const project = join(root, name)
         mkdirSync(project)
         writeFileSync(join(project, 'package.json'), '{"name":"p","version":"1.0.0","dependencies":{"dep":"file:../dep.tgz"}}')
-        const run = spawnSync(pnpm as string, ['install', '--offline', '--store-dir', join(root, 'store')], { cwd: project, encoding: 'utf8', timeout: 120_000, env: { ...process.env, NPM_CONFIG_PACKAGE_IMPORT_METHOD: '', npm_config_package_import_method: '', ...env } })
+        const run = spawnSync(pnpm as string, ['install', '--offline', '--store-dir', join(root, 'store')], { cwd: project, encoding: 'utf8', timeout: 120_000, env: { ...process.env, NPM_CONFIG_PACKAGE_IMPORT_METHOD: '', npm_config_package_import_method: '', PNPM_CONFIG_PACKAGE_IMPORT_METHOD: '', pnpm_config_package_import_method: '', ...env } })
         expect(run.status, `${run.stdout} ${run.stderr}`).toBe(0)
         const found = findLinkedFilesSync(join(project, 'node_modules', '.pnpm'))
         return found
       }
       const byDefault = linksWith('default', {})
-      const told = linksWith('told', { npm_config_package_import_method: 'clone-or-copy' })
+      // As every sandboxed command is told (sandbox-runner.ts PACKAGE_COPY_VARIABLES): pnpm 10 reads the one, 12 the other.
+      const told = linksWith('told', { npm_config_package_import_method: 'clone-or-copy', pnpm_config_package_import_method: 'clone-or-copy' })
       console.log(`pnpm on ${process.platform}: ${String(byDefault)} hard-linked file(s) in node_modules/.pnpm by default, ${String(told)} with clone-or-copy`)
       expect(told).toBe(0)
     } finally {

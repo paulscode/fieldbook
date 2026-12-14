@@ -51,7 +51,7 @@ import { writeFileAtomic } from '../atomic.ts'
 import { readCookieSecret, removeCookieSecret } from '../credentials.ts'
 import { listJobs, listSessions, setSubagentLimit } from '../gateway/api.ts'
 import { GatewayClient } from '../gateway/client.ts'
-import { LINKED_WAIT_MS, LinkedProtection, linkedFilesFileOf } from '../linked-protection.ts'
+import { forgetLinkedPlans, LinkedProtection, LinkedSessions, linkedFilesFileOf, linkedSessionFolderHandler } from '../linked-protection.ts'
 import { isOwnRunDir } from '../paths.ts'
 import type { FieldbookPaths, PathEnvironment } from '../paths.ts'
 import { SESSION_FOLDER_REQUEST, sessionFolderHandler } from '../session-folder.ts'
@@ -324,6 +324,8 @@ class Supervisor {
    * script reads, to keep them read-only to commands (linked-protection.ts).
    */
   readonly #linked: LinkedProtection
+  /** How the sessions in each folder began: one in Full access only is not looked through (it has no sandbox). */
+  readonly #linkedSessions = new LinkedSessions()
   /** Undo's snapshots of each session's folder, taken as its turns begin and end (PLAN §4.6). */
   readonly #checkpoints: AgentCheckpoints
   /** The network proxy for the commands, with "Ask per site" and "Every site"; kept from one start of dsh to the next. */
@@ -358,6 +360,7 @@ class Supervisor {
           // Windows keeps commands from hard-linked files in its grant (acl.ts); on Linux and macOS, the sandbox script
           // does, from the plan made here: looked through afresh as each session starts, and before each tool call
           // where it was not, or what it found has moved.
+          this.#linkedSessions.started(cwd, how.fullAccess)
           if (!how.fullAccess && process.platform !== 'win32') void this.#linked.ensure(cwd, 0, { fresh: true })
         },
         stopped: (cwd, sessionId) => void this.#windowsAccess?.stopped(cwd, sessionId),
@@ -417,7 +420,7 @@ class Supervisor {
     await clearStoppedOnPurpose(this.#options.paths).catch(() => undefined)
     // No plan of hard-linked files from an earlier supervisor is trusted: until each folder is looked through again,
     // commands can only read it (linked-protection.ts).
-    if (process.platform !== 'win32') await this.#forgetLinkedPlans()
+    if (process.platform !== 'win32') await forgetLinkedPlans(this.#linked, linkedFilesFileOf(this.#options.paths), (line) => this.#log.note(line))
 
     const onSignal = (): void => this.#stop('signal')
     const signals: NodeJS.Signals[] = this.#options.handleSignals === true ? ['SIGTERM', 'SIGINT', 'SIGHUP'] : []
@@ -776,31 +779,6 @@ class Supervisor {
   /** Every warning the last checks that passed found. */
   get #allWarnings(): readonly CheckFinding[] {
     return [...this.#warnings.home, ...this.#warnings.running, ...this.#warnings.nestedGit, ...this.#warnings.windowsAccess, ...this.#warnings.network, ...this.#warnings.linkedFiles]
-  }
-
-  /** Every plan of hard-linked files forgotten (the file emptied, or removed where it cannot be written). */
-  async #forgetLinkedPlans(): Promise<void> {
-    try {
-      await this.#linked.reset()
-    } catch (error) {
-      this.#log.note(`hard links: could not empty the plan of hard-linked files: ${messageOf(error)}`)
-      await rm(linkedFilesFileOf(this.#options.paths), { force: true }).catch((removal: unknown) => this.#log.note(`hard links: could not remove it either: ${messageOf(removal)}`))
-    }
-  }
-
-  /**
-   * The session-folder rule's answer to the guard (session-folder.ts), given once the folder's hard-linked files are
-   * looked through where they must be first (Linux and macOS: a folder not looked through yet, or whose protected files
-   * moved), for up to LINKED_WAIT_MS: so that the tool call's commands find the plan.
-   */
-  #sessionFolderHandler(): ControlHandler {
-    const rule = sessionFolderHandler(this.#options.paths, (this.#options.env ?? process.env) as PathEnvironment)
-    return async (request) => {
-      const answer = await rule(request)
-      const folder = request['folder']
-      if (process.platform !== 'win32' && answer['allowed'] === true && typeof folder === 'string') await this.#linked.ensure(folder, LINKED_WAIT_MS)
-      return answer
-    }
   }
 
   /**
@@ -1202,7 +1180,8 @@ class Supervisor {
       stop: async (request) => this.#stopRequest(request),
       'subagent-limit': async (request) => this.#subagentLimitRequest(request),
       // The guard plugin asks before each tool call, in every session, however it was made (session-folder.ts).
-      [SESSION_FOLDER_REQUEST]: this.#sessionFolderHandler(),
+      // And, on Linux and macOS, waits for a look through the folder for hard-linked files where one must come first.
+      [SESSION_FOLDER_REQUEST]: linkedSessionFolderHandler(sessionFolderHandler(this.#options.paths, (this.#options.env ?? process.env) as PathEnvironment), this.#linked, { sessions: this.#linkedSessions }),
       ...this.#checkpoints.handlers(),
       // A window deletes sessions with this request: their network answers go with their checkpoints.
       'checkpoint-forget': async (request) => {

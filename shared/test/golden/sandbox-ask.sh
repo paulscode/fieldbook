@@ -97,7 +97,7 @@ real() {
   r=$(cd -P -- "${1%/*}/" 2>/dev/null && pwd -P) || return 1
   r=${r%/}/${1##*/}
 }
-set -- "$@" --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY --unsetenv GPG_AGENT_INFO --unsetenv NODE_EXTRA_CA_CERTS --new-session --unshare-ipc --tmpfs /tmp --tmpfs /run --unsetenv NPM_CONFIG_PACKAGE_IMPORT_METHOD --setenv npm_config_package_import_method clone-or-copy --ro-bind-try /run/current-system /run/current-system --ro-bind-try /run/wrappers /run/wrappers --ro-bind-try /run/setuid-programs /run/setuid-programs --ro-bind-try /run/opengl-driver /run/opengl-driver --unshare-net
+set -- "$@" --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY --unsetenv GPG_AGENT_INFO --unsetenv NODE_EXTRA_CA_CERTS --new-session --unshare-ipc --tmpfs /tmp --tmpfs /run --unsetenv NPM_CONFIG_PACKAGE_IMPORT_METHOD --unsetenv PNPM_CONFIG_PACKAGE_IMPORT_METHOD --setenv npm_config_package_import_method clone-or-copy --setenv pnpm_config_package_import_method clone-or-copy --setenv UV_LINK_MODE copy --ro-bind-try /run/current-system /run/current-system --ro-bind-try /run/wrappers /run/wrappers --ro-bind-try /run/setuid-programs /run/setuid-programs --ro-bind-try /run/opengl-driver /run/opengl-driver --unshare-net
 # eval reads only "$@" and ${<number>}, never a path itself, so no path can become part of a command.
 for p in $again; do
   eval "set -- \"\$@\" \"\${$((m + p))}\" \"\${$((m + p + 1))}\" \"\${$((m + p + 2))}\""

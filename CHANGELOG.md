@@ -45,4 +45,4 @@ preview, with DeepSeek Harness 0.2.2-rc.5 on Node 24.22.3. The setup bundle for 
   read-only to commands on every system, so that a command cannot change the store every other project runs code
   from: on Linux and macOS from Fieldbook's look through the folder when a session starts and before each tool call,
   and a folder it could not look through whole is read-only to commands. Removing or reinstalling `node_modules` in
-  such a project is for a terminal outside the sandbox, or set `package-import-method=copy`.
+  such a project is for a terminal outside the sandbox, or set `packageImportMethod: copy` in `pnpm-workspace.yaml`.

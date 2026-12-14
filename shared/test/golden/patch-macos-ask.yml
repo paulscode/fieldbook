@@ -380,10 +380,12 @@
         trap 'exit 129' HUP
         trap 'exit 130' INT
         trap 'exit 143' TERM
-        unset DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK DISPLAY WAYLAND_DISPLAY XAUTHORITY GPG_AGENT_INFO NODE_EXTRA_CA_CERTS VSCODE_IPC_HOOK_CLI VSCODE_GIT_IPC_HANDLE NPM_CONFIG_PACKAGE_IMPORT_METHOD
-        # pnpm clones or copies packages into node_modules, never hard-links them to its store.
+        unset DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK DISPLAY WAYLAND_DISPLAY XAUTHORITY GPG_AGENT_INFO NODE_EXTRA_CA_CERTS VSCODE_IPC_HOOK_CLI VSCODE_GIT_IPC_HANDLE NPM_CONFIG_PACKAGE_IMPORT_METHOD PNPM_CONFIG_PACKAGE_IMPORT_METHOD
+        # pnpm and uv clone or copy packages into the project, never hard-link them to their stores.
         npm_config_package_import_method=clone-or-copy
-        export npm_config_package_import_method
+        pnpm_config_package_import_method=clone-or-copy
+        UV_LINK_MODE=copy
+        export npm_config_package_import_method pnpm_config_package_import_method UV_LINK_MODE
         TMPDIR=$t
         PATH=$b${PATH:+:$PATH}
         export TMPDIR PATH

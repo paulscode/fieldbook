@@ -2,7 +2,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSyn
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CheckFinding } from '../src/agent/files.ts'
-import { LINE_BREAK_WHY, LinkedProtection, linkedFilesFileOf, linkedFilesText, MAX_LINKED_MOUNTS, planLinkedFiles, TOO_MANY_WHY } from '../src/linked-protection.ts'
+import { forgetLinkedPlans, LINE_BREAK_WHY, LinkedProtection, LinkedSessions, linkedFilesFileOf, linkedFilesText, linkedSessionFolderHandler, MAX_LINKED_MOUNTS, planLinkedFiles, TOO_MANY_WHY } from '../src/linked-protection.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
 import { testFolder } from './test-folder.ts'
 
@@ -110,7 +110,7 @@ describe('LinkedProtection: the supervisor looks folders through and writes the 
     expect(finding?.message).toContain('has 1 file that is a hard link (node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/index.js)')
     expect(finding?.message).toContain('Commands in the sandbox can read it but not change, move or remove it')
     expect(finding?.message).toContain('Fieldbook keeps node_modules/.pnpm read-only whole')
-    expect(finding?.message).toContain('package-import-method=copy')
+    expect(finding?.message).toContain("set packageImportMethod: copy in the project's pnpm-workspace.yaml")
     // Where Fieldbook's sandbox does not run the commands (it could not be set up), the warning says nothing is kept.
     const unkept: CheckFinding[][] = []
     await new LinkedProtection({ file, findings: (each) => unkept.push(each), enforced: () => false }).ensure(folder, 5000)
@@ -224,6 +224,92 @@ describe('LinkedProtection: the supervisor looks folders through and writes the 
     expect(looks).toBe(2)
   })
 
+  it('fails closed while a look after something new takes long: no older plan in force meanwhile', async () => {
+    const { folder, file, store } = project()
+    rmSync(join(folder, 'node_modules'), { recursive: true })
+    const { findLinkedFiles } = await import('../src/linked-files.ts')
+    let release: () => void = () => undefined
+    let slow = false
+    const protection = new LinkedProtection({
+      file,
+      find: async (real) => {
+        if (slow) await new Promise<void>((resolve) => (release = resolve))
+        return findLinkedFiles(real, { limit: Number.POSITIVE_INFINITY, mixed: true })
+      },
+    })
+    await protection.ensure(folder, 5000)
+    expect(readFileSync(file, 'utf8')).toContain(`folder ${folder}\nok\n`)
+    // An install in a terminal, and a look longer than the tool call waits: the folder is read-only meanwhile.
+    mkdirSync(join(folder, 'node_modules', 'pkg'), { recursive: true })
+    linkSync(join(store, 'index.js'), join(folder, 'node_modules', 'pkg', 'index.js'))
+    slow = true
+    await protection.ensure(folder, 50)
+    expect(readFileSync(file, 'utf8')).toContain(`folder ${folder}\nrefuse something new in it may be a file that is also somewhere else`)
+    // Further tool calls meanwhile: still refused, no look begun before it puts an older plan back.
+    await protection.ensure(folder, 50)
+    expect(readFileSync(file, 'utf8')).toContain(`folder ${folder}\nrefuse`)
+    slow = false
+    release()
+    await protection.ensure(folder, 5000)
+    expect(readFileSync(file, 'utf8')).toContain(`dir ${folder}/node_modules\n`)
+  })
+
+  it('never puts back the plan of a look begun before what made it refuse the folder', async () => {
+    const { folder, file, store } = project()
+    rmSync(join(folder, 'node_modules'), { recursive: true })
+    const { findLinkedFiles } = await import('../src/linked-files.ts')
+    const releases: (() => void)[] = []
+    let slow = false
+    const protection = new LinkedProtection({
+      file,
+      find: async (real) => {
+        // The walk is made at once; the look ends only when released.
+        const found = await findLinkedFiles(real, { limit: Number.POSITIVE_INFINITY, mixed: true })
+        if (slow) await new Promise<void>((resolve) => releases.push(resolve))
+        return found
+      },
+    })
+    await protection.ensure(folder, 5000)
+    // A session starting: a look begins, and walks the folder as it is now, with nothing linked.
+    slow = true
+    void protection.ensure(folder, 0, { fresh: true })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    // Then an install outside the sandbox, and a tool call: refused until a new look ends.
+    mkdirSync(join(folder, 'node_modules', 'pkg'), { recursive: true })
+    linkSync(join(store, 'index.js'), join(folder, 'node_modules', 'pkg', 'index.js'))
+    await protection.ensure(folder, 50)
+    expect(readFileSync(file, 'utf8')).toContain(`folder ${folder}\nrefuse something new in it`)
+    // The look begun before ends: its plan, with nothing linked, is not put back.
+    releases.shift()?.()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(readFileSync(file, 'utf8')).toContain(`folder ${folder}\nrefuse`)
+    slow = false
+    for (const release of releases.splice(0)) release()
+    await protection.ensure(folder, 5000)
+    expect(readFileSync(file, 'utf8')).toContain(`dir ${folder}/node_modules\n`)
+  })
+
+  it('takes in, without a whole look, what is new and cannot be a hard link to elsewhere: a file, a folder of its own', async () => {
+    const { folder, file } = project()
+    let looks = 0
+    const { findLinkedFiles } = await import('../src/linked-files.ts')
+    const protection = new LinkedProtection({ file, find: (real) => ((looks += 1), findLinkedFiles(real, { limit: Number.POSITIVE_INFINITY, mixed: true })) })
+    await protection.ensure(folder, 5000)
+    const plan = readFileSync(file, 'utf8')
+    // As commands do all the time: a file at the top, a folder of build output with cargo's two names of one file.
+    writeFileSync(join(folder, 'notes.md'), '')
+    mkdirSync(join(folder, 'target', 'debug', 'deps'), { recursive: true })
+    writeFileSync(join(folder, 'target', 'debug', 'deps', 'app-1234'), '')
+    linkSync(join(folder, 'target', 'debug', 'deps', 'app-1234'), join(folder, 'target', 'debug', 'app'))
+    writeFileSync(join(folder, 'node_modules', '.vite'), '')
+    await protection.ensure(folder, 5000)
+    expect(looks).toBe(1)
+    expect(readFileSync(file, 'utf8')).toBe(plan)
+    // And now unchanged: nothing more to look at.
+    await protection.ensure(folder, 5000)
+    expect(looks).toBe(1)
+  })
+
   it('makes no data folder: one that is not there (uninstalled) gets no plan', async () => {
     const { folder, root } = project()
     await new LinkedProtection({ file: join(root, 'gone', 'linked-files') }).ensure(folder, 5000)
@@ -232,5 +318,48 @@ describe('LinkedProtection: the supervisor looks folders through and writes the 
 
   it('names its file in the data folder', () => {
     expect(linkedFilesFileOf({ dataDir: '/home/you/.local/share/fieldbook' })).toBe('/home/you/.local/share/fieldbook/linked-files')
+  })
+})
+
+describe("the supervisor's use of it", () => {
+  it('answers the guard once the folder is looked through, only for a folder the rule allows, not on Windows, nor for Full access only', async () => {
+    const asked: string[] = []
+    const linked = { ensure: async (folder: string) => void asked.push(folder) }
+    const rule = (request: Readonly<Record<string, unknown>>) => ({ allowed: request['folder'] !== '/refused' })
+    const sessions = new LinkedSessions()
+    const handler = linkedSessionFolderHandler(rule, linked, { platform: 'linux', sessions })
+    expect(await handler({ folder: '/p' })).toEqual({ allowed: true })
+    expect(await handler({ folder: '/refused' })).toEqual({ allowed: false })
+    expect(asked).toEqual(['/p'])
+    sessions.started('/full', true)
+    await handler({ folder: '/full' })
+    expect(asked).toEqual(['/p'])
+    // A sandboxed session there too: looked through.
+    sessions.started('/full', false)
+    await handler({ folder: '/full' })
+    expect(asked).toEqual(['/p', '/full'])
+    await linkedSessionFolderHandler(rule, linked, { platform: 'win32', sessions })({ folder: '/q' })
+    expect(asked).toEqual(['/p', '/full'])
+  })
+
+  it('waits for the look before it answers', async () => {
+    let done = false
+    const linked = { ensure: async () => { await new Promise((resolve) => setTimeout(resolve, 50)); done = true } }
+    await linkedSessionFolderHandler(() => ({ allowed: true }), linked, { platform: 'linux' })({ folder: '/p' })
+    expect(done).toBe(true)
+  })
+
+  it('forgets every plan as the supervisor starts: the file emptied, or removed where it cannot be written', async () => {
+    const root = mkdtempSync(join(testFolder(), 'linked-reset-'))
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }))
+    const file = join(root, 'linked-files')
+    writeFileSync(file, 'folder /p\nok\n')
+    await forgetLinkedPlans(new LinkedProtection({ file }), file, () => undefined)
+    expect(readFileSync(file, 'utf8')).toBe(linkedFilesText([]))
+    writeFileSync(file, 'folder /p\nok\n')
+    const lines: string[] = []
+    await forgetLinkedPlans({ reset: () => Promise.reject(new Error('EROFS')) }, file, (line) => lines.push(line))
+    expect(existsSync(file)).toBe(false)
+    expect(lines).toEqual(['hard links: could not empty the plan of hard-linked files: EROFS'])
   })
 })

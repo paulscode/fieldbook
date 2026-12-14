@@ -174,6 +174,9 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
         "printf 'PATH=%s\\0' \"${PATH-unset}\"",
         "printf 'xcrun_db=%s\\0' \"${xcrun_db-unset}\"",
         "printf 'npm_config_package_import_method=%s\\0' \"${npm_config_package_import_method-unset}\"",
+        "printf 'pnpm_config_package_import_method=%s\\0' \"${pnpm_config_package_import_method-unset}\"",
+        "printf 'UV_LINK_MODE=%s\\0' \"${UV_LINK_MODE-unset}\"",
+        "printf 'PNPM_CONFIG_PACKAGE_IMPORT_METHOD=%s\\0' \"${PNPM_CONFIG_PACKAGE_IMPORT_METHOD-unset}\"",
         'if [ -L "${xcrun_db-}" ]; then printf \'XCRUN_COPY=link\\0\'; elif [ -f "${xcrun_db-}" ]; then printf \'XCRUN_COPY=%s\\0\' "$(cat "$xcrun_db")"; fi',
         "fds=''",
         'for f in /dev/fd/*; do n=${f##*/}; if [ -e "$f" ]; then fds="$fds $n"; fi; done',
@@ -483,8 +486,9 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
       return { project: folder, pin: join(folder, 'node_modules'), whole: join(folder, 'node_modules', '.pnpm'), file: join(folder, 'node_modules', '.pnpm', 'pkg', 'index.js') }
     }
 
-    it('tells pnpm to clone or copy packages, never to hard-link them', () => {
-      expect(run([...dshWrite('/p'), '--', 'true'], {}, { NPM_CONFIG_PACKAGE_IMPORT_METHOD: 'hardlink' }).env['npm_config_package_import_method']).toBe('clone-or-copy')
+    it('tells pnpm (10 to 12) and uv to clone or copy packages, never to hard-link them', () => {
+      const result = run([...dshWrite('/p'), '--', 'true'], {}, { NPM_CONFIG_PACKAGE_IMPORT_METHOD: 'hardlink', PNPM_CONFIG_PACKAGE_IMPORT_METHOD: 'hardlink', UV_LINK_MODE: 'hardlink' })
+      expect(result.env).toMatchObject({ npm_config_package_import_method: 'clone-or-copy', pnpm_config_package_import_method: 'clone-or-copy', UV_LINK_MODE: 'copy', PNPM_CONFIG_PACKAGE_IMPORT_METHOD: 'unset' })
     })
 
     it("allows no write in a folder it has no plan for, or whose plan says it cannot be kept, and says why", () => {
