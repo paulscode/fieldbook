@@ -1361,25 +1361,36 @@ function unique(items: readonly string[]): string[] {
 // ---------------------------------------------------------------------------------------------------------------------
 
 /**
- * What the group may read outside projects: each folder whole (RX, inherited), and on each folder on the way to it
- * inside the person's profile its attributes alone, with SYNCHRONIZE (RIGHTS.folderOnTheWay: not inherited, no
- * listing), which Node's realpath looks at (W1: it fails EPERM otherwise). Folders outside the profile need nothing:
- * "Users" may read them.
+ * The folders on the way to a folder inside the person's profile (below the profile, above the folder), each with
+ * FILE_READ_ATTRIBUTES and SYNCHRONIZE for the group (RIGHTS.folderOnTheWay: not inherited, no listing): what a
+ * command needs to reach the folder by its path. Node's realpath lstat's each one (W1: EPERM otherwise), and Windows
+ * PowerShell takes its location from the folder only where it can read each one's attributes (measured on Server 2019:
+ * with none, its location was empty and relative paths went to C:\). Nothing for a folder outside the profile:
+ * "Users" may read the folders on the way there.
+ */
+export function wayPlan(home: string, folder: string, groupSid: string): { readonly path: string; readonly aces: readonly Ace[] }[] {
+  const homeKey = trimmed(home).toLowerCase()
+  const target = trimmed(folder)
+  if (!target.toLowerCase().startsWith(`${homeKey}\\`)) return []
+  const steps: { path: string; aces: Ace[] }[] = []
+  let at = trimmed(home)
+  for (const part of target.slice(homeKey.length + 1).split('\\').slice(0, -1)) {
+    at = win32.join(at, part)
+    steps.push({ path: at, aces: [ace('A', [], RIGHTS.folderOnTheWay, groupSid)] })
+  }
+  return steps
+}
+
+/**
+ * What the group may read outside projects: each folder whole (RX, inherited), and the folders on the way to it in
+ * the person's profile (wayPlan).
  */
 export function readPlan(home: string, folders: readonly string[], groupSid: string): { readonly path: string; readonly aces: readonly Ace[] }[] {
-  const plan = new Map<string, { path: string; aces: Ace[] }>()
-  const homeKey = trimmed(home).toLowerCase()
+  const plan = new Map<string, { readonly path: string; readonly aces: readonly Ace[] }>()
   for (const folder of folders) {
     const target = trimmed(folder)
     plan.set(target.toLowerCase(), { path: target, aces: [ace('A', INHERIT, RIGHTS.readExecute, groupSid)] })
-    if (!target.toLowerCase().startsWith(`${homeKey}\\`)) continue
-    const parts = target.slice(homeKey.length + 1).split('\\')
-    let at = trimmed(home)
-    for (const part of parts.slice(0, -1)) {
-      at = win32.join(at, part)
-      const key = at.toLowerCase()
-      if (!plan.has(key)) plan.set(key, { path: at, aces: [ace('A', [], RIGHTS.folderOnTheWay, groupSid)] })
-    }
+    for (const step of wayPlan(home, target, groupSid)) if (!plan.has(step.path.toLowerCase())) plan.set(step.path.toLowerCase(), step)
   }
   return [...plan.values()]
 }

@@ -518,6 +518,27 @@ export function readPayload(bytes) {
   return { koffi, cwd, command, environment: commandEnv, sids, stdin, started }
 }
 
+/**
+ * The first folder on the path of the command's folder (from the one under the drive's top to the folder itself) that
+ * `stat` cannot look at, with why, or undefined where it can look at each. The second stage asks it as the command
+ * (impersonating its token), with Node's own lstat: a folder a command cannot reach by its path is one it would be
+ * started in all the same (CreateProcessAsUser checks the folder as the second stage), where Windows PowerShell then
+ * puts its location nowhere and writes a relative path at C:\ (measured on Server 2019), and Node fails its realpath.
+ */
+export function unreachableFolder(cwd, stat) {
+  const parts = trimFolder(cwd).slice(3).split('\\').filter((part) => part !== '')
+  let at = cwd.slice(0, 3)
+  for (const part of parts) {
+    at = win32.join(at, part)
+    try {
+      if (!stat(at).isDirectory()) return { folder: at, why: 'not a folder' }
+    } catch (error) {
+      return { folder: at, why: error !== null && typeof error === 'object' && 'code' in error ? String(error.code) : String(error) }
+    }
+  }
+  return undefined
+}
+
 /** Windows PowerShell 5.1, always there, which a pwsh.exe the account cannot read is replaced with. */
 export function windowsPowerShell(systemRoot) {
   return win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -1296,6 +1317,16 @@ function commandToken(native, token, { user, logon, sids }) {
  * Removes a folder as the command's own token (impersonated on this thread, where Node's synchronous file calls run):
  * whatever links the command left in it, this removes nothing the command could not have removed itself.
  */
+/** What `work` gives, done as the command (its token impersonated); a failure to impersonate, or to stop, fails. */
+function asCommand(native, token, work) {
+  if (native.ImpersonateLoggedOnUser(token) === 0) fail(`the second stage cannot act as the command (Windows error ${String(native.GetLastError())}), so the command was not run`)
+  try {
+    return work()
+  } finally {
+    if (native.RevertToSelf() === 0) process.exit(FAILURE_STATUS)
+  }
+}
+
 function removeAs(native, token, folder) {
   if (native.ImpersonateLoggedOnUser(token) === 0) return
   try {
@@ -1369,6 +1400,9 @@ export function stage2() {
     // Before anything of the command's exists.
     hardenSelf(native)
     restricted = commandToken(native, token, { user, logon, sids: payload.sids })
+    // Its folder, as the command reaches it: never started where it would not be in it (unreachableFolder).
+    const unreachable = asCommand(native, restricted, () => unreachableFolder(payload.cwd, (path) => lstatSync(path)))
+    if (unreachable !== undefined) fail(`the command cannot reach its folder ${payload.cwd}: the sandbox cannot look at ${unreachable.folder} (${unreachable.why}), so the command was not run (Fieldbook gives the sandbox the folders on the way to a folder in your profile when a session starts there, and fieldbook setup gives them again)`)
     job = killingJob(native)
     const systemRoot = lookup(process.env, 'SystemRoot') ?? 'C:\\Windows'
     const command = choosePowerShell(payload.command, {

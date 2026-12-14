@@ -24,7 +24,7 @@ import { dirname, join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
 import { LockTimeoutError, withLock } from '../agent/lock.ts'
-import { EMPTY_RECORD, grantProject, grantReads, parseAce, plannedGrant, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce } from './acl.ts'
+import { EMPTY_RECORD, grantProject, grantReads, parseAce, plannedGrant, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, wayPlan } from './acl.ts'
 import type { AccessIds, AccessRecord, AclBackend, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import type { LinkedFiles } from '../linked-files.ts'
 import { projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
@@ -245,7 +245,8 @@ export async function reapplyAccess(backend: AclBackend, record: AccessRecord, {
     failed.push(...(await removeReads(backend, reads, old)))
     reads = reads.map((entry) => ({ ...entry, added: entry.added.filter((text) => !old.some((sid) => text.endsWith(`;${sid})`))) }))
   }
-  const granted = await grantReads(backend, reads, readPlan(home, readFolders, groupSid))
+  // The reads, and the folders on the way to each recorded project in the profile (as the supervisor gives them).
+  const granted = await grantReads(backend, reads, [...readPlan(home, readFolders, groupSid), ...record.projects.flatMap((project) => wayPlan(home, project.real, groupSid))])
   failed.push(...granted.failed)
   const projects: ProjectRecord[] = []
   for (const [at, project] of record.projects.entries()) {
@@ -304,6 +305,12 @@ export interface WindowsProjectAccessOptions {
   readonly now?: () => number
   /** Told doctor's findings (findings()) each time they change. */
   readonly onFindings?: (findings: readonly CheckFinding[]) => void
+  /**
+   * The person's profile folder: a folder in it is reached through folders the sandbox may not read, so each one on the
+   * way gets the attributes and SYNCHRONIZE (wayPlan), recorded with the reads (uninstall takes them back; Forget
+   * leaves them, as another project or Fieldbook's own reads may need them, and they give nothing to read).
+   */
+  readonly home?: string | undefined
 }
 
 interface FolderState {
@@ -592,6 +599,9 @@ export class WindowsProjectAccess {
           : await refreshProject(this.#options.backend, earlier, { now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real) })
       const others = this.#record.projects.filter((project) => keyOf(project.real) !== keyOf(real))
       await this.#save({ ...this.#record, projects: [...others, outcome.record] })
+      // The folders on the way to it in the profile, every time (setup may have taken them back with an old group).
+      const way = this.#options.home === undefined ? { reads: this.#record.reads, failed: [] } : await grantReads(this.#options.backend, this.#record.reads, wayPlan(this.#options.home, real, ids.groupSid))
+      if (way.reads !== this.#record.reads) await this.#save({ ...this.#record, reads: way.reads })
       if (first) this.#options.log(`windows access: ${real}: granted to the sandbox in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths, ${String(outcome.record.linked?.length ?? 0)} hard-linked files kept from being changed)`)
       if (outcome.failed.length > 0) {
         this.#problems.set(keyOf(real), { code: WINDOWS_ACCESS_CODES.incomplete, message: windowsAccessMessage('incomplete', { folder: real, detail: outcome.failed.slice(0, 5).join('; ') }), warning: true })
@@ -599,6 +609,12 @@ export class WindowsProjectAccess {
       } else this.#problems.delete(keyOf(real))
       this.#options.onFindings?.(this.findings())
       // A protected path that could not be denied leaves a way out: no command runs there until it can be.
+      // Not reaching it, where the folders on the way could not be given, the runner says itself (its folder check).
+      if (way.failed.length > 0) {
+        this.#problems.set(keyOf(real), { code: WINDOWS_ACCESS_CODES.incomplete, message: windowsAccessMessage('incomplete', { folder: real, detail: way.failed.slice(0, 5).join('; ') }), warning: true })
+        this.#options.log(`windows access: ${real}: the folders on the way to it: ${way.failed.slice(0, 5).join('; ')}`)
+        this.#options.onFindings?.(this.findings())
+      }
       const unprotected = outcome.failed.filter((line) => !line.startsWith('could not look in') && !line.includes('were not looked through'))
       await this.#mark(real, unprotected.length === 0 ? 'ready' : { failed: windowsAccessMessage('incomplete', { folder: real, detail: unprotected.slice(0, 3).join('; ') }) })
     } catch (error) {

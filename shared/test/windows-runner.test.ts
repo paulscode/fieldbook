@@ -8,7 +8,7 @@ import {
   choosePowerShell, commandEnvironment, commandLine, decodeOptions, environmentBlock, FAILURE_STATUS, isPlainWindowsPath, isSid,
   cacheVariables, encodePayload, handlesLine, NAME, noteFailure, PAYLOAD_VARIABLE, parseDshArguments, pipeQuota, profileVariables, projectWriteSid as runnerProjectSid,
   quoteArgument, readPayload, readProxy, readAccess, runner, outcomeNote, RUNNER_NOTES_LIMIT, RUNNER_NOTES_NAME, RunnerError, SECOND_STAGE_START_MS, STATUS_DLL_INIT_FAILED, stage2Environment,
-  waitForAccess, watchSecondStage, windowsPowerShell,
+  unreachableFolder, waitForAccess, watchSecondStage, windowsPowerShell,
 } from '../windows/fieldbook-sandbox.mjs'
 import {
   isWindowsRunner, projectWriteSid, WINDOWS_FAILURE_SIGNATURES, WINDOWS_RUNNER_NAME, WINDOWS_RUNNER_NOTES_NAME, windowsKoffiFolder, windowsRunnerArgument,
@@ -374,6 +374,21 @@ describe('the second stage', () => {
     for (const [stdin, started] of [['x', '1'], ['0', '1'], [null, '-'], [null, '0'], ['1', 'x1']] as const) {
       expect(refusal(() => readPayload(sent(payload, stdin, started)))).toMatch(/does not know/)
     }
+  })
+
+  it("finds the first folder on the way to the command's folder that cannot be looked at, so that it is not started there", () => {
+    const looked: string[] = []
+    const stat = (denied: string[], files: string[] = []) => (path: string) => {
+      looked.push(path)
+      if (denied.includes(path)) throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+      return { isDirectory: () => !files.includes(path) }
+    }
+    expect(unreachableFolder('C:\\Users\\you\\fb\\proj\\', stat([]))).toBeUndefined()
+    expect(looked).toEqual(['C:\\Users', 'C:\\Users\\you', 'C:\\Users\\you\\fb', 'C:\\Users\\you\\fb\\proj'])
+    expect(unreachableFolder('C:\\Users\\you\\fb\\proj', stat(['C:\\Users\\you\\fb', 'C:\\Users\\you\\fb\\proj']))).toEqual({ folder: 'C:\\Users\\you\\fb', why: 'EPERM' })
+    expect(unreachableFolder('C:\\Users\\you\\proj', stat([], ['C:\\Users\\you\\proj']))).toEqual({ folder: 'C:\\Users\\you\\proj', why: 'not a folder' })
+    // The top of a drive: nothing to look at.
+    expect(unreachableFolder('D:\\', stat(['D:\\']))).toBeUndefined()
   })
 
   it('swaps a pwsh.exe the account cannot read for Windows PowerShell 5.1, keeping its arguments', () => {

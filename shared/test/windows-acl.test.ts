@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments } from '../src/windows/acl-native.ts'
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
-  ace, aclText, addToPath, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectLabel,
+  ace, aclText, addToPath, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, wayPlan, projectLabel,
   LINKED_LABEL, linkedFileAce, projectPlaces, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
@@ -883,6 +883,19 @@ describe('read grants and tool folders', () => {
     expect(RIGHTS.folderOnTheWay & (0x1 | 0x8 | 0x20 | 0x20000 | 0xf0000000)).toBe(0)
     const step = readPlan(home, [`${home}\\AppData\\Local\\Fieldbook\\data\\node`], GROUP).find((entry) => entry.path === `${home}\\AppData`)
     expect(step?.aces.map((entry) => [entry.mask, entry.flags.join('')])).toEqual([[0x100080, '']])
+  })
+
+  it('gives the folders on the way to a folder in the profile, below the profile and above the folder, and none outside it', () => {
+    expect(wayPlan(home, `${home}\\fb\\tmp\\proj\\`, GROUP).map((step) => [step.path, step.aces.map((entry) => entry.raw).join('')])).toEqual([
+      [`${home}\\fb`, `(A;;0x100080;;;${GROUP})`],
+      [`${home}\\fb\\tmp`, `(A;;0x100080;;;${GROUP})`],
+    ])
+    expect(wayPlan(home, `${home}\\proj`, GROUP)).toEqual([])
+    expect(wayPlan(home, home, GROUP)).toEqual([])
+    expect(wayPlan(home, 'D:\\src\\proj', GROUP)).toEqual([])
+    // Not a folder that only starts with the profile's name.
+    expect(wayPlan(home, `${home}2\\a\\b`, GROUP)).toEqual([])
+    expect(wayPlan(`${home}\\`, `${home.toUpperCase()}\\A\\B`, GROUP).map((step) => step.path)).toEqual([`${home}\\A`])
   })
 
   it("lists the PATH's folders in the profile, a tool manager's whole folder where its entry holds shims, and leaves out Fieldbook's and the app aliases", () => {

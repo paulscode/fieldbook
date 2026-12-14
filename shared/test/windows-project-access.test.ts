@@ -41,7 +41,7 @@ function memoryBackend(initial: Record<string, string>, { failOn }: { failOn?: s
   }
 }
 
-function keeper(backend: AclBackend, { scan, groupSid = GROUP }: { scan?: (folder: string) => Promise<ProjectScan>; groupSid?: string } = {}): { access: WindowsProjectAccess; stateDir: string; marker: (folder: string) => string | undefined; logs: string[] } {
+function keeper(backend: AclBackend, { scan, groupSid = GROUP, home }: { scan?: (folder: string) => Promise<ProjectScan>; groupSid?: string; home?: string } = {}): { access: WindowsProjectAccess; stateDir: string; marker: (folder: string) => string | undefined; logs: string[] } {
   const stateDir = mkdtempSync(join(testFolder(), 'fbwa-'))
   cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
   const logs: string[] = []
@@ -52,6 +52,7 @@ function keeper(backend: AclBackend, { scan, groupSid = GROUP }: { scan?: (folde
     log: (line) => logs.push(line),
     realFolder: async (folder) => folder,
     scan: scan ?? (async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] })),
+    home,
   })
   // The markers' folder as the runner reads it: by the folder's SID, in win32 terms, which is one file name here.
   const marker = (folder: string): string | undefined => {
@@ -130,6 +131,41 @@ describe('WindowsProjectAccess', () => {
     expect(scans).toBe(2)
     expect(backend.state.get(`${PROJECT}\\sub\\.git`)).toContain(`(D;OICI;0xd0156;;;${GROUP})`)
     expect(access.record.projects[0]?.protected.map((entry) => entry.path)).toEqual([`${PROJECT}\\.git`, `${PROJECT}\\sub\\.git`])
+  })
+
+  it('gives the folders on the way to a project deep in the profile their attributes and SYNCHRONIZE, kept at Forget and taken back at uninstall', async () => {
+    const home = 'C:\\Users\\you'
+    const deep = `${home}\\fb\\tmp\\proj`
+    const way = [`${home}\\fb`, `${home}\\fb\\tmp`]
+    const backend = memoryBackend({ [deep]: BEFORE, [`${deep}\\.git`]: BEFORE, [way[0]!]: BEFORE, [way[1]!]: BEFORE, [home]: BEFORE })
+    const { access, marker } = keeper(backend, { home })
+    await access.open()
+    await access.started(deep, 's1')
+    expect(marker(deep)).toBe('ready\n')
+    for (const path of way) expect(backend.state.get(path)).toBe(`D:AI(A;;0x100080;;;${GROUP})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`)
+    // Nothing on the profile itself, nor on the project (granted as a project is).
+    expect(backend.state.get(home)).toBe(BEFORE)
+    expect(access.record.reads.map((entry) => entry.path)).toEqual(way)
+    await access.stopped(deep, 's1')
+    expect(await access.forget(deep)).toEqual([])
+    for (const path of way) expect(backend.state.get(path)).toContain(`(A;;0x100080;;;${GROUP})`)
+    const removed = await removeAllAccess(backend, access.record)
+    expect(removed.failed).toEqual([])
+    for (const path of [...way, deep, `${deep}\\.git`]) expect(backend.state.get(path)).toBe(BEFORE)
+  })
+
+  it("setup gives the folders on the way to each recorded project again, under the group's new SID", async () => {
+    const home = 'C:\\Users\\you'
+    const deep = `${home}\\src\\proj`
+    const backend = memoryBackend({ [deep]: BEFORE, [`${deep}\\.git`]: BEFORE, [`${home}\\src`]: BEFORE })
+    const { access } = keeper(backend, { home })
+    await access.open()
+    await access.started(deep, 's1')
+    await access.settled()
+    const newGroup = 'S-1-5-21-1-2-3-2020'
+    const again = await reapplyAccess(backend, access.record, { groupSid: newGroup, personSid: PERSON, home, readFolders: [], scan: async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] }) })
+    expect(again.failed).toEqual([])
+    expect(backend.state.get(`${home}\\src`)).toBe(`D:AI(A;;0x100080;;;${newGroup})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`)
   })
 
   it('takes a forgotten folder back, its marker with it', async () => {

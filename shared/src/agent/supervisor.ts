@@ -44,7 +44,7 @@
 //    always stopped with it; agent.json and the timed leases are removed.
 import type { ChildProcess } from 'node:child_process'
 import { rm } from 'node:fs/promises'
-import { hostname } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { writeFileAtomic } from '../atomic.ts'
@@ -1012,6 +1012,7 @@ class Supervisor {
       stateDir: this.#options.paths.stateDir,
       log: (line) => this.#log.note(line),
       onFindings: (findings) => this.#takeWarnings('windowsAccess', findings),
+      home: homedir(),
     })
     try {
       // Under the access lock: never while setup, update or uninstall is changing the permissions and the record.
