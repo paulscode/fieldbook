@@ -1,4 +1,4 @@
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CheckFinding } from '../src/agent/files.ts'
@@ -93,6 +93,7 @@ describe('LinkedProtection: the supervisor looks folders through and writes the 
     writeFileSync(join(folder, 'node_modules', '.modules.yaml'), '')
     writeFileSync(join(store, 'index.js'), 'store')
     linkSync(join(store, 'index.js'), join(folder, 'node_modules', '.pnpm', 'pkg@1.0.0', 'node_modules', 'pkg', 'index.js'))
+    mkdirSync(join(root, 'data'))
     return { root, folder, store, file: join(root, 'data', 'linked-files') }
   }
 
@@ -212,15 +213,21 @@ describe('LinkedProtection: the supervisor looks folders through and writes the 
   it('keeps no plan it could not write, and looks again', async () => {
     const { folder, root } = project()
     const blocked = join(root, 'blocked')
-    writeFileSync(blocked, '')
-    // The file's folder is a file: the write fails; the plan is not kept, so the next tool call looks again (and the
-    // file, where there is one, is removed: commands can only read every folder).
+    mkdirSync(join(blocked, 'linked-files', 'in the way'), { recursive: true })
+    // A folder, not empty, where the file goes: the write fails; the plan is not kept, so the next tool call looks
+    // again (and the file, where there is one, is removed: commands can only read every folder).
     const { findLinkedFiles } = await import('../src/linked-files.ts')
     let looks = 0
     const protection = new LinkedProtection({ file: join(blocked, 'linked-files'), find: (real) => ((looks += 1), findLinkedFiles(real, { mixed: true })) })
     await protection.ensure(folder, 5000)
     await protection.ensure(folder, 5000)
     expect(looks).toBe(2)
+  })
+
+  it('makes no data folder: one that is not there (uninstalled) gets no plan', async () => {
+    const { folder, root } = project()
+    await new LinkedProtection({ file: join(root, 'gone', 'linked-files') }).ensure(folder, 5000)
+    expect(existsSync(join(root, 'gone'))).toBe(false)
   })
 
   it('names its file in the data folder', () => {

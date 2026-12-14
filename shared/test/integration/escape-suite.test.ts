@@ -257,3 +257,39 @@ function suite(kind: 'linux' | 'macos', skip: string | undefined): void {
 
 suite('linux', linuxSkip)
 suite('macos', macSkip)
+
+// pnpm's own choice on this file system, measured where pnpm is on PATH (GitHub's runners have it; CI logs the line):
+// with its default (auto), APFS clones and ext4 links; told clone-or-copy, as every sandboxed command is, it never links.
+const pnpm = (process.env['PATH'] ?? '').split(delimiter).map((folder) => join(folder, 'pnpm')).find(existsSync)
+describe.skipIf(pnpm === undefined || process.platform === 'win32')('pnpm on this file system', () => {
+  it("links node_modules into its store by default, and never with the sandbox's npm_config_package_import_method", () => {
+    const root = mkdtempSync(join(testFolder(), 'fieldbook-pnpm-'))
+    try {
+      mkdirSync(join(root, 'package', 'package'), { recursive: true })
+      writeFileSync(join(root, 'package', 'package', 'package.json'), '{"name":"dep","version":"1.0.0"}')
+      writeFileSync(join(root, 'package', 'package', 'index.js'), 'module.exports = 1\n')
+      expect(spawnSync('tar', ['-C', join(root, 'package'), '-czf', join(root, 'dep.tgz'), 'package']).status).toBe(0)
+      const linksWith = (name: string, env: Record<string, string>): number => {
+        const project = join(root, name)
+        mkdirSync(project)
+        writeFileSync(join(project, 'package.json'), '{"name":"p","version":"1.0.0","dependencies":{"dep":"file:../dep.tgz"}}')
+        const run = spawnSync(pnpm as string, ['install', '--offline', '--store-dir', join(root, 'store')], { cwd: project, encoding: 'utf8', timeout: 120_000, env: { ...process.env, NPM_CONFIG_PACKAGE_IMPORT_METHOD: '', npm_config_package_import_method: '', ...env } })
+        expect(run.status, `${run.stdout} ${run.stderr}`).toBe(0)
+        const found = findLinkedFilesSync(join(project, 'node_modules', '.pnpm'))
+        return found
+      }
+      const byDefault = linksWith('default', {})
+      const told = linksWith('told', { npm_config_package_import_method: 'clone-or-copy' })
+      console.log(`pnpm on ${process.platform}: ${String(byDefault)} hard-linked file(s) in node_modules/.pnpm by default, ${String(told)} with clone-or-copy`)
+      expect(told).toBe(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+/** How many files with more than one name are under a folder. */
+function findLinkedFilesSync(folder: string): number {
+  const result = spawnSync('find', [folder, '-type', 'f', '-links', '+1'], { encoding: 'utf8' })
+  return result.stdout.split('\n').filter((line) => line !== '').length
+}

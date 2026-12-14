@@ -39,7 +39,7 @@
 // terminal, in a workspace's package) are kept read-only from the next look on, not before; and a command started
 // before that look does not hold them.
 import { lstat, realpath, rm } from 'node:fs/promises'
-import { posix } from 'node:path'
+import { dirname, posix } from 'node:path'
 import { writeFileAtomic } from './atomic.ts'
 import type { CheckFinding } from './agent/files.ts'
 import { findLinkedFiles, LINKED_FILES_CODE, MAX_LINK_ENTRIES } from './linked-files.ts'
@@ -63,8 +63,11 @@ const MAX_RECORDED_FOLDERS = 100
 
 /** The file the sandbox script reads the plan of each folder from, in the data folder (which commands do not see). */
 export function linkedFilesFileOf(paths: Pick<FieldbookPaths, 'dataDir'>): string {
-  return posix.join(paths.dataDir, 'linked-files')
+  return posix.join(paths.dataDir, LINKED_FILES_FILE)
 }
+
+/** Its name in the data folder (uninstall removes it). */
+export const LINKED_FILES_FILE = 'linked-files'
 
 /** What to keep read-only in one folder: absolute paths, each on one line. */
 export interface LinkedPlan {
@@ -409,12 +412,23 @@ export class LinkedProtection {
       const entries = [...this.#entries.values()].sort((a, b) => b.usedAt - a.usedAt)
       for (const old of entries.slice(MAX_RECORDED_FOLDERS)) this.#entries.delete(old.real)
       const kept = entries.slice(0, MAX_RECORDED_FOLDERS)
+      // Never made where the data folder is not there (uninstalled meanwhile): without it there is no sandbox to read it.
+      if (!(await isFolder(dirname(this.#options.file)))) return
       await writeFileAtomic(this.#options.file, linkedFilesText(kept.map((entry) => (entry.result.ok ? { real: entry.real, ok: true, plan: entry.result.plan } : { real: entry.real, ok: false, why: entry.result.why }))), { mode: 0o600, dirMode: 0o700 })
       const enforced = this.#options.enforced?.() ?? true
       this.#options.findings?.(kept.flatMap((entry) => linkedFinding(entry, enforced)))
     }
     this.#writes = this.#writes.then(write, write)
     return this.#writes
+  }
+}
+
+/** Whether a path is a folder now. */
+async function isFolder(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isDirectory()
+  } catch {
+    return false
   }
 }
 
