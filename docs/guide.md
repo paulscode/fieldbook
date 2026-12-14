@@ -196,7 +196,11 @@ What is different on Windows:
   to files elsewhere (such as pnpm's `node_modules`), and looks it through again
   before each turn; while the agent works there, a new repository is moved aside at once (see
   [A new repository in the project](#a-new-repository-in-the-project)). A big folder takes a few seconds the first
-  time. Fieldbook takes all of that back when you uninstall it.
+  time. Each session that begins there grants the folder anew, so a file or folder you move out of it is no longer
+  writable by the agent's commands. Where the folder above it lets anyone change what is made inside (`CREATOR OWNER`,
+  which a folder made at the top of a drive, such as `C:\dev`, inherits; or Everyone's write), Fieldbook changes the
+  folder's permissions so that those no longer pass into it, and puts them back as they were when you forget the
+  folder or uninstall. Fieldbook takes all of that back when you uninstall it.
 - **Forgetting a folder.** **Forget this folder**, in the [Privacy panel](#the-privacy-panel), takes all of that back
   for the folder open in VS Code, now (not while a session runs there). The next session in that folder gives it
   again.
