@@ -182,7 +182,7 @@ describe.runIf(method !== undefined)(`undo through the handle-relative calls of 
     expect(await readFile(join(project, 'a.ts'), 'utf8')).toBe('old\n')
     expect(await readFile(join(project, 'gone.ts'), 'utf8')).toBe('was here\n')
     expect((await readdir(project)).sort()).toEqual(['a.ts', 'd', 'gone.ts'])
-  })
+  }, 30_000) // real git end to end: 3.3 s on a good macOS runner, past the default 5 s on a slow one
 
   it('writes and removes nothing outside the folder while a folder on the way is swapped for a link to outside, again and again', async () => {
     await symlink(outside, join(project, 'L'))
