@@ -586,7 +586,10 @@ async function identify(paths: readonly string[]): Promise<Identity[] | undefine
 async function listNames(folder: string): Promise<ReadonlyMap<string, string> | undefined> {
   try {
     const names = new Map<string, string>()
-    for (const name of await readdir(folder)) {
+    for (const raw of await readdir(folder, { encoding: 'buffer' })) {
+      // A name that is not valid UTF-8 cannot be looked at by name: a whole look then (which refuses it).
+      const name = raw.toString('utf8')
+      if (!Buffer.from(name, 'utf8').equals(raw)) return undefined
       try {
         const stats = await lstat(posix.join(folder, name))
         names.set(name, `${String(stats.dev)}:${String(stats.ino)}`)

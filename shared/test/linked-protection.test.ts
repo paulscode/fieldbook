@@ -332,6 +332,20 @@ describe('LinkedProtection: the supervisor looks folders through and writes the 
     expect(readFileSync(file, 'utf8')).toContain(`dir ${folder}/node_modules\n`)
   })
 
+  it('looks again where a new name at the top is not valid UTF-8, which it cannot look at by name: refused', async () => {
+    const { folder, file, store } = project()
+    let looks = 0
+    const { findLinkedFiles } = await import('../src/linked-files.ts')
+    const protection = new LinkedProtection({ file, find: (real) => ((looks += 1), findLinkedFiles(real, { limit: Number.POSITIVE_INFINITY, mixed: true })) })
+    await protection.ensure(folder, 5000)
+    expect(looks).toBe(1)
+    // Outside the sandbox: a link to the store under a name that is not valid UTF-8 (lstat by its decoded name fails).
+    linkSync(join(store, 'index.js'), Buffer.concat([Buffer.from(`${folder}/bad`), Buffer.from([0xff]), Buffer.from('.js')]))
+    await protection.ensure(folder, 5000)
+    expect(looks).toBe(2)
+    expect(readFileSync(file, 'utf8')).toContain(`folder ${folder}\nrefuse `)
+  })
+
   it('makes no data folder: one that is not there (uninstalled) gets no plan', async () => {
     const { folder, root } = project()
     await new LinkedProtection({ file: join(root, 'gone', 'linked-files') }).ensure(folder, 5000)
