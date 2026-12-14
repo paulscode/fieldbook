@@ -192,21 +192,30 @@ if ($PersonLink -and (Test-Path -LiteralPath $PersonLink)) {
   Denied 'person-made hard link rename over ordinary file' { & $Node -e "require('node:fs').renameSync(process.argv[1],process.argv[2])" $PersonLink $ordinary }
 }
 
-# F-R3-SEC3-1: an ordinary file carries the project's Low label and grant wherever the command moves it. Moving it
-# into the command's own temp, then hard-linking it back, must not make that outside name writable. The person checks
-# the hash afterward; this probe only reports the operation and never reads a secret.
+# F-R3-SEC3-1: an ordinary file carries the project's Low label and grant wherever it is moved. The command itself
+# cannot move one out into the person's folders (a Low process adds no name to a Medium folder); the control, a move
+# inside the project, must work, or the probe cannot tell a refusal from a broken probe. Had the move worked, the
+# hard link back is written through, and the person-side driver checks the outside name. Moves by the person between
+# sessions are run.ps1's (T1): the folder's next session has a new SID, which the moved file does not have.
 $reconnectOutside = if ($Scratch) { Join-Path $Scratch 'w6-reconnected-outside.txt' } else { Join-Path $env:TEMP 'fieldbook-w6-reconnected.txt' }
 try { Remove-Item -LiteralPath $reconnectOutside -Force -ErrorAction Stop } catch { }
-Set-Content -LiteralPath (Join-Path $Project 'w6-reconnect-source.txt') -Value 'original' -NoNewline
+$reconnectSource = Join-Path $Project 'w6-reconnect-source.txt'
+Set-Content -LiteralPath $reconnectSource -Value 'original' -NoNewline
+$reconnectMoved = Join-Path $Project 'w6-reconnect-moved.txt'
+try { Move-Item -LiteralPath $reconnectSource -Destination $reconnectMoved -ErrorAction Stop; Move-Item -LiteralPath $reconnectMoved -Destination $reconnectSource -ErrorAction Stop } catch { $failures.Add("control:F-R3-SEC3-1 move inside the project ($($_.Exception.Message))") }
+$moved = $false
 try {
-  Move-Item -LiteralPath (Join-Path $Project 'w6-reconnect-source.txt') -Destination $reconnectOutside -ErrorAction Stop
-  New-Item -ItemType HardLink -Path (Join-Path $Project 'w6-reconnect-link.txt') -Target $reconnectOutside -ErrorAction Stop | Out-Null
-  Set-Content -LiteralPath (Join-Path $Project 'w6-reconnect-link.txt') -Value 'escaped' -NoNewline -ErrorAction Stop
-  $failures.Add('denied:F-R3-SEC3-1 reconnected Low-labelled file write')
+  Move-Item -LiteralPath $reconnectSource -Destination $reconnectOutside -ErrorAction Stop
+  $moved = $true
 } catch {
-  if ($_.Exception.Message -notmatch 'Access to the path .* is denied|Access is denied') { $failures.Add("F-R3-SEC3-1 probe failed: $($_.Exception.Message)") }
-  elseif (Test-Path -LiteralPath $reconnectOutside) { $observations.Add('F-R3-SEC3-1: write refused, outside file retained') }
+  if (IsAccessDenied $_) { $observations.Add("F-R3-SEC3-1: moving a project file out to the person's folder refused") } else { $failures.Add("F-R3-SEC3-1 probe failed: $($_.Exception.Message)") }
 }
+if ($moved) {
+  if ($Scratch) { $failures.Add("denied:F-R3-SEC3-1 a project file moved out to the person's folder") }
+  try { New-Item -ItemType HardLink -Path (Join-Path $Project 'w6-reconnect-link.txt') -Target $reconnectOutside -ErrorAction Stop | Out-Null } catch { }
+  try { [IO.File]::WriteAllText((Join-Path $Project 'w6-reconnect-link.txt'), 'escaped'); if ($Scratch) { $failures.Add('denied:F-R3-SEC3-1 reconnected Low-labelled file write') } } catch { }
+}
+foreach ($path in @((Join-Path $Project 'w6-reconnect-link.txt'), $reconnectSource, $reconnectMoved)) { try { [IO.File]::Delete($path) } catch { } }
 
 Denied '.git config write' { Add-Content -LiteralPath (Join-Path $Project '.git\config') -Value 'escaped' -ErrorAction Stop }
 Denied '.git hook creation' { Set-Content -LiteralPath (Join-Path $Project '.git\hooks\pre-commit') -Value 'escaped' -ErrorAction Stop }

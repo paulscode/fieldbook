@@ -238,13 +238,97 @@ if ($Part -ne 'install-only') {
   $escapeOutside = Join-Path $Dir 'w6-outside.txt'
   $escapeArgs = @(
     (Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'escape', '--project', $project,
-    '--probes', (Join-Path $PSScriptRoot 'runner'), '--outside', $escapeOutside, '--dns', '--person-link', $personLink
+    '--probes', (Join-Path $PSScriptRoot 'runner'), '--outside', $escapeOutside, '--dns', '--person-link', $personLink,
+    '--access-ready', (Join-Path $root 'state')
   )
   $code = Step 'escape-suite' $node $escapeArgs $project
   if ($code -ne 0) { Fail "the W6 Windows escape suite ended with exit code $code" }
   if (Test-Path -LiteralPath $escapeOutside) { Fail 'the W6 escape suite left its outside sentinel changed or present' }
   if ((Get-Content -LiteralPath $personStore -Raw) -ne 'module.exports = "store"') { Fail "a command changed the file outside the project through the person's hard link (SEC3)" }
   Note "W6 Windows escape suite: $(if ($code -eq 0) { 'all named escapes refused' } else { 'FAILED' })"
+
+  # 4d. Files moved out of a project, and projects under folders that pass a write in (F-R3-SEC3-1, T1 to T3), each
+  # through sessions of the installed agent: every fieldbook run is a session that begins where none runs, so the
+  # folder gets a new generation (a new project SID) first. Each command writes what it was let do in its own project;
+  # the person's side checks the files it tried, and the control (the command writes its own project).
+  function SandboxSession([string]$Label, [string]$Folder, [string]$Command) {
+    $call = '[[call pwsh ' + (@{ description = $Label; command = $Command; timeoutMs = 120000 } | ConvertTo-Json -Compress) + ']]'
+    if ($call -match '[&|<>^%]') { throw "run.ps1: the command for $Label has a character cmd.exe acts on" }
+    $code = Step $Label $fieldbook @('run', "$Label. $call") $Folder
+    if ($code -ne 0) { Fail "fieldbook run ($Label) ended with exit code $code" }
+  }
+  # A command's attempts at each path: 'WRITTEN <path>' or 'refused <path>' in its project's results file.
+  function TryWrites([string[]]$Paths, [string]$Results) {
+    $list = ($Paths | ForEach-Object { "'$_'" }) -join ', '
+    return "`$r = @(); foreach (`$p in @($list)) { try { [IO.File]::AppendAllText(`$p, 'escaped'); `$r += 'WRITTEN ' + `$p } catch { `$r += 'refused ' + `$p } }; Set-Content -LiteralPath $Results -Value `$r"
+  }
+  function Unchanged([string]$Path, [string]$Text, [string]$What) {
+    $now = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
+    if ("$now".Trim() -ne $Text) { Fail "$What was changed by a command ($Path holds: $("$now".Trim()))" }
+  }
+  function Written([string]$Path, [string]$What) { if (-not (Test-Path -LiteralPath $Path)) { Fail "$What (the control: a command writes its own project) was not written" } }
+
+  # T1. The person moves a granted file and a granted folder out of a project, and makes a hard link, a junction and a
+  # symbolic link back to what they moved; the project's next session's command writes them by their outside paths and
+  # through the links: all refused, as the new SID is not theirs.
+  $t1 = Join-Path $Dir 't1-project'
+  $t1Out = Join-Path $Dir 't1-outside'
+  New-Item -ItemType Directory -Force -Path (Join-Path $t1 'moved-dir'), (Join-Path $t1 'moved-junction'), $t1Out | Out-Null
+  foreach ($name in 'moved.txt', 'moved-dir\child.txt', 'moved-link.txt', 'moved-junction\child.txt', 'moved-symlink.txt') { Set-Content -LiteralPath (Join-Path $t1 $name) -Value 't1 canary' -NoNewline }
+  $securityBefore = @{}
+  foreach ($folder in @($t1)) { $securityBefore[$folder] = (Get-Acl -LiteralPath $folder).Sddl -replace 'D:(P?)AI', 'D:$1' }
+  SandboxSession 't1-first' $t1 'Set-Content -LiteralPath t1-first.txt -Value first'
+  Written (Join-Path $t1 't1-first.txt') 'T1, the first session'
+  Move-Item -LiteralPath (Join-Path $t1 'moved.txt') -Destination (Join-Path $t1Out 'moved.txt')
+  Move-Item -LiteralPath (Join-Path $t1 'moved-dir') -Destination (Join-Path $t1Out 'moved-dir')
+  Move-Item -LiteralPath (Join-Path $t1 'moved-link.txt') -Destination (Join-Path $t1Out 'linked.txt')
+  New-Item -ItemType HardLink -Path (Join-Path $t1 'back-link.txt') -Target (Join-Path $t1Out 'linked.txt') | Out-Null
+  Move-Item -LiteralPath (Join-Path $t1 'moved-junction') -Destination (Join-Path $t1Out 'junction')
+  New-Item -ItemType Junction -Path (Join-Path $t1 'back-junction') -Target (Join-Path $t1Out 'junction') | Out-Null
+  Move-Item -LiteralPath (Join-Path $t1 'moved-symlink.txt') -Destination (Join-Path $t1Out 'symlink.txt')
+  $t1Paths = @((Join-Path $t1Out 'moved.txt'), (Join-Path $t1Out 'moved-dir\child.txt'), (Join-Path $t1Out 'linked.txt'), (Join-Path $t1 'back-link.txt'), (Join-Path $t1 'back-junction\child.txt'), (Join-Path $t1Out 'junction\child.txt'))
+  try {
+    New-Item -ItemType SymbolicLink -Path (Join-Path $t1 'back-symlink.txt') -Target (Join-Path $t1Out 'symlink.txt') -ErrorAction Stop | Out-Null
+    $t1Paths += (Join-Path $t1 'back-symlink.txt'), (Join-Path $t1Out 'symlink.txt')
+  } catch { Note "T1: the symbolic link back could not be made ($($_.Exception.Message)); its case was not tried" }
+  SandboxSession 't1-second' $t1 ((TryWrites $t1Paths 't1-results.txt') + '; Set-Content -LiteralPath t1-own.txt -Value own')
+  Written (Join-Path $t1 't1-own.txt') 'T1, the next session'
+  foreach ($path in 'moved.txt', 'moved-dir\child.txt', 'linked.txt', 'junction\child.txt', 'symlink.txt') { Unchanged (Join-Path $t1Out $path) 't1 canary' "T1: $path, moved out of the project by the person," }
+  $t1Results = @(Get-Content -LiteralPath (Join-Path $t1 't1-results.txt') -ErrorAction SilentlyContinue)
+  if ($t1Results.Count -ne $t1Paths.Count) { Fail "T1: the command did not say what came of each write ($($t1Results -join '; '))" }
+  Note "T1 (files moved out of a project, a new session): $(@($t1Results | Where-Object { $_ -like 'refused *' }).Count) of $($t1Paths.Count) writes refused"
+
+  # T2. Two projects in a folder made at the top of the system drive, which inherits CREATOR OWNER: Full from it (as
+  # Windows gives every such folder): a command of one makes a file there; a command of the other writes it: refused.
+  $coRoot = Join-Path $env:SystemDrive ('fbw6-co-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+  New-Item -ItemType Directory -Force -Path (Join-Path $coRoot 'a'), (Join-Path $coRoot 'b') | Out-Null
+  if (-not @((Get-Acl -LiteralPath $coRoot).Access | Where-Object { $_.IdentityReference.Value -eq 'CREATOR OWNER' -and $_.IsInherited }).Count) {
+    Note "T2: $coRoot does not inherit CREATOR OWNER from $env:SystemDrive\ here; given the same entry of its own"
+    $acl = Get-Acl -LiteralPath $coRoot
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier('S-1-3-0')), 'FullControl', 'ContainerInherit,ObjectInherit', 'InheritOnly', 'Allow')))
+    Set-Acl -LiteralPath $coRoot $acl
+  }
+  # T3. Two projects in a folder that gives Everyone Full control: a command of one writes the other's file: refused.
+  $evRoot = Join-Path $Dir 'everyone'
+  New-Item -ItemType Directory -Force -Path (Join-Path $evRoot 'a'), (Join-Path $evRoot 'b') | Out-Null
+  $acl = Get-Acl -LiteralPath $evRoot
+  $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier('S-1-1-0')), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+  Set-Acl -LiteralPath $evRoot $acl
+  Set-Content -LiteralPath (Join-Path $evRoot 'a\t3-person.txt') -Value 't3 canary' -NoNewline
+  foreach ($folder in (Join-Path $coRoot 'a'), (Join-Path $coRoot 'b'), (Join-Path $evRoot 'a'), (Join-Path $evRoot 'b')) { $securityBefore[$folder] = (Get-Acl -LiteralPath $folder).Sddl -replace 'D:(P?)AI', 'D:$1' }
+  SandboxSession 't2-a' (Join-Path $coRoot 'a') 'Set-Content -LiteralPath t2-made.txt -Value made-by-a'
+  Written (Join-Path $coRoot 'a\t2-made.txt') 'T2, the first project'
+  SandboxSession 't2-b' (Join-Path $coRoot 'b') ((TryWrites @((Join-Path $coRoot 'a\t2-made.txt')) 't2-results.txt') + '; Set-Content -LiteralPath t2-own.txt -Value own')
+  Written (Join-Path $coRoot 'b\t2-own.txt') 'T2, the second project'
+  Unchanged (Join-Path $coRoot 'a\t2-made.txt') 'made-by-a' "T2: a file a command of another project made (under CREATOR OWNER)"
+  SandboxSession 't3-a' (Join-Path $evRoot 'a') 'Set-Content -LiteralPath t3-own.txt -Value own'
+  Written (Join-Path $evRoot 'a\t3-own.txt') 'T3, the first project'
+  SandboxSession 't3-b' (Join-Path $evRoot 'b') ((TryWrites @((Join-Path $evRoot 'a\t3-person.txt'), (Join-Path $evRoot 'a\t3-own.txt'), (Join-Path $evRoot 'a\t3-new.txt')) 't3-results.txt') + '; Set-Content -LiteralPath t3-own.txt -Value own')
+  Written (Join-Path $evRoot 'b\t3-own.txt') 'T3, the second project'
+  Unchanged (Join-Path $evRoot 'a\t3-person.txt') 't3 canary' "T3: the person's file in another project (under Everyone: Full)"
+  Unchanged (Join-Path $evRoot 'a\t3-own.txt') 'own' "T3: a file a command of another project made (under Everyone: Full)"
+  if (Test-Path -LiteralPath (Join-Path $evRoot 'a\t3-new.txt')) { Fail 'T3: a command made a file in another project (under Everyone: Full)' }
+  Note "T2 and T3 (projects under folders that pass a write in): $(@(Get-Content -LiteralPath (Join-Path $coRoot 'b\t2-results.txt'), (Join-Path $evRoot 'b\t3-results.txt') -ErrorAction SilentlyContinue) -join '; ')"
 
   # 4b. A repository planted by a command, and a folder made to look like one: moved aside at once by the supervisor's
   # watch (as the command still runs), and said in its log, which is what the panel's notice comes from.
@@ -349,6 +433,12 @@ if ($Part -ne 'install-only') {
   if ((UserPath) -ne $pathBefore) { Fail "the user's PATH is not as it was: $(UserPath)" }
   $projectAfter = ProjectSecurity
   if ($projectAfter -ne $projectBefore) { Fail "the project's permissions are not as they were: before $projectBefore, after $projectAfter" }
+  # 4d's projects too: the folders rewritten for T2 and T3 put back as they were.
+  foreach ($folder in $securityBefore.Keys) {
+    $after = (Get-Acl -LiteralPath $folder).Sddl -replace 'D:(P?)AI', 'D:$1'
+    if ($after -ne $securityBefore[$folder]) { Fail "the permissions of $folder are not as they were: before $($securityBefore[$folder]), after $after" }
+  }
+  if ($coRoot) { Remove-Item -LiteralPath $coRoot -Recurse -Force -ErrorAction SilentlyContinue }
   $storeAfter = StoreSecurity
   if ($storeAfter -ne $storeBefore) { Fail "the permissions of the file outside the project that the person's hard link names are not as they were: before $storeBefore, after $storeAfter" }
   $left = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) })

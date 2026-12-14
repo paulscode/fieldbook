@@ -8,6 +8,10 @@
 //                                    [--extra <a further writable folder>]
 // --access: the runner waits for the supervisor's markers of each folder's permissions (W3); --session: the command's
 // DSH_SESSION_ID, whose proxy file it reads with per-site and every-site (the proxy folder in the data folder).
+// --access-ready <state folder>: the project as the supervisor last granted it, under the generation its record names
+// (each generation has its own project SID, which the runner reads from the marker): a markers' folder of this run's
+// own says the project is ready with that generation. The supervisor's own marker says stale once its session is over,
+// and these probes are not a session of the agent; what the command's token carries is what a session's would.
 import { Buffer } from 'node:buffer'
 import { spawn, spawnSync } from 'node:child_process'
 import console from 'node:console'
@@ -18,6 +22,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { clearInterval, setInterval, setTimeout } from 'node:timers'
+import { pathToFileURL } from 'node:url'
 
 const args = process.argv.slice(2)
 const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback)
@@ -40,9 +45,23 @@ const FIXED = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc'
 const extra = option('--extra', undefined)
 const write = (...roots) => [...FIXED, '--tmpfs', '/tmp', ...[...roots, ...(extra === undefined ? [] : [extra])].flatMap((root) => ['--bind', root, root])]
 
+// The markers' folder the runner is given: the one named, or one of this run's own (--access-ready).
+let accessDir = option('--access', undefined)
+const accessReady = option('--access-ready', undefined)
+if (accessReady !== undefined) {
+  const record = JSON.parse(readFileSync(join(accessReady, 'windows-access.json'), 'utf8'))
+  const key = (path) => path.replace(/\\+$/, '').toLowerCase()
+  const granted = (record.projects ?? []).find((each) => key(each.real) === key(project))
+  if (typeof granted?.generation !== 'string') throw new Error(`cases.mjs: the access record in ${accessReady} has no generation for ${project} (granted as ${String(granted?.real)})`)
+  const runnerModule = await import(pathToFileURL(script).href)
+  accessDir = join(option('--scratch', dirname(project)), 'w6-markers')
+  mkdirSync(accessDir, { recursive: true })
+  writeFileSync(join(accessDir, runnerModule.projectWriteSid(project)), `ready ${granted.generation}\n`)
+}
+
 function options(extra = {}) {
   const network = option('--network', 'ask')
-  const access = option('--access', undefined)
+  const access = accessDir
   const value = {
     v: 1, account: sandbox, group: option('--group', 'fieldbook-sandboxes'), passwordFile: option('--password-file', join(fb, 'config', `${sandbox}.dpapi`)), node, koffi: join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'), network,
     ...(network === 'per-site' || network === 'every-site' ? { proxy: { portsDir: join(data, 'proxy') } } : {}),
