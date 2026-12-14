@@ -347,6 +347,28 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
     expect(backend.state.get(PROJECT)).toContain(grantOf(sidOf(three)))
   })
 
+  it('records what a folder under one that passes writes in was before its first write, so that a grant cut short puts it back (T2)', async () => {
+    const under = `D:AI(A;OICIIOID;GA;;;CO)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`
+    const backend = memoryBackend({ [PROJECT]: under, [`${PROJECT}\\.git`]: BEFORE }, { failOn: PROJECT })
+    const { access, stateDir, marker } = keeper(backend)
+    await access.open()
+    await access.started(PROJECT, 's1')
+    expect(marker(PROJECT)).toMatch(/^failed /)
+    const kept = await readAccessRecord(accessRecordFile(stateDir))
+    expect(kept.projects[0]?.rootBefore).toBe(under)
+    // Granted after all: what it was goes back at uninstall.
+    const fine = memoryBackend({ [PROJECT]: under, [`${PROJECT}\\.git`]: BEFORE })
+    const { access: again } = keeper(fine)
+    await again.open()
+    await again.started(PROJECT, 's1')
+    expect(fine.state.get(PROJECT)).toMatch(/^D:PAI/)
+    expect(fine.state.get(PROJECT)).toContain(`(A;OICIIO;GA;;;${PERSON})`)
+    expect(fine.state.get(PROJECT)).not.toContain(';CO)')
+    expect(again.record.projects[0]?.rootBefore).toBe(under)
+    expect((await removeAllAccess(fine, again.record)).failed).toEqual([])
+    expect(fine.state.get(PROJECT)).toBe('D:AI')
+  })
+
   it("gives a record from before generations one at the next start, its folder-only SID's entry taken off", async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     const { access, stateDir, marker } = keeper(backend)

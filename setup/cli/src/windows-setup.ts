@@ -471,7 +471,7 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
       if ((await setup.stopAgent()) === 'busy') return 'busy'
       let applied: Awaited<ReturnType<typeof reapplyAccess>>
       try {
-        applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid: group, personSid, home, readFolders, save: (planned) => writeAccessRecord(recordFile, planned) })
+        applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid: group, personSid, home, readFolders, accountSids: native.accountSids(), save: (planned) => writeAccessRecord(recordFile, planned) })
       } catch (error) {
         return { error }
       }
@@ -523,7 +523,7 @@ export async function grantWindowsReadsAgain(
     // Under the access lock, from the agent's stop to the record's write (as setup's step 2).
     return await withAccessLock(paths.stateDir, async () => {
       if ((await stopAgent()) === 'busy') return 'busy'
-      const applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid, personSid, home: real.home, readFolders: real.readFolders, save: (planned) => writeAccessRecord(recordFile, planned) })
+      const applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid, personSid, home: real.home, readFolders: real.readFolders, accountSids: native.accountSids(), save: (planned) => writeAccessRecord(recordFile, planned) })
       await writeAccessRecord(recordFile, applied.record)
       return applied.failed.length === 0 ? 'done' : { failed: applied.failed.slice(0, 3).join('; ') }
     }, { waitMs: lockWaitMs })

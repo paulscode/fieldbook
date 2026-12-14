@@ -278,7 +278,7 @@ export function readsCovered(record: AccessRecord, { groupSid, home, readFolders
  * every recorded project granted again under the group's SID now, the entries of an earlier group taken off.
  * @returns the new record, and what failed.
  */
-export async function reapplyAccess(backend: AclBackend, record: AccessRecord, { groupSid, personSid, home, readFolders, now = Date.now(), scan, save }: { groupSid: string; personSid: string; home: string; readFolders: readonly string[]; now?: number; scan?: (folder: string) => Promise<ProjectScan>; save?: (record: AccessRecord) => Promise<unknown> }): Promise<{ readonly record: AccessRecord; readonly failed: readonly string[] }> {
+export async function reapplyAccess(backend: AclBackend, record: AccessRecord, { groupSid, personSid, home, readFolders, now = Date.now(), scan, save, accountSids = [] }: { groupSid: string; personSid: string; home: string; readFolders: readonly string[]; now?: number; scan?: (folder: string) => Promise<ProjectScan>; save?: (record: AccessRecord) => Promise<unknown>; accountSids?: readonly string[] }): Promise<{ readonly record: AccessRecord; readonly failed: readonly string[] }> {
   const failed: string[] = []
   const old = recordedGroupSids(record).filter((sid) => sid !== groupSid)
   let reads: readonly PathRecord[] = record.reads
@@ -295,17 +295,30 @@ export async function reapplyAccess(backend: AclBackend, record: AccessRecord, {
     failed.push(...way.failed)
   }
   const plan = [...readPlan(home, readFolders, groupSid), ...ways]
-  // Recorded before they are written (`save`: setup's record), so that a setup cut short leaves none unrecorded.
-  await save?.({ ...record, reads: withPlannedReads(reads, plan) })
+  // What each project's folder was, where its grant will rewrite it (something from above passes in now), and the
+  // reads: recorded before they are written (`save`: setup's record), so that a setup cut short leaves none unrecorded.
+  const before = new Map<ProjectRecord, string>()
+  for (const project of record.projects) {
+    if (project.rootBefore !== undefined) continue
+    try {
+      const planned = await plannedGrant(backend, project.real, { groupSid, personSid, projectSid: project.ids.projectSid }, { earlier: project, accountSids })
+      if (planned.rootBefore !== undefined) before.set(project, planned.rootBefore)
+    } catch {
+      // Not to be read (gone, a drive unplugged): its grant says why, below.
+    }
+  }
+  const withBefore = (project: ProjectRecord): ProjectRecord => (before.has(project) ? { ...project, rootBefore: before.get(project) } : project)
+  await save?.({ ...record, projects: record.projects.map(withBefore), reads: withPlannedReads(reads, plan) })
   const granted = await grantReads(backend, reads, plan)
   failed.push(...granted.failed)
   const projects: ProjectRecord[] = []
-  for (const [at, project] of record.projects.entries()) {
+  for (const [at, recorded] of record.projects.entries()) {
+    const project = withBefore(recorded)
     const ids: AccessIds = { groupSid, personSid, projectSid: project.ids.projectSid }
     try {
       // What the others say now: those granted again already (as they came out), and those still to come.
       const others = linkedLookups([...projects, ...record.projects.slice(at + 1)])
-      const outcome = await grantProject(backend, { folder: project.folder, real: project.real, ids, earlier: project, now, scan, knownOriginal: others.knownOriginal, keep: others.keep, projectRoots: record.projects.map((each) => each.real) })
+      const outcome = await grantProject(backend, { folder: project.folder, real: project.real, ids, earlier: project, now, scan, knownOriginal: others.knownOriginal, keep: others.keep, projectRoots: record.projects.map((each) => each.real), accountSids })
       projects.push(outcome.record)
       failed.push(...outcome.failed)
     } catch (error) {
@@ -635,7 +648,7 @@ export class WindowsProjectAccess {
    */
   async #prepare(folder: string, real: string, fresh: boolean): Promise<void> {
     const now = this.#options.now?.() ?? Date.now()
-    let group: { readonly groupSid: string; readonly personSid: string }
+    let group: { readonly groupSid: string; readonly personSid: string; readonly accountSids?: readonly string[] }
     try {
       this.#ids ??= this.#options.ids()
       group = await this.#ids
@@ -657,20 +670,25 @@ export class WindowsProjectAccess {
       // folder as Windows names it, and the generation its marker names.
       const ids: AccessIds = { groupSid: group.groupSid, personSid: group.personSid, projectSid: projectWriteSid(real, generation) }
       const first = earlier === undefined || earlier.ids.groupSid !== ids.groupSid || earlier.ids.personSid !== ids.personSid || earlier.ids.projectSid !== ids.projectSid
+      const accountSids = group.accountSids ?? []
+      // What the grant is about to add (the new SID's entry among it), and what the folder's DACL was where it is to be
+      // rewritten (something from above passes in), recorded before anything is written: a grant cut short is still
+      // taken back, and the folder put back as it was.
+      const planned = await plannedGrant(this.#options.backend, real, ids, { earlier, accountSids })
+      const rootBefore = earlier?.rootBefore ?? planned.rootBefore
       if (first) {
-        // What the grant is about to add (the new SID's entry among it), recorded before anything is written: a grant
-        // cut short is still taken back.
-        const planned = await plannedGrant(this.#options.backend, real, ids)
         const provisional: ProjectRecord =
           earlier === undefined
-            ? { folder, real, ids, generation, root: planned.root, label: planned.label, protected: [], grantedAt: now, refreshedAt: 0 }
-            : { ...earlier, root: [...new Set([...earlier.root, ...planned.root])], label: earlier.label ?? planned.label, pendingGroupSid: ids.groupSid, pendingProjectSid: ids.projectSid }
+            ? { folder, real, ids, generation, root: planned.root, label: planned.label, protected: [], grantedAt: now, refreshedAt: 0, rootBefore }
+            : { ...earlier, root: [...new Set([...earlier.root, ...planned.root])], label: earlier.label ?? planned.label, pendingGroupSid: ids.groupSid, pendingProjectSid: ids.projectSid, rootBefore }
         await this.#commit((latest) => withProject(latest, provisional))
+      } else if (earlier.rootBefore === undefined && rootBefore !== undefined) {
+        await this.#commit((latest) => withProject(latest, { ...earlier, rootBefore }))
       }
       const outcome =
         first || earlier === undefined
-          ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real) })
-          : await refreshProject(this.#options.backend, earlier, { now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real) })
+          ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, rootBefore })
+          : await refreshProject(this.#options.backend, { ...earlier, rootBefore }, { now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids })
       await this.#commit((latest) => withProject(latest, outcome.record))
       const way = await this.#grantWay(real, ids.groupSid)
       const what = earlier === undefined ? 'granted to the sandbox' : first ? 'granted under a new generation' : 'looked through again'

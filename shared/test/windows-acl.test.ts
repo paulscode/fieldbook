@@ -8,7 +8,7 @@ import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
   ace, aclText, addToPath, grantReads, removeReads, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectWayFolders, wayOpen, wayPlan, projectLabel,
-  LINKED_LABEL, linkedFileAce, projectPlaces, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
+  LINKED_LABEL, linkedFileAce, passesIntoProject, plannedGrant, projectPlaces, rewrittenRoot, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
 import type { AclBackend, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
@@ -852,6 +852,79 @@ describe('hard-linked files in a project (SEC3)', () => {
   })
 })
 
+describe('a project under a folder that passes writes in (T2, T3)', () => {
+  const real = 'C:\\dev\\proj'
+  const ACCOUNT = 'S-1-5-21-4075944786-3062019446-399701093-1031'
+  // As Windows gives a folder made at the top of C: (CREATOR OWNER carried down: a command's file gets an entry for the
+  // account that made it), and one under a folder that gives Everyone Full control.
+  const UNDER_DRIVE = 'D:AI(A;OICIIOID;GA;;;CO)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;CIID;LC;;;BU)(A;CIIOID;DC;;;BU)(A;OICIID;0x1200a9;;;BU)'
+  const UNDER_EVERYONE = 'D:AI(A;OICIID;FA;;;WD)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;WD)'
+  const rewrite = { personSid: PERSON, accountSids: [ACCOUNT] }
+
+  it("rewrites the folder's DACL where CREATOR OWNER's, Everyone's or an account's entry would pass a write in: protected, CREATOR OWNER's for the person, Everyone's writes for Authenticated Users, the accounts' gone", () => {
+    const under = parseSddl(UNDER_DRIVE).dacl
+    if (under === null) throw new Error('no DACL')
+    expect(aclText('D', rewrittenRoot(under, rewrite) ?? under)).toBe(`D:PAI(A;OICIIO;GA;;;${PERSON})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;CI;LC;;;BU)(A;CIIO;DC;;;BU)(A;OICI;0x1200a9;;;BU)`)
+    const everyone = parseSddl(UNDER_EVERYONE).dacl ?? under
+    // Everyone's reads stay Everyone's: they give nothing to write.
+    expect(aclText('D', rewrittenRoot(everyone, rewrite) ?? everyone)).toBe('D:PAI(A;OICI;FA;;;S-1-5-11)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;WD)')
+    // An account's own entry (allowed anything) goes; a deny stays first, an explicit entry stays as it was.
+    const mixed = parseSddl(`D:AI(A;OICI;0x1301bf;;;${GROUP})(A;;FA;;;${ACCOUNT})(D;OICIID;WD;;;BU)(A;OICIID;FA;;;SY)`).dacl ?? under
+    expect(aclText('D', rewrittenRoot(mixed, rewrite) ?? mixed)).toBe(`D:PAI(D;OICI;WD;;;BU)(A;OICI;0x1301bf;;;${GROUP})(A;OICI;FA;;;SY)`)
+    // Nothing that passes in: left as it is (a project in the profile, CREATOR OWNER's reads, one not carried down).
+    for (const text of [ROOT_BEFORE, 'D:AI(A;OICIIOID;GR;;;CO)(A;OICIID;FA;;;SY)', 'D:AI(A;;FA;;;CO)(A;OICIID;FA;;;SY)', 'D:AI(A;OICIID;0x1200a9;;;WD)']) {
+      expect(rewrittenRoot(parseSddl(text).dacl ?? under, rewrite)).toBeUndefined()
+    }
+    expect(passesIntoProject(parseAce('(A;OICIIO;GA;;;CO)'), new Set())).toBe(true)
+    expect(passesIntoProject(parseAce('(A;OICI;0x100;;;WD)'), new Set())).toBe(true)
+    expect(passesIntoProject(parseAce(`(A;;0x1200a9;;;${ACCOUNT})`), new Set([ACCOUNT]))).toBe(true)
+    expect(passesIntoProject(parseAce('(D;OICI;FA;;;WD)'), new Set())).toBe(false)
+  })
+
+  it('grants such a project with its DACL rewritten in the same write, records what it was, and puts that back at Forget', async () => {
+    for (const before of [UNDER_DRIVE, UNDER_EVERYONE]) {
+      const backend = memoryBackend({ [real]: before })
+      const writes: { path: string; dacl?: string | undefined }[] = []
+      const watched: AclBackend = { ...backend, write: async (path, change) => (writes.push({ path, dacl: change.dacl }), backend.write(path, change)) }
+      const planned = await plannedGrant(watched, real, IDS, { accountSids: [ACCOUNT] })
+      expect(planned.rootBefore).toBe(before)
+      const { record, failed } = await grantProject(watched, { folder: real, real, ids: IDS, scan: scanOf([]), linked: async () => ({ files: [], count: 0, partial: false, unreadable: [] }), accountSids: [ACCOUNT] })
+      expect(failed).toEqual([])
+      expect(writes.filter((write) => write.path === real)).toHaveLength(1)
+      const dacl = parseSddl(backend.state.get(real) ?? '').dacl
+      expect(dacl?.flags).toBe('PAI')
+      expect(dacl?.aces.some((entry) => !entry.flags.includes('ID') && passesIntoProject(entry, new Set([ACCOUNT])))).toBe(false)
+      expect(dacl?.aces.some((entry) => entry.flags.includes('ID'))).toBe(false)
+      expect(backend.state.get(real)).toContain(`(A;OICI;0x1301bf;;;${PROJECT_SID})`)
+      expect(record.rootBefore).toBe(before)
+      // A refresh: nothing passes in any more, nothing written.
+      const quiet = writes.length
+      const again = await refreshProject(watched, record, { scan: scanOf([]), linked: async () => ({ files: [], count: 0, partial: false, unreadable: [] }), accountSids: [ACCOUNT] })
+      expect(writes.length).toBe(quiet)
+      expect(again.record.rootBefore).toBe(before)
+      // Forget: written as it was (its own entries, inheriting again: Windows works out the rest), once.
+      expect((await removeProjectAccess(watched, again.record)).failed).toEqual([])
+      expect(writes.slice(quiet)).toEqual([{ path: real, dacl: 'D:AI' }])
+    }
+  })
+
+  it('rewrites at a refresh where a folder above passes a write in since the grant, and records what it was', async () => {
+    const backend = memoryBackend({ [real]: ROOT_BEFORE })
+    const first = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: async () => ({ files: [], count: 0, partial: false, unreadable: [] }), accountSids: [ACCOUNT] })
+    expect(first.record.rootBefore).toBeUndefined()
+    expect(backend.state.get(real)).not.toMatch(/^D:P/)
+    // The folder above gives Everyone Full control now: the folder inherits it.
+    backend.state.set(real, (backend.state.get(real) ?? '').replace(/\(A;OICIID;FA;;;SY\)/, '(A;OICIID;FA;;;WD)(A;OICIID;FA;;;SY)'))
+    const again = await refreshProject(backend, first.record, { scan: scanOf([]), linked: async () => ({ files: [], count: 0, partial: false, unreadable: [] }), accountSids: [ACCOUNT] })
+    expect(again.failed).toEqual([])
+    expect(backend.state.get(real)).toMatch(/^D:PAI/)
+    expect(backend.state.get(real)).not.toContain(';WD)')
+    expect(backend.state.get(real)).toContain('(A;OICI;FA;;;S-1-5-11)')
+    // What it was: the folder's DACL then, Fieldbook's own entries out.
+    expect(again.record.rootBefore).toBe('D:AI(A;OICIID;FA;;;WD)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;S-1-5-21-4075944786-3062019446-399701093-1003)')
+  })
+})
+
 describe("the review's cases", () => {
   const real = 'C:\\Users\\you\\proj'
   const inherited = `D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`
@@ -1660,6 +1733,39 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect(await backend.read(join(base, 'behind', 'child', 'd.txt'))).toBe(behindBefore)
     expect((await removeProjectAccess(backend, second.record)).failed).toEqual([])
     expect(await backend.read(join(project, 'stays', 'a.txt'))).not.toContain(two)
+  })
+
+  it("rewrites a project under a folder that gives CREATOR OWNER and Everyone a write: nothing in it keeps Everyone's write, and Forget puts the folder and what is in it back exactly (T2, T3)", async () => {
+    const koffi = KOFFI as string
+    const backend = nativeAclBackend(koffi)
+    const personSid = currentUserSid(koffi)
+    const ids = { groupSid: 'S-1-5-21-999999999-888888888-777777777-5555', projectSid: 'S-1-4-31-32-2', personSid }
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-rewrite-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const above = join(base, 'above')
+    const project = join(above, 'project')
+    mkdirSync(join(project, 'sub'), { recursive: true })
+    writeFileSync(join(project, 'sub', 'made.txt'), 'x')
+    // The folder above: CREATOR OWNER and Everyone given Full control, carried down (a C:\tools-style folder).
+    await addToPath(backend, above, [ace('A', ['OI', 'CI', 'IO'], 0x10000000, 'S-1-3-0'), ace('A', ['OI', 'CI'], 0x1f01ff, 'S-1-1-0')])
+    const paths = [project, join(project, 'sub'), join(project, 'sub', 'made.txt')]
+    const before = await Promise.all(paths.map((path) => backend.read(path)))
+    expect(before[2]).toMatch(/\(A;ID;FA;;;WD\)/)
+    const granted = await grantProject(backend, { folder: project, real: project, ids, scan: scanOf([]), linked: async () => ({ files: [], count: 0, partial: false, unreadable: [] }) })
+    expect(granted.failed).toEqual([])
+    expect(granted.record.rootBefore).toBeDefined()
+    expect(await backend.read(project)).toMatch(/^D:PAI/)
+    for (const path of paths) {
+      const text = await backend.read(path)
+      expect(parseSddl(text).dacl?.aces.some((entry) => entry.sid === 'S-1-1-0' || entry.sid === 'S-1-3-0')).toBe(false)
+      expect(text).toContain(ids.projectSid)
+    }
+    expect(await backend.read(join(project, 'sub', 'made.txt'))).toMatch(/\(A;ID;FA;;;AU\)/)
+    expect((await removeProjectAccess(backend, granted.record)).failed).toEqual([])
+    const after = await Promise.all(paths.map((path) => backend.read(path)))
+    // As before, the DACLs' auto-inherited flag aside (taking entries back leaves it set, as run.ps1 says).
+    const plain = (text: string): string => text.replace(/^D:(P?)AI/, 'D:$1')
+    expect(after.map(plain)).toEqual(before.map(plain))
   })
 
   it('writes an entry on the way exactly: what is in the folder is not worked out again (SetSecurityInfo would)', async () => {
