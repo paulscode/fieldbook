@@ -374,7 +374,7 @@ describe("the sandbox's administrator step (before the install) and step 2, with
       expect(access.filter((line) => line.startsWith('agent'))).toHaveLength(1)
       expect(access.some((line) => line === `write ${setup.dshDir}`), agent).toBe(true)
       expect(readFileSync(accessRecordFile(paths.stateDir), 'utf8'), agent).not.toBe(recorded)
-      // (The folder itself cannot be gone through off Windows: a warning of its own, not that a session runs.)
+      // (The folder C:\\p is not there to go through: a warning of its own, not that a session runs.)
       expect(said, agent).not.toContain(`warn ${ACCESS_SKIPPED_BUSY}`)
       rmSync(root, { recursive: true, force: true })
       mkdirSync(root)
