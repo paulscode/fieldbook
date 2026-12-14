@@ -333,16 +333,16 @@ describe('hard-linked files in a project (SEC3)', () => {
     }
     const writes = backend.writes.length
     const refreshed = await refreshProject(backend, first.record, { scan: scanOf([git]), linked: finder })
-    expect(looked).toEqual([git.path])
+    expect(looked).toEqual([real, git.path])
     expect(backend.writes.slice(writes)).toEqual([later, git.path])
     expect(backend.state.get(later)).toContain('D:P')
     expect(refreshed.record.linked?.map((entry) => entry.path)).toEqual([later])
-    // Nothing new to write: not looked for.
+    // Every refresh looks again, so a link made between scans is protected before the next command.
     await refreshProject(backend, refreshed.record, { scan: scanOf([git]), linked: finder })
-    expect(looked).toEqual([git.path])
-    // A record from before SEC3 (no `linked`): looked for through the whole folder.
+    expect(looked).toEqual([real, git.path, real])
+    // A record from before SEC3 (no `linked`): looked for through the whole folder again.
     await refreshProject(backend, { ...refreshed.record, linked: undefined }, { scan: scanOf([git]), linked: finder })
-    expect(looked).toEqual([git.path, real])
+    expect(looked).toEqual([real, git.path, real, real])
   })
 
   it('protects anew under a new group from what each file was; one no longer linked stays protected while the folder is granted (no name outside it known), and is put back at Forget', async () => {

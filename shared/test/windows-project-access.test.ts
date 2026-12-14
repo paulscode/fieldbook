@@ -569,7 +569,7 @@ describe('the access lock, across processes (SEC4)', () => {
   })
 
   it('reopens and retries rather than saving a stale supervisor snapshot after a newer writer', async () => {
-    const backend = memoryBackend({ [PROJECT]: BEFORE })
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     const { access, stateDir, logs, marker } = keeper(backend)
     await access.open()
     await writeAccessRecord(accessRecordFile(stateDir), access.record)
@@ -584,7 +584,7 @@ describe('the access lock, across processes (SEC4)', () => {
   })
 
   it('allows an unlocked supervisor to save when the record revision has not changed', async () => {
-    const backend = memoryBackend({ [PROJECT]: BEFORE })
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     const { access, stateDir, marker } = keeper(backend)
     await access.open()
     access.markUnlockedRead()
