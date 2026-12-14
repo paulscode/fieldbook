@@ -291,7 +291,7 @@ interface Entry {
   /** The folder, and each path of the plan, as they were found (the folders' times as last compared). */
   identities: readonly Identity[]
   /** The names in the folder and in each folder on the way, as last compared: what is new is looked at. */
-  listings: ReadonlyMap<string, ReadonlySet<string>>
+  listings: ReadonlyMap<string, ReadonlyMap<string, string>>
   readonly lookedAt: number
   usedAt: number
 }
@@ -415,7 +415,9 @@ export class LinkedProtection {
   async #compare(entry: Entry, ms: number): Promise<'same' | 'grown' | 'moved'> {
     const now = await identify(entry.identities.map((identity) => identity.path))
     if (now === undefined || !now.every((identity, index) => identity.dev === entry.identities[index]?.dev && identity.ino === entry.identities[index]?.ino)) return 'moved'
-    const grown = now.filter((identity, index) => identity.folder && identity.mtime !== entry.identities[index]?.mtime)
+    // A folder kept read-only whole is not looked into: whatever is new in it is read-only with it.
+    const whole = new Set(entry.result.ok ? entry.result.plan.folders : [])
+    const grown = now.filter((identity, index) => identity.folder && !whole.has(identity.path) && identity.mtime !== entry.identities[index]?.mtime)
     if (grown.length === 0) return 'same'
     const deadline = Date.now() + ms
     const listings = new Map(entry.listings)
@@ -423,8 +425,9 @@ export class LinkedProtection {
       const names = await listNames(folder.path)
       const before = entry.listings.get(folder.path)
       if (names === undefined || before === undefined) return 'grown'
-      for (const name of names) {
-        if (before.has(name)) continue
+      // Each name new, or now another file (a file renamed over one that was there): looked at.
+      for (const [name, id] of names) {
+        if (before.get(name) === id) continue
         const left = deadline - Date.now()
         if (left <= 0 || !(await harmless(posix.join(folder.path, name), left))) return 'grown'
       }
@@ -510,9 +513,10 @@ export class LinkedProtection {
       const paths = [real, ...(result.ok ? [...result.plan.pins, ...result.plan.files, ...result.plan.folders] : [])]
       const identities = await identify(paths)
       // The names in the folder and in each folder on the way, to tell what is new later.
-      const listings = new Map<string, ReadonlySet<string>>()
+      const listings = new Map<string, ReadonlyMap<string, string>>()
+      const whole = new Set(result.ok ? result.plan.folders : [])
       for (const identity of identities ?? []) {
-        if (!identity.folder) continue
+        if (!identity.folder || whole.has(identity.path)) continue
         const names = await listNames(identity.path)
         if (names !== undefined) listings.set(identity.path, names)
       }
@@ -523,7 +527,7 @@ export class LinkedProtection {
     return this.#entry(real, shown, { ok: false, why: `its files changed while Fieldbook looked through it for ${WHAT}` }, last?.count ?? 0, [], [], this.#now())
   }
 
-  #entry(real: string, shown: string, result: LinkedPlanResult, count: number, examples: readonly string[], identities: readonly Identity[], lookedAt: number, listings: ReadonlyMap<string, ReadonlySet<string>> = new Map()): Entry {
+  #entry(real: string, shown: string, result: LinkedPlanResult, count: number, examples: readonly string[], identities: readonly Identity[], lookedAt: number, listings: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map()): Entry {
     return { real, shown, result, count, examples, identities, lookedAt, usedAt: this.#now(), listings }
   }
 
@@ -575,10 +579,22 @@ async function identify(paths: readonly string[]): Promise<Identity[] | undefine
   return identities
 }
 
-/** A folder's names, or `undefined` where it cannot be read. */
-async function listNames(folder: string): Promise<ReadonlySet<string> | undefined> {
+/**
+ * A folder's names, each with the device and inode of what it names, or `undefined` where it cannot be read. Only for
+ * the folder and the folders on the way, which are small: a name renamed over by another file is then told apart.
+ */
+async function listNames(folder: string): Promise<ReadonlyMap<string, string> | undefined> {
   try {
-    return new Set(await readdir(folder))
+    const names = new Map<string, string>()
+    for (const name of await readdir(folder)) {
+      try {
+        const stats = await lstat(posix.join(folder, name))
+        names.set(name, `${String(stats.dev)}:${String(stats.ino)}`)
+      } catch {
+        // Gone meanwhile: as if it never was (a name there again later is new).
+      }
+    }
+    return names
   } catch {
     return undefined
   }

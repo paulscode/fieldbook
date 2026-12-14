@@ -310,6 +310,28 @@ describe('LinkedProtection: the supervisor looks folders through and writes the 
     expect(looks).toBe(1)
   })
 
+  it('looks again where a hard link to elsewhere was renamed over a file that was there (same names, another file)', async () => {
+    const { folder, file, store } = project()
+    let looks = 0
+    const { findLinkedFiles } = await import('../src/linked-files.ts')
+    const protection = new LinkedProtection({ file, find: (real) => ((looks += 1), findLinkedFiles(real, { limit: Number.POSITIVE_INFINITY, mixed: true })) })
+    writeFileSync(join(folder, 'index.js'), 'own')
+    await protection.ensure(folder, 5000)
+    expect(looks).toBe(1)
+    // Outside the sandbox: a link to the store made beside, then renamed over index.js. The same names at the top.
+    linkSync(join(store, 'index.js'), join(folder, '.index.js.tmp'))
+    renameSync(join(folder, '.index.js.tmp'), join(folder, 'index.js'))
+    await protection.ensure(folder, 5000)
+    expect(looks).toBe(2)
+    expect(readFileSync(file, 'utf8')).toContain(`file ${folder}/index.js\n`)
+    // The same in a folder on the way (node_modules), over the file pnpm keeps there.
+    linkSync(join(store, 'index.js'), join(folder, 'node_modules', '.tmp'))
+    renameSync(join(folder, 'node_modules', '.tmp'), join(folder, 'node_modules', '.modules.yaml'))
+    await protection.ensure(folder, 5000)
+    // node_modules now holds nothing of the project's own: kept whole.
+    expect(readFileSync(file, 'utf8')).toContain(`dir ${folder}/node_modules\n`)
+  })
+
   it('makes no data folder: one that is not there (uninstalled) gets no plan', async () => {
     const { folder, root } = project()
     await new LinkedProtection({ file: join(root, 'gone', 'linked-files') }).ensure(folder, 5000)
