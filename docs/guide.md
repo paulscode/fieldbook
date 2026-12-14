@@ -194,13 +194,19 @@ What is different on Windows:
   access to it and labels it Low integrity (which also lets your own Low-integrity programs, such as a browser's
   sandboxed parts, write there), denies it every `.git` and the editor's settings in it, keeps it from changing the files in it that are hard links
   to files elsewhere (such as pnpm's `node_modules`), and looks it through again
-  before each turn; while the agent works there, a new repository is moved aside at once (see
-  [A new repository in the project](#a-new-repository-in-the-project)). A big folder takes a few seconds the first
-  time. Each session that begins there grants the folder anew, so a file or folder you move out of it is no longer
-  writable by the agent's commands. Where the folder above it lets anyone change what is made inside (`CREATOR OWNER`,
-  which a folder made at the top of a drive, such as `C:\dev`, inherits; or Everyone's write), Fieldbook changes the
-  folder's permissions so that those no longer pass into it, and puts them back as they were when you forget the
-  folder or uninstall. Fieldbook takes all of that back when you uninstall it.
+  each time the agent starts working there after a pause; while the agent works there, a new repository is moved
+  aside at once (see [A new repository in the project](#a-new-repository-in-the-project)). A big folder takes a few
+  seconds the first time, and again each time it gets new permissions (below); looking it through again takes less,
+  but grows with the folder (it reads every file's link count). From time to time, when no command of the agent's
+  runs in the folder (a background one included) and no session is open there, Fieldbook gives the folder new
+  permissions: a file or folder you move out of the folder is no longer writable by the agent's commands from then
+  on. Until then (at least as long as a command of the folder runs, and at most ten minutes after the folder was left
+  idle, or the first session after the agent restarts), the agent's commands in that folder can still write what you
+  moved out of it. Where the folder above it lets anyone change what is made inside (`CREATOR OWNER` or `OWNER
+  RIGHTS`, as a folder made at the top of a drive, such as `C:\dev`, inherits `CREATOR OWNER`; or Everyone's write),
+  Fieldbook changes the folder's permissions so that those no longer pass into it, and puts them back as they were
+  when you forget the folder or uninstall (unless you changed them since: then it takes off only its own). Fieldbook
+  takes all of that back when you uninstall it.
 - **Forgetting a folder.** **Forget this folder**, in the [Privacy panel](#the-privacy-panel), takes all of that back
   for the folder open in VS Code, now (not while a session runs there). The next session in that folder gives it
   again.

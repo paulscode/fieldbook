@@ -16,10 +16,12 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
 - **Windows, a preview:** setup (`setup.cmd`, Windows PowerShell 5.1) and the panel's first run install into
   `%LOCALAPPDATA%\Fieldbook`; the agent's commands run as a sandbox account of their own at Low integrity, kept off
   the network except through Fieldbook's proxy by Windows' filters, after one administrator (UAC) prompt; the folders you
-  open are given to that account and taken back by **Forget this folder** or uninstall; each session that begins in a
-  folder gives it a new project SID, so a file or folder you move out of it is no longer writable by later commands;
-  a folder whose parent passes a write to the sandbox (CREATOR OWNER's, as at the top of a drive, or Everyone's) is
-  made to stop inheriting it, and is put back as it was by **Forget this folder** or uninstall; commands are
+  open are given to that account and taken back by **Forget this folder** or uninstall; a folder gets new
+  permissions (a new project SID) from time to time when it is idle and no command of it runs, no more often than every
+  ten minutes, so a file or folder you move out of it is not writable by its commands from then on (until then, it still
+  is); a folder whose parent passes a write to the sandbox (CREATOR OWNER's or OWNER RIGHTS', as at the top of a
+  drive, or Everyone's) is made to stop inheriting it, and is put back as it was by **Forget this folder** or
+  uninstall; commands are
   PowerShell's; Undo and attaching go through Windows' handle-relative calls. A preview because the Windows sandbox
   has not yet passed an independent test of whether commands can get out of it: do not rely on it to contain commands
   you would not run yourself.
