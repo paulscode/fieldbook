@@ -24,7 +24,7 @@ import { dirname, join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
 import { LockTimeoutError, withLock } from '../agent/lock.ts'
-import { EMPTY_RECORD, grantProject, grantReads, plannedGrant, readPlan, refreshProject, removeProjectAccess, removeReads } from './acl.ts'
+import { EMPTY_RECORD, grantProject, grantReads, parseAce, plannedGrant, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce } from './acl.ts'
 import type { AccessIds, AccessRecord, AclBackend, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import type { LinkedFiles } from '../linked-files.ts'
 import { projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
@@ -216,6 +216,20 @@ export function linkedLookups(projects: readonly ProjectRecord[]): { readonly kn
 /** Every group SID the record names: an earlier setup's too. */
 export function recordedGroupSids(record: AccessRecord, current?: string): string[] {
   return [...new Set([...record.projects.flatMap((project) => [project.ids.groupSid, ...(project.pendingGroupSid === undefined ? [] : [project.pendingGroupSid])]), ...(current === undefined ? [] : [current])])]
+}
+
+/**
+ * Whether a record's reads hold every entry reapplyAccess would give for these folders under this group (readPlan: the
+ * folders, and those on the way to them in the profile, each with its own rights). An entry recorded with other
+ * rights does not count: one from before RIGHTS.folderOnTheWay, the attributes alone, does not let Node start on
+ * Windows before 11 24H2.
+ */
+export function readsCovered(record: AccessRecord, { groupSid, home, readFolders }: { groupSid: string; home: string; readFolders: readonly string[] }): boolean {
+  const key = (path: string): string => path.replace(/\\+$/, '').toLowerCase()
+  return readPlan(home, readFolders, groupSid).every((step) => {
+    const added = record.reads.filter((entry) => key(entry.path) === key(step.path)).flatMap((entry) => entry.added.map(parseAce))
+    return step.aces.every((wanted) => added.some((there) => sameAce(there, wanted)))
+  })
 }
 
 /**

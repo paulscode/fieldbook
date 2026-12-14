@@ -257,7 +257,7 @@ export { WINDOWS_RUNNER_SHA256, WINDOWS_RUNNER_SOURCE } from './windows/runner-d
 export { checkWindowsRunner, RUNNER_CHECK_TIMEOUT_MS, RUNNER_CHECK_WORD, windowsRunnerCheckOptions } from './windows/runner-check.ts'
 export type { CheckChild, CheckSpawn, RunnerCheck } from './windows/runner-check.ts'
 export { LockTimeoutError } from './agent/lock.ts'
-export { ACCESS_LOCK_FILE_NAME, accessLockFile, accessMarkersDir, accessRecordFile, openUnderAccessLock, readAccessRecord, reapplyAccess, recordedGroupSids, removeAllAccess, withAccessLock, writeAccessRecord } from './windows/project-access.ts'
+export { ACCESS_LOCK_FILE_NAME, accessLockFile, accessMarkersDir, accessRecordFile, openUnderAccessLock, readAccessRecord, reapplyAccess, readsCovered, recordedGroupSids, removeAllAccess, withAccessLock, writeAccessRecord } from './windows/project-access.ts'
 export { currentUserSid, keepStdioFromChildren, localAccountSid, localGroupSid, nativeAclBackend, readOwnerAndDacl, windowsSecurityFrom } from './windows/acl-native.ts'
 export { profileToolFolders } from './windows/acl.ts'
 export type { AccessRecord, AclBackend } from './windows/acl.ts'

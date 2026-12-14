@@ -164,6 +164,7 @@ const PUBLIC_API: string[] = [
   'LockTimeoutError',
   'readAccessRecord',
   'reapplyAccess',
+  'readsCovered',
   'recordedGroupSids',
   'removeAllAccess',
   'writeAccessRecord',

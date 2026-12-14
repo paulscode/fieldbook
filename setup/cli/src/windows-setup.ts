@@ -29,6 +29,7 @@ import {
   LockTimeoutError,
   nativeAclBackend,
   readAccessRecord,
+  readsCovered,
   reapplyAccess,
   removeAllAccess,
   SANDBOX_RECORD_KEY,
@@ -286,12 +287,11 @@ export const ACCESS_SKIPPED_FIX = 'Run fieldbook setup again once no session is 
 
 /**
  * Whether the grants a record holds miss something this run would give: a read of Node, DeepSeek Harness or the runner's
- * folder under the group's SID now, or a folder granted under another group's SID.
+ * folder, or an entry on a folder on the way to them, under the group's SID now and with the rights it gives now
+ * (readsCovered), or a folder granted under another group's SID.
  */
-export function accessStale(record: AccessRecord, groupSid: string, readFolders: readonly string[]): boolean {
-  const key = (path: string): string => path.replace(/\\+$/, '').toLowerCase()
-  const granted = new Set(record.reads.filter((entry) => entry.added.some((text) => text.endsWith(`;${groupSid})`))).map((entry) => key(entry.path)))
-  return readFolders.some((folder) => !granted.has(key(folder))) || record.projects.some((project) => project.ids.groupSid !== groupSid)
+export function accessStale(record: AccessRecord, groupSid: string, readFolders: readonly string[], home: string): boolean {
+  return !readsCovered(record, { groupSid, home, readFolders }) || record.projects.some((project) => project.ids.groupSid !== groupSid)
 }
 
 /** Everything step 2 needs. */
@@ -467,7 +467,7 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
   if (outcome === 'busy' || outcome === 'locked') {
     // The grants made before stand; where they are not for this DeepSeek Harness, Node and group, commands fail
     // until setup runs again.
-    const stale = accessStale(await readAccessRecord(recordFile), group, readFolders)
+    const stale = accessStale(await readAccessRecord(recordFile), group, readFolders, home)
     say.warn(outcome === 'busy' ? ACCESS_SKIPPED_BUSY : ACCESS_SKIPPED_LOCKED, ...(stale ? [ACCESS_STALE] : []), ACCESS_SKIPPED_FIX)
     return { finding: { ...none, kind: 'works', record, why: stale ? ACCESS_STALE_WHY : ACCESS_KEPT_WHY, accessSkipped: stale ? 'stale' : 'kept' }, changes }
   }

@@ -393,9 +393,17 @@ describe("the sandbox's administrator step (before the install) and step 2, with
     // Where those given before cover them, under this group: they stand, and it says so.
     const runnerDir = dirname(windowsRunnerPath(paths.dataDir))
     const covered: AccessRecord = { v: 1, projects: [project], reads: [setup.nodeDir, setup.dshDir, runnerDir].map((path) => ({ path, added: [`(A;OICI;0x1200a9;;;${GROUP})`] })) }
-    expect(accessStale(covered, GROUP, [setup.nodeDir, `${setup.dshDir}\\`, runnerDir])).toBe(false)
-    expect(accessStale(covered, 'S-1-5-21-9-9-9-9', [setup.nodeDir])).toBe(true)
-    expect(accessStale({ ...covered, projects: [{ ...project, ids: { ...project.ids, groupSid: 'S-1-5-21-9-9-9-9' } }] }, GROUP, [setup.nodeDir])).toBe(true)
+    expect(accessStale(covered, GROUP, [setup.nodeDir, `${setup.dshDir}\\`, runnerDir], 'C:\\Users\\you')).toBe(false)
+    expect(accessStale(covered, 'S-1-5-21-9-9-9-9', [setup.nodeDir], 'C:\\Users\\you')).toBe(true)
+    expect(accessStale({ ...covered, projects: [{ ...project, ids: { ...project.ids, groupSid: 'S-1-5-21-9-9-9-9' } }] }, GROUP, [setup.nodeDir], 'C:\\Users\\you')).toBe(true)
+    // Node in the profile: each folder on the way needs FILE_READ_ATTRIBUTES with SYNCHRONIZE recorded; the attributes
+    // alone, as a setup before that gave them, do not let Node start on Windows before 11 24H2, so they are stale.
+    const inProfile = 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data\\node'
+    const way = ['C:\\Users\\you\\AppData', 'C:\\Users\\you\\AppData\\Local', 'C:\\Users\\you\\AppData\\Local\\Fieldbook', 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data']
+    const withWay = (rights: string): AccessRecord => ({ v: 1, projects: [project], reads: [{ path: inProfile, added: [`(A;OICI;0x1200a9;;;${GROUP})`] }, ...way.map((path) => ({ path, added: [`(A;;${rights};;;${GROUP})`] }))] })
+    expect(accessStale(withWay('0x100080'), GROUP, [inProfile], 'C:\\Users\\you')).toBe(false)
+    expect(accessStale(withWay('0x80'), GROUP, [inProfile], 'C:\\Users\\you')).toBe(true)
+    expect(accessStale({ ...withWay('0x100080'), reads: withWay('0x100080').reads.slice(0, -1) }, GROUP, [inProfile], 'C:\\Users\\you')).toBe(true)
     writeFileSync(accessRecordFile(paths.stateDir), JSON.stringify(covered))
     const kept = await setUpWindowsSandbox(setup, { ...before, accountsReady: true })
     expect(kept.finding).toMatchObject({ kind: 'works', accessSkipped: 'kept', why: ACCESS_KEPT_WHY })
