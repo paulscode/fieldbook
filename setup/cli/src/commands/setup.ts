@@ -49,6 +49,7 @@ import {
   ServerAddressError,
   stopAgent,
   stopAgentIfIdle,
+  supervisorAlive,
   waitForApproval,
   writeFileAtomic,
   writeInstall,
@@ -653,6 +654,8 @@ class Setup {
    */
   async #stopAgentForAccess(): Promise<'stopped' | 'not-running' | 'busy'> {
     const outcome = await this.#stopAgentIfIdle()
+    // A supervisor that did not answer (busy giving a big folder its permissions, say) is not taken for none.
+    if (outcome !== 'busy' && (await supervisorAlive(this.#paths).catch(() => true))) return 'busy'
     if (outcome === 'stopped') {
       const again = this.#options.installOnly === true ? 'it starts again when a VS Code window or a fieldbook command needs it' : 'it starts again in step 6'
       this.#report.note(`Stopped the agent, which nothing used, while setup gives the sandbox's permissions again (the agent gives folders them too); ${again}.`)

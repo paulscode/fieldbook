@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { agentStatus, AgentError, findOrStartAgent, MAX_SUPERVISOR_STARTS, parseLauncherLine, stopAgent } from '../../src/agent/client.ts'
+import { agentStatus, AgentError, findOrStartAgent, MAX_SUPERVISOR_STARTS, parseLauncherLine, stopAgent, supervisorAlive } from '../../src/agent/client.ts'
 import { ControlRefusal, ControlServer } from '../../src/agent/control.ts'
 import type { ControlHandler } from '../../src/agent/control.ts'
 import { agentFiles } from '../../src/agent/files.ts'
@@ -196,6 +196,20 @@ async function sayingLauncher(line: string): Promise<{ command: string; args: st
   await writeFile(script, `import { appendFileSync } from 'node:fs'\nappendFileSync(${JSON.stringify(join(root, 'launches'))}, 'x')\nprocess.stdout.write(${JSON.stringify(`${line}\n`)})\n`)
   return { command: process.execPath, args: [script], launcher: true, env: { ...process.env, FIELDBOOK_HOME: root } }
 }
+
+describe('whether a supervisor is alive (setup and update give no permission beside one)', () => {
+  it('is none where nothing answers or is recorded, and one where agent.where names a live supervisor that does not answer, or one answers', async () => {
+    expect(await supervisorAlive(paths)).toBe(false)
+    // This test's own process stands for the supervisor: alive, recorded in agent.where, and not answering.
+    await writeWhere(agentFiles(paths).where, { version: 1, runDir: paths.runDir, ...(await thisMachine()), supervisor: await identityOf(process.pid) })
+    expect(await agentStatus(paths, { timeoutMs: 500 })).toBeUndefined()
+    expect(await supervisorAlive(paths)).toBe(true)
+    await rm(agentFiles(paths).where, { force: true })
+    expect(await supervisorAlive(paths)).toBe(false)
+    await supervisorOf(paths.dataDir)
+    expect(await supervisorAlive(paths)).toBe(true)
+  })
+})
 
 describe("a launcher's line", () => {
   it('names the supervisor by its ID, and its start time where the launcher read it', () => {

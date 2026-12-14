@@ -258,12 +258,13 @@ export interface WindowsNative {
  * could meet a folder's grant carried down to it by the other (the file left writable to the sandbox), and one's
  * record could overwrite the other's. Left as word that it was stopped on purpose, so that no VS Code window starts it
  * again meanwhile.
- * @returns `busy` where a session runs (or the agent would not stop): nothing is given then.
+ * @returns `busy` where a session runs, or the agent would not stop, or a supervisor is alive that did not answer:
+ * nothing is given then.
  */
 export type StopAgentFirst = () => Promise<'stopped' | 'not-running' | 'busy'>
 
-/** Said where a session runs, and the sandbox's permissions were not given again. */
-export const ACCESS_SKIPPED_BUSY = "A session is running in the agent, which gives folders the sandbox's permissions too, so they were not given again now."
+/** Said where a session runs (or the agent is there and would not stop), and the permissions were not given again. */
+export const ACCESS_SKIPPED_BUSY = "The agent is working (a session is running in it, or it did not answer), and it gives folders the sandbox's permissions too, so they were not given again now."
 /** What to do then. */
 export const ACCESS_SKIPPED_FIX = 'Run fieldbook setup again once no session is running (fieldbook agent status says): it gives them then.'
 

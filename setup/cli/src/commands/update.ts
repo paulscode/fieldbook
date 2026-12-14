@@ -13,7 +13,7 @@
 //   5. removing the old versions once nothing uses them, and a new Node, which today only setup.sh can install.
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { agentStatus, canonicalJson, clearStoppedOnPurpose, isWindowsSandboxRecord, makeRunFolder, markStoppedOnPurpose, planStart, readInstall, stopAgent, windowsKoffiFolder, writeFileAtomic, writeInstall } from '@fieldbook/shared'
+import { agentStatus, canonicalJson, clearStoppedOnPurpose, isWindowsSandboxRecord, makeRunFolder, markStoppedOnPurpose, planStart, readInstall, stopAgent, supervisorAlive, windowsKoffiFolder, writeFileAtomic, writeInstall } from '@fieldbook/shared'
 import type { FieldbookPaths, InstallRecord } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
@@ -170,7 +170,8 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
     // stopped before the install, and is stopped again, or found not running, right before: the person may have
     // started it meanwhile, and its supervisor changes the same permissions and record (StopAgentFirst).
     if (install.sandbox !== null && isWindowsSandboxRecord(install.sandbox)) {
-      const stopAgent = async (): Promise<'stopped' | 'busy'> => ((await stopIfIdle(paths, report)) ? 'stopped' : 'busy')
+      // A supervisor that did not answer (busy giving a big folder its permissions, say) is not taken for none.
+      const stopAgent = async (): Promise<'stopped' | 'busy'> => ((await stopIfIdle(paths, report)) && !(await supervisorAlive(paths).catch(() => true)) ? 'stopped' : 'busy')
       const regranted = await grantWindowsReadsAgain(paths, env, { nodeDir: paths.nodeDir(install.node.version), dshDir: root }, { stopAgent, native: io.windowsNative?.(windowsKoffiFolder(root)) })
       if (regranted === 'done') report.ok("The sandbox may read DeepSeek Harness again")
       else if (regranted === 'busy') report.warn(`${ACCESS_SKIPPED_BUSY} Until they are, the sandbox may not read the DeepSeek Harness just installed.`, ACCESS_SKIPPED_FIX)

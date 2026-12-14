@@ -476,7 +476,7 @@ describe('fieldbook update', () => {
    * folders' permissions; update run with koffi's calls stood in for: what was asked, in order (the stand-in agent's
    * stops among the permissions' reads and writes), and the record before and after.
    */
-  async function windowsUpdate(agent: { sessionsRunning: number[] } | undefined) {
+  async function windowsUpdate(agent: { sessionsRunning: number[]; goesAtStop?: number } | undefined) {
     const nodeDir = privateNode()
     await saveConfig(paths.configJson, defaultConfig('YOUR-SERVER.local'))
     const sandbox = { windowsRunner: join(paths.dataDir, 'windows', 'fieldbook-runner.mjs'), koffi: join(paths.dshDir('0.2.2-rc.5'), 'node_modules', 'koffi'), groupSid: 'S-1-5-21-1-2-3-1009' }
@@ -485,18 +485,21 @@ describe('fieldbook update', () => {
     mkdirSync(paths.stateDir, { recursive: true })
     writeFileSync(accessRecordFile(paths.stateDir), record)
     const asked: string[] = []
-    // An agent whose supervisor is still there after its stop (as one started again meanwhile would be), with the
-    // sessions it says run at each look.
+    // An agent whose supervisor is still there after its stop (as one started again meanwhile would be) until its stop
+    // number `goesAtStop`, with the sessions it says run at each look.
     let listening: ControlServer | undefined
     if (agent !== undefined) {
       await makeRunFolder(paths.runDir)
       const files = agentFiles(paths)
       let looks = 0
+      let stops = 0
       const server = await ControlServer.listen(files.socket, files.socketLock, {
         ping: () => ({ supervisorPid: GONE_PID }),
         status: () => ({ state: 'ready', supervisorPid: GONE_PID, startedAt: '2026-12-03T10:00:00.000Z', dataDir: paths.dataDir, sessionsRunning: agent.sessionsRunning[Math.min(looks++, agent.sessionsRunning.length - 1)] ?? 0, jobsRunning: 0 }),
         stop: async () => {
           asked.push(`agent stop (${(await readStoppedOnPurpose(paths))?.by ?? 'no word'})`)
+          stops += 1
+          if (stops === agent.goesAtStop) setImmediate(() => void listening?.close())
           return { stopping: true }
         },
       })
@@ -529,7 +532,7 @@ describe('fieldbook update', () => {
   }
 
   it("Windows: gives the sandbox's permissions again only once the agent, stopped before the install and started again since, is stopped again", async () => {
-    const { asked, stdout, record, recordNow } = await windowsUpdate({ sessionsRunning: [0] })
+    const { asked, stdout, record, recordNow } = await windowsUpdate({ sessionsRunning: [0], goesAtStop: 2 })
     // Stopped before DeepSeek Harness's install, and again right before the permissions: none read or written before.
     expect(asked.slice(0, 2)).toEqual(['agent stop (fieldbook update)', 'agent stop (fieldbook update)'])
     expect(asked.slice(2).some((line) => line.startsWith('write '))).toBe(true)
@@ -553,5 +556,11 @@ describe('fieldbook update', () => {
     expect(stdout).toContain(`! ${ACCESS_SKIPPED_BUSY} Until they are, the sandbox may not read the DeepSeek Harness just installed.`)
     expect(stdout).toContain(ACCESS_SKIPPED_FIX)
     expect(stdout).not.toContain('The sandbox may read DeepSeek Harness again')
+  })
+  it('Windows: gives no permission where a supervisor is still there once stopped (another, or one that did not go)', async () => {
+    const { asked, stdout, record, recordNow } = await windowsUpdate({ sessionsRunning: [0] })
+    expect(asked).toEqual(['agent stop (fieldbook update)', 'agent stop (fieldbook update)'])
+    expect(recordNow).toBe(record)
+    expect(stdout).toContain(`! ${ACCESS_SKIPPED_BUSY}`)
   })
 })

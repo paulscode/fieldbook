@@ -208,6 +208,14 @@ async function liveSupervisor(paths: FieldbookPaths, files: AgentFiles): Promise
 }
 
 /**
+ * Whether a supervisor of this home is alive, whether or not it answers: one busy (or paused) may let its status time
+ * out, which `agentStatus` takes for none. For a step that must not run beside it, not only beside one that answers.
+ */
+export async function supervisorAlive(paths: FieldbookPaths): Promise<boolean> {
+  return (await liveSupervisor(paths, await locateAgent(paths))) !== undefined
+}
+
+/**
  * Sign in to the agent if it is running and ready, and never start one: for a check that must not change what runs
  * (`fieldbook doctor`).
  * @returns the connection, or `undefined` when no agent is ready.
