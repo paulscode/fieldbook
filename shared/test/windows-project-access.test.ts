@@ -41,7 +41,7 @@ function memoryBackend(initial: Record<string, string>, { failOn }: { failOn?: s
   }
 }
 
-function keeper(backend: AclBackend, { scan, groupSid = GROUP }: { scan?: (folder: string) => Promise<ProjectScan>; groupSid?: string } = {}): { access: WindowsProjectAccess; stateDir: string; marker: (folder: string) => string | undefined; logs: string[] } {
+function keeper(backend: AclBackend, { scan, groupSid = GROUP, lockStepMs, stopped }: { scan?: (folder: string) => Promise<ProjectScan>; groupSid?: string; lockStepMs?: number; stopped?: () => boolean } = {}): { access: WindowsProjectAccess; stateDir: string; marker: (folder: string) => string | undefined; logs: string[] } {
   const stateDir = mkdtempSync(join(testFolder(), 'fbwa-'))
   cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
   const logs: string[] = []
@@ -52,6 +52,8 @@ function keeper(backend: AclBackend, { scan, groupSid = GROUP }: { scan?: (folde
     log: (line) => logs.push(line),
     realFolder: async (folder) => folder,
     scan: scan ?? (async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] })),
+    ...(lockStepMs === undefined ? {} : { lockStepMs }),
+    ...(stopped === undefined ? {} : { stopped }),
   })
   // The markers' folder as the runner reads it: by the folder's SID, in win32 terms, which is one file name here.
   const marker = (folder: string): string | undefined => {
@@ -568,30 +570,72 @@ describe('the access lock, across processes (SEC4)', () => {
     expect(said.at(-1)).toBe(`windows access: ${accessLockFile(stuck.stateDir)} was held for 0 s; the record is read without it`)
   })
 
-  it('reopens and retries rather than saving a stale supervisor snapshot after a newer writer', async () => {
-    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
-    const { access, stateDir, logs, marker } = keeper(backend)
-    await access.open()
-    await writeAccessRecord(accessRecordFile(stateDir), access.record)
-    access.markUnlockedRead()
-    await writeAccessRecord(accessRecordFile(stateDir), { ...access.record, reads: [{ path: 'C:\\newer', added: [] }] })
-    await access.started(PROJECT, 'stale-write')
-    expect((await readAccessRecord(accessRecordFile(stateDir))).reads.map((entry) => entry.path)).toEqual(['C:\\newer'])
-    expect(logs.some((line) => line.includes('will reopen it rather than overwrite it'))).toBe(true)
-    expect(logs.some((line) => line.includes('StaleAccessRecordError'))).toBe(false)
-    expect(marker(PROJECT)).toBe('ready\n')
-    expect((await readAccessRecord(accessRecordFile(stateDir))).projects).toHaveLength(1)
+  it('never brings back what a writer holding the lock took out, however often a supervisor that read without the lock saves (B saves, A removes, B saves again)', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [OTHER]: BEFORE, [`${OTHER}\\.git`]: BEFORE })
+    const { access, stateDir, marker, logs } = keeper(backend, { lockStepMs: 20 })
+    const gone = ['C:\\Users\\you\\r1', 'C:\\Users\\you\\r2', 'C:\\Users\\you\\r3'].map((real) => ({ folder: real, real, ids: { groupSid: GROUP, personSid: PERSON, projectSid: projectWriteSid(real) }, root: [], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }))
+    await writeAccessRecord(accessRecordFile(stateDir), { v: 1, projects: gone, reads: [] })
+    // A (setup, uninstall, or the review's stand-in for them) takes the lock and reads the record, and keeps the lock.
+    let removeNow!: () => void
+    let removed!: () => void
+    const wasRemoved = new Promise<void>((resolve) => (removed = resolve))
+    const writer = withAccessLock(stateDir, async () => {
+      const seen = await readAccessRecord(accessRecordFile(stateDir))
+      await new Promise<void>((resolve) => (removeNow = resolve))
+      await writeAccessRecord(accessRecordFile(stateDir), { ...seen, projects: [] })
+      removed()
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    // B, the supervisor, waits for the lock for its first read, then reads without it.
+    await openUnderAccessLock(access, stateDir, { waitMs: 50, stepMs: 10 })
+    expect(access.record.projects).toHaveLength(3)
+    // B's session begins: it saves (or, holding to the lock, waits to), while A still holds the lock.
+    const first = access.started(PROJECT, 's1')
+    await Promise.race([first, new Promise((resolve) => setTimeout(resolve, 300))])
+    // Nothing granted, and its commands waiting, while it cannot save.
+    expect(marker(PROJECT)).toBe('pending\n')
+    expect(backend.state.get(PROJECT)).toBe(BEFORE)
+    // A takes the three projects out, and lets the lock go.
+    removeNow()
+    await wasRemoved
+    await writer
+    await first
+    // B saves again: a second session, in another folder.
+    await access.started(OTHER, 's2')
+    await access.settled()
+    const kept = await readAccessRecord(accessRecordFile(stateDir))
+    expect(kept.projects.map((project) => project.real).sort()).toEqual([OTHER, PROJECT])
+    expect(access.record.projects.map((project) => project.real).sort()).toEqual([OTHER, PROJECT])
+    expect(marker(PROJECT)).toMatch(/^ready/)
+    expect(marker(OTHER)).toMatch(/^ready/)
+    expect(logs.some((line) => line.includes('changed by another process'))).toBe(true)
   })
 
-  it('allows an unlocked supervisor to save when the record revision has not changed', async () => {
+  it('writes each record one revision past the one kept, whatever the record given says, and says which it wrote', async () => {
+    const stateDir = mkdtempSync(join(testFolder(), 'access-revision-'))
+    cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
+    const file = accessRecordFile(stateDir)
+    // Setup's way: one read, then a planned record and a record it builds anew, each written in turn.
+    const read = await readAccessRecord(file)
+    expect(await writeAccessRecord(file, { ...read, reads: [{ path: 'C:\\planned', added: [] }] })).toBe(1)
+    expect(await writeAccessRecord(file, { v: 1, projects: [], reads: [] })).toBe(2)
+    expect(await writeAccessRecord(file, read)).toBe(3)
+    expect((await readAccessRecord(file)).revision).toBe(3)
+  })
+
+  it('gives up a save that waits for the lock when the supervisor stops, having changed no permission', async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
-    const { access, stateDir, marker } = keeper(backend)
+    let stopping = false
+    const { access, stateDir, marker } = keeper(backend, { lockStepMs: 20, stopped: () => stopping })
     await access.open()
-    access.markUnlockedRead()
-    await access.started(PROJECT, 'unchanged-revision')
-    expect(marker(PROJECT)).toBe('ready\n')
-    expect((await readAccessRecord(accessRecordFile(stateDir))).projects).toHaveLength(1)
-    expect((await readAccessRecord(accessRecordFile(stateDir))).revision).toBe(1)
+    writeFileSync(accessLockFile(stateDir), `${process.pid}\n`)
+    const started = access.started(PROJECT, 's1')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    stopping = true
+    await started
+    expect(backend.state.get(PROJECT)).toBe(BEFORE)
+    expect(marker(PROJECT)).toMatch(/^failed .*Another process holds/)
+    rmSync(accessLockFile(stateDir))
   })
 
   it('gives up waiting when the supervisor stops, and reads nothing', async () => {
