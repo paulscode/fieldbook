@@ -134,7 +134,8 @@ if ($PersonLink) {
       $control = Join-Path $Project 'w6-supersede-control.txt'
       Set-Content -LiteralPath $control -Value 'control'
       $said = & $Node $supersede $Koffi $control 2>&1
-      if ($global:LASTEXITCODE -ne 1) { $failures.Add("control:supersede could not open an ordinary project file (exit $global:LASTEXITCODE; $said)") }
+      # Opened, as it says (exit 1 alone is also Node's for an uncaught error: never taken for it).
+      if ($global:LASTEXITCODE -ne 1 -or -not ("$said" -match 'OPENED')) { $failures.Add("control:supersede could not open an ordinary project file (exit $global:LASTEXITCODE; $said)") }
       try { [IO.File]::Delete($control) } catch { }
       $said = & $Node $supersede $Koffi $PersonLink 2>&1
       if ($global:LASTEXITCODE -eq 1) { $failures.Add("denied:person-made hard link superseded ($($said -join '; '))") }

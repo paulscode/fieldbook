@@ -172,7 +172,7 @@ export async function reapplyAccess(backend: AclBackend, record: AccessRecord, {
   for (const project of record.projects) {
     const ids: AccessIds = { groupSid, personSid, projectSid: project.ids.projectSid }
     try {
-      const outcome = await grantProject(backend, { folder: project.folder, real: project.real, ids, earlier: project, now, scan, knownOriginal: linkedLookups(record.projects.filter((other) => other !== project)).knownOriginal })
+      const outcome = await grantProject(backend, { folder: project.folder, real: project.real, ids, earlier: project, now, scan, knownOriginal: linkedLookups(record.projects.filter((other) => other !== project)).knownOriginal, projectRoots: record.projects.map((each) => each.real) })
       projects.push(outcome.record)
       failed.push(...outcome.failed)
     } catch (error) {
@@ -195,7 +195,8 @@ export async function removeAllAccess(backend: AclBackend, record: AccessRecord,
   for (const [at, project] of record.projects.entries()) {
     // A file another project links stays protected until that one's turn (or for good, where it is left).
     const { keep } = linkedLookups([...record.projects.slice(at + 1), ...left])
-    const problems = await removeProjectAccess(backend, project, groups, owners, { keep })
+    const { knownOriginal } = linkedLookups(record.projects.filter((other) => other !== project))
+    const problems = await removeProjectAccess(backend, project, groups, owners, { keep, knownOriginal, projectRoots: record.projects.map((each) => each.real) })
     if (problems.length > 0) left.push(project)
     failed.push(...problems)
   }
@@ -345,7 +346,7 @@ export class WindowsProjectAccess {
             for (const project of here) {
               folders.push(project.real)
               const { keep } = linkedLookups(this.#record.projects.filter((each) => !here.includes(each) || left.includes(each)))
-              const problems = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record), owners, { keep })
+              const problems = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record), owners, { keep, knownOriginal: this.#knownOriginal(project.real), projectRoots: this.#projectRoots(project.real) })
               if (problems.length > 0) left.push(project)
               failed.push(...problems)
               await rm(this.#markerFile(project.real), { force: true })
@@ -392,6 +393,11 @@ export class WindowsProjectAccess {
   /** What another recorded project says a hard-linked file was before it was protected. */
   #knownOriginal(real: string): (identity: string) => string | undefined {
     return linkedLookups(this.#record.projects.filter((project) => keyOf(project.real) !== keyOf(real))).knownOriginal
+  }
+
+  /** Every recorded project's folder, and this one: a linked file is put back only through a name in none of them. */
+  #projectRoots(real: string): string[] {
+    return [...new Set([real, ...this.#record.projects.map((project) => project.real)])]
   }
 
   /** What doctor should say: folders whose permissions could not all be set, or not all looked through. */
@@ -476,8 +482,8 @@ export class WindowsProjectAccess {
       }
       const outcome =
         first || earlier === undefined
-          ? await grantProject(this.#options.backend, { folder, real, ids, earlier, now, scan: this.#options.scan, knownOriginal: this.#knownOriginal(real) })
-          : await refreshProject(this.#options.backend, earlier, { now, scan: this.#options.scan, knownOriginal: this.#knownOriginal(real) })
+          ? await grantProject(this.#options.backend, { folder, real, ids, earlier, now, scan: this.#options.scan, knownOriginal: this.#knownOriginal(real), projectRoots: this.#projectRoots(real) })
+          : await refreshProject(this.#options.backend, earlier, { now, scan: this.#options.scan, knownOriginal: this.#knownOriginal(real), projectRoots: this.#projectRoots(real) })
       const others = this.#record.projects.filter((project) => keyOf(project.real) !== keyOf(real))
       await this.#save({ ...this.#record, projects: [...others, outcome.record] })
       if (first) this.#options.log(`windows access: ${real}: granted to the sandbox in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths, ${String(outcome.record.linked?.length ?? 0)} hard-linked files kept from being changed)`)

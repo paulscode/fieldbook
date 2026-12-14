@@ -26,6 +26,9 @@ const SidTypeAlias = 4
 const ERROR_FILE_NOT_FOUND = 2
 const ERROR_ACCESS_DENIED = 5
 const ERROR_SHARING_VIOLATION = 32
+const ERROR_MORE_DATA = 234
+/** The most names of one file read (FindFirstFileNameW/FindNextFileNameW). */
+const MAX_NAMES = 4096
 /** How long an open refused for sharing (another program holds the path open, not sharing it) is tried again. */
 const SHARING_RETRIES = 10
 const SHARING_RETRY_MS = 50
@@ -108,6 +111,7 @@ interface Native {
   readonly FindFirstFileNameW: KoffiFunction
   readonly FindNextFileNameW: KoffiFunction
   readonly FindClose: KoffiFunction
+  readonly GetVolumePathNameW: KoffiFunction
   readonly dontReparse: number
 }
 
@@ -231,6 +235,7 @@ function bindings(koffiFolder: string): Native {
     FindFirstFileNameW: fn(kernel32, 'FindFirstFileNameW', 'uintptr_t', [S, U, P, P]),
     FindNextFileNameW: fn(kernel32, 'FindNextFileNameW', I, ['uintptr_t', P, P]),
     FindClose: fn(kernel32, 'FindClose', I, ['uintptr_t']),
+    GetVolumePathNameW: fn(kernel32, 'GetVolumePathNameW', I, [S, P, U]),
   }
   // Probe whether this Windows supports OBJ_DONT_REPARSE (Win10 1709+ does); one name at a time with
   // FILE_OPEN_REPARSE_POINT and tag/path verification never follows links either way.
@@ -814,21 +819,41 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
       }
     },
     names(path) {
-      // Names come relative to the volume (`\Users\…`): put on the drive (or share) the path is on.
-      const volume = /^([A-Za-z]:|\\\\[^\\]+\\[^\\]+)/.exec(path)?.[1]
-      if (volume === undefined) return []
+      const plain = path.replace(/\//g, '\\')
+      // Names come relative to the volume's root (`\Users\…`): put on where that volume is mounted for this path (a
+      // drive, a folder a volume is mounted in, or a share), as Windows says.
+      const mount = Buffer.alloc(2 * 1024)
+      if ((native.GetVolumePathNameW(plain, mount, 1024) as number) === 0) return []
+      const volume = mount.toString('utf16le').replace(/\0.*$/s, '').replace(/\\+$/, '')
       const found: string[] = []
       const length = Buffer.alloc(4)
-      let buffer = Buffer.alloc(2 * 1024)
-      length.writeUInt32LE(1024, 0)
-      const search = native.FindFirstFileNameW(path.replace(/\//g, '\\'), 0, length, buffer) as bigint | number
-      if (BigInt(search) === 0xffffffffffffffffn || BigInt(search) === 0n) return found
+      let size = 1024
+      let buffer = Buffer.alloc(size * 2)
+      const take = (): void => {
+        found.push(`${volume}${buffer.toString('utf16le', 0, Math.max(0, length.readUInt32LE(0) - 1) * 2)}`)
+      }
+      length.writeUInt32LE(size, 0)
+      let search = BigInt(native.FindFirstFileNameW(plain, 0, length, buffer) as bigint | number)
+      if (search === 0xffffffffffffffffn && (native.GetLastError() as number) === ERROR_MORE_DATA) {
+        // A name longer than the buffer: as long as Windows says it needs.
+        size = length.readUInt32LE(0) + 1
+        buffer = Buffer.alloc(size * 2)
+        length.writeUInt32LE(size, 0)
+        search = BigInt(native.FindFirstFileNameW(plain, 0, length, buffer) as bigint | number)
+      }
+      if (search === 0xffffffffffffffffn || search === 0n) return found
       try {
-        for (let more = true; more && found.length < 64; ) {
-          found.push(`${volume}${buffer.toString('utf16le', 0, Math.max(0, length.readUInt32LE(0) - 1) * 2)}`)
-          length.writeUInt32LE(1024, 0)
-          buffer = Buffer.alloc(2 * 1024)
-          more = (native.FindNextFileNameW(search, length, buffer) as number) !== 0
+        take()
+        // Every name (a pnpm store file may have hundreds, one per project and copy): MAX_NAMES at most.
+        while (found.length < MAX_NAMES) {
+          length.writeUInt32LE(size, 0)
+          if ((native.FindNextFileNameW(search, length, buffer) as number) !== 0) {
+            take()
+            continue
+          }
+          if ((native.GetLastError() as number) !== ERROR_MORE_DATA) break
+          size = length.readUInt32LE(0) + 1
+          buffer = Buffer.alloc(size * 2)
         }
       } finally {
         native.FindClose(search)
