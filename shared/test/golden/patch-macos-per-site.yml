@@ -233,6 +233,9 @@
         # of their own, never the project files other programs run code from, reach no Unix socket, no application and no
         # keychain, and reach the network only through their session's port of Fieldbook's proxy.
         IFS=' '
+        # A line break.
+        nl='
+        '
         # Every descriptor the script was given but 0, 1, 2 and dsh's 7 is closed before the command starts: one that
         # whatever started dsh left open would reach the command, and a descriptor open on a file is out of the profile's
         # reach. Those from 3 to 9 the shell closes; those above 9, which a POSIX sh cannot name, bash closes as it starts
@@ -377,7 +380,10 @@
         trap 'exit 129' HUP
         trap 'exit 130' INT
         trap 'exit 143' TERM
-        unset DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK DISPLAY WAYLAND_DISPLAY XAUTHORITY GPG_AGENT_INFO NODE_EXTRA_CA_CERTS VSCODE_IPC_HOOK_CLI VSCODE_GIT_IPC_HANDLE
+        unset DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK DISPLAY WAYLAND_DISPLAY XAUTHORITY GPG_AGENT_INFO NODE_EXTRA_CA_CERTS VSCODE_IPC_HOOK_CLI VSCODE_GIT_IPC_HANDLE NPM_CONFIG_PACKAGE_IMPORT_METHOD
+        # pnpm clones or copies packages into node_modules, never hard-links them to its store.
+        npm_config_package_import_method=clone-or-copy
+        export npm_config_package_import_method
         TMPDIR=$t
         PATH=$b${PATH:+:$PATH}
         export TMPDIR PATH
@@ -421,7 +427,10 @@
           fi
         done
         exec 3>&- 4>&-
-        writes=''; protect=''
+        writes=''; protect=''; linked=''; q=0
+        # The supervisor's plan of each folder's hard-linked files (linked-protection.ts), when it is a plain file.
+        lf='/Users/YOU/.local/share/fieldbook/linked-files'
+        if [ -L "$lf" ] || [ ! -f "$lf" ] || [ ! -r "$lf" ]; then lf=''; fi
         k=0
         while [ $k -lt $w ]; do
           eval "r=\$w$k"
@@ -431,12 +440,55 @@
             exit 1
           fi
           set -- -D "W$k=$r" -D "E$k=$e" "$@"
-          writes="$writes"'(allow file-write* (subpath (param "W'"$k"'")))
+          # The hard-linked files of the folder, as the supervisor's plan for it has them now: a write through one would
+          # change the file wherever else it is, such as in pnpm's store, which every other project runs code from. Each
+          # path of the plan is denied every write (a folder of them whole), the folders on the way to them being renamed
+          # or removed. A folder the plan has nothing for, or says cannot be kept so, is not allowed to commands for writes
+          # at all, and the command says why. A path of the plan that is gone or is a link now was moved since the
+          # supervisor looked (by something outside the sandbox: commands cannot move them), and the command does not run.
+          st=''; why=''; got=''
+          if [ -n "$lf" ] && lr=$(cd -P -- "$r" 2>/dev/null && pwd -P); then
+            sec=''
+            while IFS= read -r l || [ -n "$l" ]; do
+              case $l in
+                "folder $lr") sec=1 ;;
+                'folder '*) sec='' ;;
+                ok) if [ -n "$sec" ]; then st=ok; fi ;;
+                'refuse '*) if [ -n "$sec" ]; then st=refuse; why=${l#refuse }; fi ;;
+                'pin '* | 'file '* | 'dir '*) if [ -n "$sec" ]; then got=$got$l$nl; fi ;;
+              esac
+            done < "$lf"
+          fi
+          if [ "$st" = ok ]; then
+            writes="$writes"'(allow file-write* (subpath (param "W'"$k"'")))
         '
+            set -f
+            IFS=$nl
+            for l in $got; do
+              x=${l#* }
+              case $x in "$lr"/*) ;; *) x='' ;; esac
+              if [ -z "$x" ] || [ -L "$x" ] || [ ! -e "$x" ]; then
+                printf 'fieldbook-sandbox: %s, which Fieldbook keeps read-only (a file that is also somewhere else, a folder of such files, or a folder on the way to one), has moved or gone since Fieldbook looked through %s, so the command was not run: Fieldbook looks again before the next tool call, so try it again\n' "${l#* }" "$r" >&2
+                exit 1
+              fi
+              set -- -D "L$q=$x" "$@"
+              case $l in
+                'dir '*) linked="$linked"' (subpath (param "L'"$q"'"))' ;;
+                *) linked="$linked"' (literal (param "L'"$q"'"))' ;;
+              esac
+              q=$((q + 1))
+            done
+            IFS=' '
+            set +f
+          else
+            if [ -z "$why" ]; then why='Fieldbook has not yet looked through it for files that are also somewhere else (hard links, such as pnpm'\''s node_modules), which it keeps commands from changing: it does before the next tool call'; fi
+            printf 'fieldbook-sandbox: commands can only read %s for now, not write in it: %s\n' "$r" "$why" >&2
+          fi
           protect="$protect"'(deny file-write* (require-all (subpath (param "W'"$k"'")) (regex #"/\.[Gg][Ii][Tt](/|$)")) (regex (string-append "^" (param "E'"$k"'") #"/(\.[Vv][Ss][Cc][Oo][Dd][Ee]|\.[Ee][Nn][Vv][Rr][Cc]|\.[Dd][Ee][Vv][Cc][Oo][Nn][Tt][Aa][Ii][Nn][Ee][Rr]|\.[Dd][Ee][Vv][Cc][Oo][Nn][Tt][Aa][Ii][Nn][Ee][Rr]\.[Jj][Ss][Oo][Nn]|\.[Hh][Uu][Ss][Kk][Yy])(/|$)")) (regex (string-append "^" (param "E'"$k"'") #"/[^/]*\.[Cc][Oo][Dd][Ee]\-[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee]$")))
         '
           k=$((k + 1))
         done
+        if [ -n "$linked" ]; then linked="(deny file-write*$linked)$nl"; fi
         p='(version 1)
         (deny default)
         (allow process-exec process-fork)
@@ -459,7 +511,7 @@
         (allow file-read* (subpath (param "N0")) (subpath (param "N1")))
         (allow file-read* file-write* (subpath (param "TMP")))
         (allow file-read* (subpath (param "BIN")))
-        '"$protect"
+        '"$protect$linked"
         # The session's proxy port, by the session ID dsh gave this command (a name of letters, digits, - and _ only),
         # from its file in the proxy folder, where that is a plain file and not a link; and the variables that make it the
         # command's proxy. Without it, the command has no network, and says so.

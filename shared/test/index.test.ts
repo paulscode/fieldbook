@@ -124,6 +124,7 @@ const PUBLIC_API: string[] = [
   'sandboxRunnerCommand',
   'sandboxRunnerScript',
   'isSeatbeltRunner',
+  'linkedFilesText',
   'SANDBOX_EXEC',
   'sandboxTempFolder',
   'SEATBELT_FAILURE_SIGNATURES',

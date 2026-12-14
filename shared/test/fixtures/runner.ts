@@ -12,6 +12,8 @@ export const FIXTURE_RUNNER: NonNullable<PatchOptions['sandboxRunner']> = {
   bwrapPath: '/usr/bin/bwrap',
   ...sandboxFolders(fieldbookPaths({ HOME: '/home/YOU' }, { isPrivateFolder: () => false })),
   home: '/home/YOU',
+  // The plan of each folder's hard-linked files (linkedFilesFileOf), as the agent's script reads it.
+  linkedFile: '/home/YOU/.local/share/fieldbook/linked-files',
 }
 
 /** The same, with the network proxy's folder and the Node its forwarder runs with: for "Ask per site" and "Every site". */
@@ -25,6 +27,7 @@ export const FIXTURE_SEATBELT_RUNNER: NonNullable<PatchOptions['sandboxRunner']>
   kind: 'seatbelt',
   sandboxExecPath: '/usr/bin/sandbox-exec',
   ...seatbeltFolders(fieldbookPaths({ HOME: '/Users/YOU' }, { isPrivateFolder: () => false })),
+  linkedFile: '/Users/YOU/.local/share/fieldbook/linked-files',
 }
 
 /** The same, with the folder of the proxy's ports: for "Ask per site" and "Every site". */

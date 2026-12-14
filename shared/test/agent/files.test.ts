@@ -206,7 +206,7 @@ describe('install.json', () => {
     const paths = fieldbookPaths({ FIELDBOOK_HOME: '/home/you/fb' })
     const record = { bwrap: '/usr/bin/bwrap', extraSockets: ['/var/lib/x/socket'] }
     // The sockets found are not in the script, but in the file it reads at each command's start.
-    expect(sandboxRunnerFor(paths, record, 'ask', '/home/you', NODE)).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets') })
+    expect(sandboxRunnerFor(paths, record, 'ask', '/home/you', NODE)).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets'), linkedFile: join(paths.dataDir, 'linked-files') })
     expect(sandboxRunnerFor(paths, record, 'allow', undefined, NODE)).toMatchObject({ bwrapPath: '/usr/bin/bwrap', home: undefined })
     expect(sandboxRunnerFor(paths, null, 'ask', '/home/you', NODE)).toBeUndefined()
     // bubblewrap 0.4 cannot run "allow": dsh's own sandbox for that setting, the script for the other.
@@ -220,11 +220,12 @@ describe('install.json', () => {
         ...sandboxFolders(paths),
         home: '/home/you',
         socketsFile: join(paths.dataDir, 'hidden-sockets'),
+        linkedFile: join(paths.dataDir, 'linked-files'),
         proxy: { socketsDir: join(paths.dataDir, 'proxy'), nodePath: NODE },
       })
     }
     // Where the proxy does not work in the sandbox: the script without it, which takes the network away, never none.
-    expect(sandboxRunnerFor(paths, { ...record, unusable: { 'per-site': 'no Node in the sandbox' } }, 'per-site', '/home/you', NODE)).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets') })
+    expect(sandboxRunnerFor(paths, { ...record, unusable: { 'per-site': 'no Node in the sandbox' } }, 'per-site', '/home/you', NODE)).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets'), linkedFile: join(paths.dataDir, 'linked-files') })
     expect(sandboxRunnerFor(paths, { ...record, unusable: { 'every-site': 'x', ask: 'y' } }, 'every-site', '/home/you', NODE)).toBeUndefined()
   })
 
@@ -236,7 +237,7 @@ describe('install.json', () => {
     expect(extraSocketsOf(null)).toEqual([])
     expect(extraSocketsOf({ bwrap: '/usr/bin/bwrap', extraSockets: ['/a'] })).toEqual(['/a'])
     const paths = fieldbookPaths({ FIELDBOOK_HOME: '/Users/you/fb' })
-    const base = { kind: 'seatbelt', sandboxExecPath: '/usr/bin/sandbox-exec', ...seatbeltFolders(paths), home: '/Users/you' }
+    const base = { kind: 'seatbelt', sandboxExecPath: '/usr/bin/sandbox-exec', ...seatbeltFolders(paths), home: '/Users/you', linkedFile: join(paths.dataDir, 'linked-files') }
     expect(sandboxRunnerFor(paths, record, 'ask', '/Users/you', '/n')).toEqual(base)
     expect(sandboxRunnerFor(paths, record, 'allow', '/Users/you', '/n')).toBeUndefined()
     for (const network of ['per-site', 'every-site'] as const) {

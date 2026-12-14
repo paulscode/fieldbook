@@ -2,7 +2,7 @@
 // a stand-in for sandbox-exec that prints what it was given. The profile's enforcement needs macOS itself:
 // test/integration/seatbelt.test.ts, which CI runs on a macOS runner.
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../src/paths.ts'
@@ -173,6 +173,7 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
         "printf 'NO_PROXY=%s\\0' \"${NO_PROXY-unset}\"",
         "printf 'PATH=%s\\0' \"${PATH-unset}\"",
         "printf 'xcrun_db=%s\\0' \"${xcrun_db-unset}\"",
+        "printf 'npm_config_package_import_method=%s\\0' \"${npm_config_package_import_method-unset}\"",
         'if [ -L "${xcrun_db-}" ]; then printf \'XCRUN_COPY=link\\0\'; elif [ -f "${xcrun_db-}" ]; then printf \'XCRUN_COPY=%s\\0\' "$(cat "$xcrun_db")"; fi',
         "fds=''",
         'for f in /dev/fd/*; do n=${f##*/}; if [ -e "$f" ]; then fds="$fds $n"; fi; done',
@@ -471,6 +472,64 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
     const result = run([...dshWrite('/p'), '--', 'true'], { network: 'allow' }, { DSH_SESSION_ID: 'session-1' })
     expect(result.profile).toContain('(allow network-outbound (remote ip "*:*"))')
     expect(result.parameters['PORT']).toBeUndefined()
+  })
+
+  describe("with the supervisor's plan of the hard-linked files (linked-protection.ts)", () => {
+    const plan = (): string => join(awkward(), 'data', 'linked-files')
+    function project(name: string): { project: string; pin: string; whole: string; file: string } {
+      const folder = join(awkward(), name)
+      mkdirSync(join(folder, 'node_modules', '.pnpm', 'pkg'), { recursive: true })
+      writeFileSync(join(folder, 'node_modules', '.pnpm', 'pkg', 'index.js'), '')
+      return { project: folder, pin: join(folder, 'node_modules'), whole: join(folder, 'node_modules', '.pnpm'), file: join(folder, 'node_modules', '.pnpm', 'pkg', 'index.js') }
+    }
+
+    it('tells pnpm to clone or copy packages, never to hard-link them', () => {
+      expect(run([...dshWrite('/p'), '--', 'true'], {}, { NPM_CONFIG_PACKAGE_IMPORT_METHOD: 'hardlink' }).env['npm_config_package_import_method']).toBe('clone-or-copy')
+    })
+
+    it("allows no write in a folder it has no plan for, or whose plan says it cannot be kept, and says why", () => {
+      const { project: folder } = project('no plan')
+      rmSync(plan(), { force: true })
+      const result = run([...dshWrite(folder), '--', 'true'], { linkedFile: plan() })
+      expect(result.status).toBe(0)
+      expect(result.profile).not.toContain('(allow file-write* (subpath (param "W0")))')
+      expect(result.stderr).toBe(`fieldbook-sandbox: commands can only read ${folder} for now, not write in it: Fieldbook has not yet looked through it for files that are also somewhere else (hard links, such as pnpm's node_modules), which it keeps commands from changing: it does before the next tool call\n`)
+      writeFileSync(plan(), `folder ${folder}\nrefuse it is too big\n`)
+      const refused = run([...dshWrite(folder), '--', 'true'], { linkedFile: plan() })
+      expect(refused.profile).not.toContain('(param "W0")))')
+      expect(refused.stderr).toBe(`fieldbook-sandbox: commands can only read ${folder} for now, not write in it: it is too big\n`)
+    })
+
+    it('denies every write to each path of the plan, a folder whole, after the writes it allows', () => {
+      const { project: folder, pin, whole, file } = project('planned')
+      writeFileSync(plan(), `folder /elsewhere\nok\npin /elsewhere/x\nfolder ${folder}\nok\npin ${pin}\ndir ${whole}\nfile ${file}\n`)
+      const result = run([...dshWrite(folder), '--', 'true'], { linkedFile: plan() })
+      expect(result.status).toBe(0)
+      expect(result.stderr).toBe('')
+      expect(result.parameters).toMatchObject({ L0: pin, L1: whole, L2: file })
+      const rule = '(deny file-write* (literal (param "L0")) (subpath (param "L1")) (literal (param "L2")))'
+      expect(result.profile).toContain(rule)
+      expect(result.profile.indexOf(rule)).toBeGreaterThan(result.profile.indexOf('(allow file-write* (subpath (param "W0")))'))
+      expect(result.profile.indexOf(rule)).toBeGreaterThan(result.profile.indexOf(protectedRule(0)))
+      expect(result.profile).not.toContain(folder)
+    })
+
+    it('runs no command where a path of the plan is gone, is a link now, or is not in the folder', () => {
+      const { project: folder, pin, whole } = project('moved')
+      for (const path of [join(folder, 'gone'), '/etc/passwd']) {
+        writeFileSync(plan(), `folder ${folder}\nok\npin ${pin}\nfile ${path}\n`)
+        const result = run([...dshWrite(folder), '--', 'true'], { linkedFile: plan() })
+        expect(result.status, path).toBe(1)
+        expect(result.command).toEqual([])
+        expect(result.stderr).toContain(`fieldbook-sandbox: ${path}, which Fieldbook keeps read-only`)
+      }
+      renameSync(whole, `${whole}-old`)
+      symlinkSync(`${whole}-old`, whole)
+      writeFileSync(plan(), `folder ${folder}\nok\ndir ${whole}\n`)
+      expect(run([...dshWrite(folder), '--', 'true'], { linkedFile: plan() }).status).toBe(1)
+      // Its temp folder went with it.
+      expect(readdirSync(join(awkward(), 'data', 'tmp'))).toEqual([])
+    })
   })
 
   it.skipIf(!existsSync('/usr/bin/sed'))('needs nothing from PATH', () => {

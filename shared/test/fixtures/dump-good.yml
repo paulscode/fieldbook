@@ -333,6 +333,94 @@
           done
         done
 
+        # The hard-linked files of each folder commands may write in, as the
+        supervisor's plan for it has them when the
+
+        # command starts (linked-protection.ts): a write through one would
+        change the file wherever else it is, such as in
+
+        # pnpm's store, which every other project runs code from. Each is
+        mounted read-only on itself below (or a folder
+
+        # that holds them, whole), and each folder on the way to one, in the
+        project, on itself (no command can move one
+
+        # aside). A folder the plan has nothing for, or says cannot be kept so,
+        is mounted read-only instead, and the
+
+        # command says why. A path of the plan that is gone or is a link now was
+        moved since the supervisor looked (by
+
+        # something outside the sandbox: a mount point cannot be moved), and the
+        command does not run; the supervisor
+
+        # looks again before the next tool call.
+
+        lf='/home/YOU/.local/share/fieldbook/linked-files'
+
+        if [ -L "$lf" ] || [ ! -f "$lf" ] || [ ! -r "$lf" ]; then lf=''; fi
+
+        lpins=''; litems=''; demote=''; kept=''
+
+        for p in $writable; do
+          eval "from=\${$((m + p + 1))}; to=\${$((m + p + 2))}"
+          st=''; why=''; got=''
+          if [ -n "$lf" ] && lr=$(cd -P -- "$from" 2>/dev/null && pwd -P); then
+            sec=''
+            while IFS= read -r l || [ -n "$l" ]; do
+              case $l in
+                "folder $lr") sec=1 ;;
+                'folder '*) sec='' ;;
+                ok) if [ -n "$sec" ]; then st=ok; fi ;;
+                'refuse '*) if [ -n "$sec" ]; then st=refuse; why=${l#refuse }; fi ;;
+                'pin '* | 'file '* | 'dir '*) if [ -n "$sec" ]; then got=$got$l$nl; fi ;;
+              esac
+            done < "$lf"
+          fi
+          if [ "$st" = ok ]; then
+            set -f
+            IFS=$nl
+            for l in $got; do
+              x=${l#* }
+              case $x in "$lr"/*) ;; *) x='' ;; esac
+              if [ -z "$x" ] || [ -L "$x" ] || [ ! -e "$x" ]; then
+                printf 'fieldbook-sandbox: %s, which Fieldbook keeps read-only (a file that is also somewhere else, a folder of such files, or a folder on the way to one), has moved or gone since Fieldbook looked through %s, so the command was not run: Fieldbook looks again before the next tool call, so try it again\n' "${l#* }" "$from" >&2
+                exit 1
+              fi
+              d=${to%/}${x#"$lr"}
+              case $l in
+                'pin '*) lpins=$lpins--bind$nl$x$nl$d$nl ;;
+                *) litems=$litems--ro-bind$nl$x$nl$d$nl ;;
+              esac
+            done
+            IFS=' '
+            set +f
+            kept="$kept $p"
+          else
+            if [ -z "$why" ]; then why='Fieldbook has not yet looked through it for files that are also somewhere else (hard links, such as pnpm'\''s node_modules), which it keeps commands from changing: it does before the next tool call'; fi
+            printf 'fieldbook-sandbox: commands can only read %s for now, not write in it: %s\n' "$from" "$why" >&2
+            demote="$demote $p"
+          fi
+        done
+
+        writable=$kept
+
+        # Each folder without a plan, mounted read-only: its option, at m + p,
+        made dsh's read-only one.
+
+        if [ -n "$demote" ]; then
+          i=0; c=$#
+          while [ $i -lt $c ]; do
+            i=$((i + 1)); a=$1; shift
+            for p in $demote; do
+              if [ $i = $((m + p)) ]; then
+                case $a in *-try) a=--ro-bind-try ;; *) a=--ro-bind ;; esac
+              fi
+            done
+            set -- "$@" "$a"
+          done
+        fi
+
         # readlink says what a link or a descriptor leads to. It is taken from
         the system's folders, never from PATH.
 
@@ -359,7 +447,9 @@
         set -- "$@" --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK
         --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY
         --unsetenv GPG_AGENT_INFO --unsetenv NODE_EXTRA_CA_CERTS --new-session
-        --unshare-ipc --tmpfs /tmp --tmpfs /run --ro-bind-try
+        --unshare-ipc --tmpfs /tmp --tmpfs /run --unsetenv
+        NPM_CONFIG_PACKAGE_IMPORT_METHOD --setenv
+        npm_config_package_import_method clone-or-copy --ro-bind-try
         /run/current-system /run/current-system --ro-bind-try /run/wrappers
         /run/wrappers --ro-bind-try /run/setuid-programs /run/setuid-programs
         --ro-bind-try /run/opengl-driver /run/opengl-driver --unshare-net
@@ -370,6 +460,19 @@
         for p in $again; do
           eval "set -- \"\$@\" \"\${$((m + p))}\" \"\${$((m + p + 1))}\" \"\${$((m + p + 2))}\""
         done
+
+        # The folders on the way to the hard-linked files kept read-only, each
+        mounted on itself, before anything is mounted in them.
+
+        set -f
+
+        IFS=$nl
+
+        for x in $lpins; do set -- "$@" "$x"; done
+
+        IFS=' '
+
+        set +f
 
         # A command may rename or remove what is in a folder it may write in.
         Were one of Fieldbook's folders, or a folder
@@ -449,6 +552,19 @@
             u=${u%/*}
           done
         done
+
+        # The hard-linked files (and folders of them) of the folders commands
+        may write in, each read-only on itself.
+
+        set -f
+
+        IFS=$nl
+
+        for x in $litems; do set -- "$@" "$x"; done
+
+        IFS=' '
+
+        set +f
 
         # The protected files and folders of each folder commands may write in.
         Each is opened on a descriptor, and mounted

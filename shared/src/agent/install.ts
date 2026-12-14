@@ -17,6 +17,7 @@ import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import type { SandboxRunner } from '../rows.ts'
 import { FOLDER_LINE, sandboxFolders, socketFoldersToHide } from '../sandbox-runner.ts'
 import { seatbeltFolders } from '../seatbelt-runner.ts'
+import { linkedFilesFileOf } from '../linked-protection.ts'
 import type { SeatbeltRunnerOptions } from '../seatbelt-runner.ts'
 import { PIN_DIGEST } from './pin-digest.ts'
 import { ACCESS_MARKERS_NAME } from '../windows/project-access.ts'
@@ -193,7 +194,7 @@ export function sandboxRunnerFor(
   // "Ask per site" or "Every site" where the proxy could not be made to work in the sandbox: the script without it,
   // which takes the network away ("Off"), rather than none, which would leave commands the network.
   if (throughProxy(network) && sandbox.unusable?.[network] !== undefined && sandbox.unusable.ask === undefined) {
-    return { bwrapPath: sandbox.bwrap, ...sandboxFolders(paths), home, socketsFile: socketsFileOf(paths) }
+    return { bwrapPath: sandbox.bwrap, ...sandboxFolders(paths), home, socketsFile: socketsFileOf(paths), linkedFile: linkedFilesFileOf(paths) }
   }
   if (sandbox.unusable?.[network] !== undefined) return undefined
   return {
@@ -201,6 +202,7 @@ export function sandboxRunnerFor(
     ...sandboxFolders(paths),
     home,
     socketsFile: socketsFileOf(paths),
+    linkedFile: linkedFilesFileOf(paths),
     ...(throughProxy(network) ? { proxy: { socketsDir: proxySocketsDir(paths), nodePath } } : {}),
   }
 }
@@ -210,7 +212,7 @@ export function sandboxRunnerFor(
  * script failed with, the script that takes the network away, where that one works.
  */
 function seatbeltRunnerFor(paths: FieldbookPaths, sandbox: SeatbeltRecord, network: CommandsNetwork, home: string | undefined): Omit<SeatbeltRunnerOptions, 'network'> | undefined {
-  const base = { kind: 'seatbelt' as const, sandboxExecPath: sandbox.seatbelt, ...seatbeltFolders(paths), home }
+  const base = { kind: 'seatbelt' as const, sandboxExecPath: sandbox.seatbelt, ...seatbeltFolders(paths), home, linkedFile: linkedFilesFileOf(paths) }
   if (throughProxy(network) && sandbox.unusable?.[network] !== undefined && sandbox.unusable.ask === undefined) return base
   if (sandbox.unusable?.[network] !== undefined) return undefined
   return { ...base, ...(throughProxy(network) ? { proxy: { portsDir: proxySocketsDir(paths) } } : {}) }

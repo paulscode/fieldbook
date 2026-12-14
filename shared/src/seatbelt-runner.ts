@@ -20,6 +20,12 @@
 //   `.vscode`, `.envrc`, `.devcontainer`, `.devcontainer.json`, `.husky` and `*.code-workspace`, whatever their case
 //   (APFS is case-insensitive). Seatbelt checks each access against the path the kernel resolved, so a link that leads
 //   into one of them gains nothing, and a hard link to one cannot be made (it is checked as a write to the file);
+// - in each folder commands may write in, the hard-linked files the supervisor found there (linked-protection.ts):
+//   never written, renamed or removed (a folder that holds them, whole), nor the folders on the way to them renamed or
+//   removed, since a write through one would change the file wherever else it is, such as in pnpm's store. A folder
+//   the supervisor has not looked through yet, or could not keep so, is not allowed to commands for writes at all, and
+//   each command says why; a path of its plan that is no longer there stops the command. Commands are also told to
+//   have pnpm clone or copy packages rather than link them;
 // - no Unix socket at all (but socketpair, which needs no path), no Apple Events, no Launch Services, no launchd jobs,
 //   no pasteboard, no keychain: only the few system services that ordinary command-line programs need to start (the
 //   user and group directory, the system log, notifications, the per-user temp folder's helper);
@@ -56,7 +62,7 @@ import { posix } from 'node:path'
 import type { CommandsNetwork } from './config.ts'
 import type { FieldbookPaths } from './paths.ts'
 import { realFolder } from './own-folders.ts'
-import { isInside } from './sandbox-runner.ts'
+import { isInside, NOT_LOOKED_WHY, PACKAGE_IMPORT_METHOD } from './sandbox-runner.ts'
 import { shellQuote } from './shell.ts'
 
 /** What the script needs to know. Every path is absolute and is written into the script as it is. */
@@ -85,6 +91,12 @@ export interface SeatbeltRunnerOptions {
   readonly home?: string | undefined
   /** getconf, which names the per-user temp folder (DARWIN_USER_TEMP_DIR): /usr/bin/getconf; another for the tests. */
   readonly getconfPath?: string | undefined
+  /**
+   * The file the supervisor writes the plan of each folder's hard-linked files into (linkedFilesFileOf, in the data
+   * folder, which commands do not see), read when each command starts. Without it, hard-linked files are not looked
+   * after (setup's and the tests' tries of the script).
+   */
+  readonly linkedFile?: string | undefined
 }
 
 /** Whether a sandbox script's options are the Seatbelt script's (the Linux script's have no `kind`). */
@@ -341,6 +353,7 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
   const guarded = [...(options.home === undefined ? [] : [options.home]), ...hiddenFolders].map((folder) => word('home', folder.length > 1 ? folder.replace(/\/+$/, '') : folder))
   if (!inHidden(tempFolder)) throw new Error('seatbeltRunnerScript: tempFolder must be in one of hiddenFolders.')
   const ports = proxied && options.proxy !== undefined ? word('proxy', options.proxy.portsDir) : undefined
+  const linkedFile = options.linkedFile === undefined ? undefined : word('linkedFile', options.linkedFile)
   const rules = seatbeltProfileRules(options)
   const quoteRules = (lines: readonly string[]): string => {
     const text = lines.join('\n')
@@ -369,6 +382,9 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
         ? ["# keychain, and reach the network only through their session's port of Fieldbook's proxy."]
         : ['# keychain, and have no network.']),
     "IFS=' '",
+    '# A line break.',
+    "nl='",
+    "'",
     "# Every descriptor the script was given but 0, 1, 2 and dsh's 7 is closed before the command starts: one that",
     '# whatever started dsh left open would reach the command, and a descriptor open on a file is out of the profile\'s',
     '# reach. Those from 3 to 9 the shell closes; those above 9, which a POSIX sh cannot name, bash closes as it starts',
@@ -504,7 +520,10 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
     "trap 'exit 129' HUP",
     "trap 'exit 130' INT",
     "trap 'exit 143' TERM",
-    `unset ${UNSET_VARIABLES.join(' ')}`,
+    `unset ${UNSET_VARIABLES.join(' ')} ${PACKAGE_IMPORT_METHOD[0].toUpperCase()}`,
+    '# pnpm clones or copies packages into node_modules, never hard-links them to its store.',
+    `${PACKAGE_IMPORT_METHOD[0]}=${PACKAGE_IMPORT_METHOD[1]}`,
+    `export ${PACKAGE_IMPORT_METHOD[0]}`,
     'TMPDIR=$t',
     'PATH=$b${PATH:+:$PATH}',
     'export TMPDIR PATH',
@@ -547,7 +566,14 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
     '  fi',
     'done',
     'exec 3>&- 4>&-',
-    "writes=''; protect=''",
+    "writes=''; protect=''; linked=''; q=0",
+    ...(linkedFile === undefined
+      ? []
+      : [
+          "# The supervisor's plan of each folder's hard-linked files (linked-protection.ts), when it is a plain file.",
+          `lf=${linkedFile}`,
+          `if [ -L "$lf" ] || [ ! -f "$lf" ] || [ ! -r "$lf" ]; then lf=''; fi`,
+        ]),
     'k=0',
     'while [ $k -lt $w ]; do',
     '  eval "r=\\$w$k"',
@@ -556,11 +582,58 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
     ...fail('sed failed, so the command was not run').map((line) => `  ${line}`),
     '  fi',
     '  set -- -D "W$k=$r" -D "E$k=$e" "$@"',
-    `  writes="$writes"${withK('(allow file-write* (subpath (param "W<k>")))\n')}`,
+    ...(linkedFile === undefined
+      ? [`  writes="$writes"${withK('(allow file-write* (subpath (param "W<k>")))\n')}`]
+      : [
+          "  # The hard-linked files of the folder, as the supervisor's plan for it has them now: a write through one would",
+          "  # change the file wherever else it is, such as in pnpm's store, which every other project runs code from. Each",
+          '  # path of the plan is denied every write (a folder of them whole), the folders on the way to them being renamed',
+          '  # or removed. A folder the plan has nothing for, or says cannot be kept so, is not allowed to commands for writes',
+          '  # at all, and the command says why. A path of the plan that is gone or is a link now was moved since the',
+          '  # supervisor looked (by something outside the sandbox: commands cannot move them), and the command does not run.',
+          "  st=''; why=''; got=''",
+          '  if [ -n "$lf" ] && lr=$(cd -P -- "$r" 2>/dev/null && pwd -P); then',
+          "    sec=''",
+          '    while IFS= read -r l || [ -n "$l" ]; do',
+          '      case $l in',
+          '        "folder $lr") sec=1 ;;',
+          "        'folder '*) sec='' ;;",
+          '        ok) if [ -n "$sec" ]; then st=ok; fi ;;',
+          `        'refuse '*) if [ -n "$sec" ]; then st=refuse; why=\${l#refuse }; fi ;;`,
+          `        'pin '* | 'file '* | 'dir '*) if [ -n "$sec" ]; then got=$got$l$nl; fi ;;`,
+          '      esac',
+          '    done < "$lf"',
+          '  fi',
+          '  if [ "$st" = ok ]; then',
+          `    writes="$writes"${withK('(allow file-write* (subpath (param "W<k>")))\n')}`,
+          '    set -f',
+          '    IFS=$nl',
+          '    for l in $got; do',
+          '      x=${l#* }',
+          `      case $x in "$lr"/*) ;; *) x='' ;; esac`,
+          '      if [ -z "$x" ] || [ -L "$x" ] || [ ! -e "$x" ]; then',
+          `        printf '${SCRIPT_NAME}: %s, which Fieldbook keeps read-only (a file that is also somewhere else, a folder of such files, or a folder on the way to one), has moved or gone since Fieldbook looked through %s, so the command was not run: Fieldbook looks again before the next tool call, so try it again\\n' "\${l#* }" "$r" >&2`,
+          '        exit 1',
+          '      fi',
+          '      set -- -D "L$q=$x" "$@"',
+          '      case $l in',
+          `        'dir '*) linked="$linked"${withK(' (subpath (param "L<k>"))').replaceAll('"$k"', '"$q"')} ;;`,
+          `        *) linked="$linked"${withK(' (literal (param "L<k>"))').replaceAll('"$k"', '"$q"')} ;;`,
+          '      esac',
+          '      q=$((q + 1))',
+          '    done',
+          "    IFS=' '",
+          '    set +f',
+          '  else',
+          `    if [ -z "$why" ]; then why=${shellQuote(NOT_LOOKED_WHY)}; fi`,
+          `    printf '${SCRIPT_NAME}: commands can only read %s for now, not write in it: %s\\n' "$r" "$why" >&2`,
+          '  fi',
+        ]),
     `  protect="$protect"${withK(`${protectedRule('<k>')}\n`)}`,
     '  k=$((k + 1))',
     'done',
-    `p=${quoteRules(rules.head)}"$terminals$writes"${quoteRules(rules.folders)}"$protect"${rules.network.length === 0 ? '' : quoteRules(rules.network)}`,
+    `if [ -n "$linked" ]; then linked="(deny file-write*$linked)$nl"; fi`,
+    `p=${quoteRules(rules.head)}"$terminals$writes"${quoteRules(rules.folders)}"$protect$linked"${rules.network.length === 0 ? '' : quoteRules(rules.network)}`,
     ...(ports === undefined
       ? []
       : [

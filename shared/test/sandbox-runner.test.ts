@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -182,7 +182,9 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
   const UNSET = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO', 'NODE_EXTRA_CA_CERTS'].flatMap((name) => ['--unsetenv', name])
   // With /run empty, the folders NixOS and Guix System keep their programs in, again, where they exist.
   const SYSTEM_PROGRAMS = ['/run/current-system', '/run/wrappers', '/run/setuid-programs', '/run/opengl-driver'].flatMap((folder) => ['--ro-bind-try', folder, folder])
-  const ASK = [...UNSET, '--new-session', '--unshare-ipc', '--tmpfs', '/tmp', '--tmpfs', '/run', ...SYSTEM_PROGRAMS, '--unshare-net']
+  // pnpm told to clone or copy packages, never to hard-link them to its store (the other case of the name taken away).
+  const PNPM = ['--unsetenv', 'NPM_CONFIG_PACKAGE_IMPORT_METHOD', '--setenv', 'npm_config_package_import_method', 'clone-or-copy']
+  const ASK = [...UNSET, '--new-session', '--unshare-ipc', '--tmpfs', '/tmp', '--tmpfs', '/run', ...PNPM, ...SYSTEM_PROGRAMS, '--unshare-net']
   // With "allow", what name lookups take in /run, and the file /etc/resolv.conf leads to on this computer when that is there.
   const resolvConf = existsSync('/etc/resolv.conf') ? realpathSync('/etc/resolv.conf') : ''
   const ALLOW = [
@@ -193,6 +195,7 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     '/tmp',
     '--tmpfs',
     '/run',
+    ...PNPM,
     ...SYSTEM_PROGRAMS,
     ...['/run/systemd/resolve', '/run/avahi-daemon/socket'].flatMap((folder) => ['--ro-bind-try', folder, folder]),
     ...(resolvConf.startsWith('/run/') ? ['--ro-bind-try', resolvConf, resolvConf] : []),
@@ -406,6 +409,94 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
 
   it('adds its arguments once, before the first "--" only', () => {
     expect(run('ask', ['--', '--', '--']).args).toEqual([...ASK, ...hides(), '--', '--'])
+  })
+
+  describe("with the supervisor's plan of the hard-linked files (linked-protection.ts)", () => {
+    const plan = (): string => join(awkward(), 'data', 'linked-files')
+    const NOT_LOOKED = "Fieldbook has not yet looked through it for files that are also somewhere else (hard links, such as pnpm's node_modules), which it keeps commands from changing: it does before the next tool call"
+    /** A project with a package's folder of hard-linked files, as pnpm lays them out. */
+    function pnpmProject(name: string): { project: string; pin: string; kept: string; file: string } {
+      const project = folder(name, ['.git/', 'node_modules/', 'node_modules/.pnpm/', 'node_modules/.pnpm/pkg/'])
+      writeFileSync(join(project, 'node_modules', '.pnpm', 'pkg', 'index.js'), '')
+      return { project, pin: join(project, 'node_modules'), kept: join(project, 'node_modules', '.pnpm'), file: join(project, 'node_modules', '.pnpm', 'pkg', 'index.js') }
+    }
+    const more = (): Partial<SandboxRunnerOptions> => ({ linkedFile: plan() })
+
+    it('mounts a folder it has no plan for read-only, and says why; and one whose plan says it cannot be kept, with the plan\'s why', () => {
+      const { project } = pnpmProject('no plan')
+      rmSync(plan(), { force: true })
+      const mounts = ['--ro-bind', '/', '/', '--bind', project, project]
+      // No .git kept read-only on its own: the whole folder is.
+      expect(run('ask', [...mounts, '--', 'true'], more())).toEqual({
+        status: 0,
+        args: ['--ro-bind', '/', '/', '--ro-bind', project, project, ...ASK, ...hides(), 'true'],
+        stderr: `fieldbook-sandbox: commands can only read ${project} for now, not write in it: ${NOT_LOOKED}\n`,
+      })
+      // A plan for another folder only, and a plan that is a link, are none.
+      writeFileSync(plan(), `folder ${project}x\nok\n`)
+      expect(run('ask', [...mounts, '--', 'true'], more()).args).toContain('--ro-bind')
+      expect(run('ask', [...mounts, '--', 'true'], more()).args).not.toContain('--bind')
+      writeFileSync(join(awkward(), 'elsewhere'), `folder ${project}\nok\n`)
+      rmSync(plan())
+      symlinkSync(join(awkward(), 'elsewhere'), plan())
+      expect(run('ask', [...mounts, '--', 'true'], more()).args).not.toContain('--bind')
+      rmSync(plan())
+      writeFileSync(plan(), `folder ${project}\nrefuse it is too big\n`)
+      expect(run('ask', ['--bind-try', project, project, '--', 'true'], more())).toEqual({
+        status: 0,
+        args: ['--ro-bind-try', project, project, ...ASK, ...hides(), 'true'],
+        stderr: `fieldbook-sandbox: commands can only read ${project} for now, not write in it: it is too big\n`,
+      })
+    })
+
+    it('mounts each folder on the way on itself first, then each file and folder of the plan read-only, where dsh mounts the folder', () => {
+      const { project, pin, kept: whole, file } = pnpmProject('planned')
+      writeFileSync(plan(), `# a comment\nfolder /elsewhere\nok\npin /elsewhere/x\nfolder ${project}\nok\npin ${pin}\ndir ${whole}\nfile ${file}\nfolder /other\nrefuse no\n`)
+      const mounts = ['--ro-bind', '/', '/', '--bind', project, project]
+      expect(run('ask', [...mounts, '--', 'true'], more())).toEqual({
+        status: 0,
+        args: [...mounts, ...ASK, '--bind', pin, pin, '--ro-bind', whole, whole, '--ro-bind', file, file, ...kept(project, project, ['.git']), ...hides(), ...closing(3), 'true'],
+        stderr: '',
+      })
+      // dsh's folder mounted at another path: each where it is in that one.
+      expect(run('ask', ['--bind', project, '/work', '--', 'true'], more()).args).toEqual([
+        '--bind',
+        project,
+        '/work',
+        ...ASK,
+        '--bind',
+        pin,
+        '/work/node_modules',
+        '--ro-bind',
+        whole,
+        '/work/node_modules/.pnpm',
+        '--ro-bind',
+        file,
+        '/work/node_modules/.pnpm/pkg/index.js',
+        ...kept(project, '/work', ['.git']),
+        ...hides(),
+        ...closing(3),
+        'true',
+      ])
+      // An empty plan: nothing more to mount.
+      writeFileSync(plan(), `folder ${project}\nok\n`)
+      expect(run('ask', [...mounts, '--', 'true'], more()).args).toEqual([...mounts, ...ASK, ...kept(project, project, ['.git']), ...hides(), ...closing(3), 'true'])
+    })
+
+    it('runs no command where a path of the plan is gone, is a link now, or is not in the folder', () => {
+      const { project, pin, kept: whole } = pnpmProject('moved')
+      const mounts = ['--bind', project, project]
+      const moved = (path: string): string =>
+        `fieldbook-sandbox: ${path}, which Fieldbook keeps read-only (a file that is also somewhere else, a folder of such files, or a folder on the way to one), has moved or gone since Fieldbook looked through ${project}, so the command was not run: Fieldbook looks again before the next tool call, so try it again\n`
+      for (const path of [join(project, 'gone'), '/etc/passwd', `${project}x/a`]) {
+        writeFileSync(plan(), `folder ${project}\nok\npin ${pin}\nfile ${path}\n`)
+        expect(run('ask', [...mounts, '--', 'true'], more()), path).toEqual({ status: 1, args: [], stderr: moved(path) })
+      }
+      renameSync(whole, `${whole}-old`)
+      symlinkSync(`${whole}-old`, whole)
+      writeFileSync(plan(), `folder ${project}\nok\npin ${pin}\ndir ${whole}\n`)
+      expect(run('ask', [...mounts, '--', 'true'], more())).toEqual({ status: 1, args: [], stderr: moved(whole) })
+    })
   })
 
   describe('with the proxy ("Ask per site" and "Every site")', () => {

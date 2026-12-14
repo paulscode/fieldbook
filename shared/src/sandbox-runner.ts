@@ -54,6 +54,12 @@
 //   it: one that moved ~/.config aside would have the next command find no ~/.config/fieldbook to hide, and read it
 //   where it went. And where one of Fieldbook's folders, or the way to it, is now reached through a link that was not
 //   there when the agent started, the command is not run: the script would hide what the link leads to;
+// - in each folder commands may write in, the hard-linked files the supervisor found there (linked-protection.ts), each
+//   read-only on itself (or a folder that holds them, read-only whole), and the folders on the way to them mounted on
+//   themselves, so that none can be moved aside: a write through one would change the file wherever else it is, such
+//   as in pnpm's store, which every other project runs code from. A folder the supervisor has not looked through yet,
+//   or could not keep so, is mounted read-only whole instead, and each command says why; a path of its plan that is no
+//   longer there stops the command. Commands are also told to have pnpm clone or copy packages rather than link them;
 // - last, each of Fieldbook's own folders as an empty folder: data (the token, the secret of dsh's web UI, every
 //   session's transcript and checkpoints), configuration, state, cache and run (the agent's sign-in URL), with only
 //   Fieldbook's copies of Node and dsh readable in them, which dsh runs its workflow worker in the sandbox with.
@@ -108,6 +114,12 @@ export interface SandboxRunnerOptions {
    * and the Node the forwarder runs with (Fieldbook's own, readable in the sandbox).
    */
   readonly proxy?: { readonly socketsDir: string; readonly nodePath: string } | undefined
+  /**
+   * The file the supervisor writes the plan of each folder's hard-linked files into (linkedFilesFileOf, in the data
+   * folder, which commands do not see), read when each command starts. Without it, hard-linked files are not looked
+   * after (setup's and the tests' tries of the script).
+   */
+  readonly linkedFile?: string | undefined
 }
 
 /** Where a command finds its session's proxy socket, in the sandbox (in /run, which the script empties). */
@@ -377,6 +389,16 @@ export function socketFoldersToHide(sockets: readonly string[]): string[] {
 const SCRIPT_NAME = 'fieldbook-sandbox'
 
 /**
+ * What every command's environment says of how pnpm puts packages into node_modules: cloned where the file system can,
+ * copied otherwise, never hard-linked to its store (pnpm reads `npm_config_*` variables, in any case: the other case is
+ * taken away). Measured with pnpm 10.30: the default links on ext4; with this, the files have one name.
+ */
+export const PACKAGE_IMPORT_METHOD: readonly [string, string] = ['npm_config_package_import_method', 'clone-or-copy']
+
+/** Why a command can only read a folder the supervisor has no plan for (linked-protection.ts). */
+export const NOT_LOOKED_WHY = "Fieldbook has not yet looked through it for files that are also somewhere else (hard links, such as pnpm's node_modules), which it keeps commands from changing: it does before the next tool call"
+
+/**
  * dsh's `runnerCommand` for the script: the system's sh, given the script's text and its name. dsh adds bwrap's
  * arguments, "--" and the command, which reach the script as its own arguments.
  * @throws as `sandboxRunnerScript` does.
@@ -416,6 +438,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
   // The folders no folder commands may write in may be, or hold: the home folder and Fieldbook's own.
   const guarded = [...(home === undefined ? [] : [shellQuote(folderPath(home))]), ...ownFolders]
   const listFile = socketsFile === undefined ? undefined : word('socketsFile', socketsFile)
+  const linkedFile = options.linkedFile === undefined ? undefined : word('linkedFile', options.linkedFile)
   const found = extraSockets.map((socket) => word('extraSockets', socket))
   const inHome = home === undefined ? [] : SERVICE_SOCKETS_IN_HOME.map((socket) => posix.join(home, socket))
   // Where the links of the home lead now, as the script is made (when the agent starts): a command can remove a link
@@ -494,11 +517,91 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     ...pin,
     'done',
   ]
+  // The hard-linked files of each folder commands may write in (linked-protection.ts): read from the supervisor's plan
+  // after the checks of dsh's folders; the folders on the way mounted before anything else is mounted in them, the files
+  // and folders kept read-only after the folders kept in place below (whose mounts they would otherwise come under).
+  const linkedRead =
+    linkedFile === undefined
+      ? []
+      : [
+          "# The hard-linked files of each folder commands may write in, as the supervisor's plan for it has them when the",
+          '# command starts (linked-protection.ts): a write through one would change the file wherever else it is, such as in',
+          "# pnpm's store, which every other project runs code from. Each is mounted read-only on itself below (or a folder",
+          '# that holds them, whole), and each folder on the way to one, in the project, on itself (no command can move one',
+          '# aside). A folder the plan has nothing for, or says cannot be kept so, is mounted read-only instead, and the',
+          '# command says why. A path of the plan that is gone or is a link now was moved since the supervisor looked (by',
+          '# something outside the sandbox: a mount point cannot be moved), and the command does not run; the supervisor',
+          '# looks again before the next tool call.',
+          `lf=${linkedFile}`,
+          `if [ -L "$lf" ] || [ ! -f "$lf" ] || [ ! -r "$lf" ]; then lf=''; fi`,
+          "lpins=''; litems=''; demote=''; kept=''",
+          'for p in $writable; do',
+          '  eval "from=\\${$((m + p + 1))}; to=\\${$((m + p + 2))}"',
+          "  st=''; why=''; got=''",
+          '  if [ -n "$lf" ] && lr=$(cd -P -- "$from" 2>/dev/null && pwd -P); then',
+          "    sec=''",
+          '    while IFS= read -r l || [ -n "$l" ]; do',
+          '      case $l in',
+          '        "folder $lr") sec=1 ;;',
+          "        'folder '*) sec='' ;;",
+          '        ok) if [ -n "$sec" ]; then st=ok; fi ;;',
+          `        'refuse '*) if [ -n "$sec" ]; then st=refuse; why=\${l#refuse }; fi ;;`,
+          `        'pin '* | 'file '* | 'dir '*) if [ -n "$sec" ]; then got=$got$l$nl; fi ;;`,
+          '      esac',
+          '    done < "$lf"',
+          '  fi',
+          '  if [ "$st" = ok ]; then',
+          '    set -f',
+          '    IFS=$nl',
+          '    for l in $got; do',
+          '      x=${l#* }',
+          `      case $x in "$lr"/*) ;; *) x='' ;; esac`,
+          '      if [ -z "$x" ] || [ -L "$x" ] || [ ! -e "$x" ]; then',
+          `        printf '${SCRIPT_NAME}: %s, which Fieldbook keeps read-only (a file that is also somewhere else, a folder of such files, or a folder on the way to one), has moved or gone since Fieldbook looked through %s, so the command was not run: Fieldbook looks again before the next tool call, so try it again\\n' "\${l#* }" "$from" >&2`,
+          '        exit 1',
+          '      fi',
+          '      d=${to%/}${x#"$lr"}',
+          '      case $l in',
+          "        'pin '*) lpins=$lpins--bind$nl$x$nl$d$nl ;;",
+          '        *) litems=$litems--ro-bind$nl$x$nl$d$nl ;;',
+          '      esac',
+          '    done',
+          "    IFS=' '",
+          '    set +f',
+          '    kept="$kept $p"',
+          '  else',
+          `    if [ -z "$why" ]; then why=${shellQuote(NOT_LOOKED_WHY)}; fi`,
+          `    printf '${SCRIPT_NAME}: commands can only read %s for now, not write in it: %s\\n' "$from" "$why" >&2`,
+          '    demote="$demote $p"',
+          '  fi',
+          'done',
+          'writable=$kept',
+          "# Each folder without a plan, mounted read-only: its option, at m + p, made dsh's read-only one.",
+          'if [ -n "$demote" ]; then',
+          '  i=0; c=$#',
+          '  while [ $i -lt $c ]; do',
+          '    i=$((i + 1)); a=$1; shift',
+          '    for p in $demote; do',
+          '      if [ $i = $((m + p)) ]; then',
+          '        case $a in *-try) a=--ro-bind-try ;; *) a=--ro-bind ;; esac',
+          '      fi',
+          '    done',
+          '    set -- "$@" "$a"',
+          '  done',
+          'fi',
+        ]
+  const linkedArguments = (name: string, what: string): string[] => (linkedFile === undefined ? [] : [what, 'set -f', 'IFS=$nl', `for x in $${name}; do set -- "$@" "$x"; done`, "IFS=' '", 'set +f'])
+  const linkedPins = linkedArguments('lpins', '# The folders on the way to the hard-linked files kept read-only, each mounted on itself, before anything is mounted in them.')
+  const linkedItems = linkedArguments('litems', '# The hard-linked files (and folders of them) of the folders commands may write in, each read-only on itself.')
   const ours = [
     ...UNSET_VARIABLES.flatMap((name) => ['--unsetenv', name]),
     '--new-session',
     '--unshare-ipc',
     ...emptied.flatMap((folder) => ['--tmpfs', folder]),
+    '--unsetenv',
+    PACKAGE_IMPORT_METHOD[0].toUpperCase(),
+    '--setenv',
+    ...PACKAGE_IMPORT_METHOD,
     ...again(SYSTEM_PROGRAM_FOLDERS),
     ...(network === 'allow' ? again(NAME_LOOKUP) : ['--unshare-net']),
   ]
@@ -606,6 +709,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '    done',
     '  done',
     'done',
+    ...linkedRead,
     '# readlink says what a link or a descriptor leads to. It is taken from the system\'s folders, never from PATH.',
     "readlink=''",
     `for r in ${READLINK_PATHS.join(' ')}; do`,
@@ -647,6 +751,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
           'done',
           'exec 3<&-',
         ]),
+    ...linkedPins,
     ...pinned,
     ...(listFile === undefined
       ? []
@@ -698,6 +803,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
           '  t=${s%/*}',
           ...pin,
           'done',
+          ...linkedItems,
           "# Then /dev/null in place of each other socket of the list that is a socket now.",
           'IFS=$nl',
           'for s in $listed; do',
@@ -714,6 +820,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
           "IFS=' '",
           'set +f',
         ]),
+    ...(listFile === undefined ? linkedItems : []),
     "# The protected files and folders of each folder commands may write in. Each is opened on a descriptor, and mounted",
     "# from it only if the descriptor is open on that very path, not on what a link there leads to.",
     "# The descriptors still free, each followed by a space; and the ones used, as the redirections that close them.",
