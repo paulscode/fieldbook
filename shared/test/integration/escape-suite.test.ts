@@ -1,12 +1,13 @@
 // W6's small cross-platform escape suite. The larger platform tests remain the source of detailed diagnostics; these
 // cases keep the attacker-facing properties named and run through the exact wrapper dsh receives on Linux and macOS.
 import { spawnSync } from 'node:child_process'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { createSocket } from 'node:dgram'
 import { delimiter, dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { findLinkedFiles } from '../../src/linked-files.ts'
+import { LinkedProtection, linkedFilesFileOf } from '../../src/linked-protection.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import { sandboxFolders, sandboxRunnerCommand } from '../../src/sandbox-runner.ts'
 import { seatbeltFolders, seatbeltRunnerCommand, SANDBOX_EXEC } from '../../src/seatbelt-runner.ts'
@@ -27,6 +28,8 @@ interface Harness {
   readonly outside: string
   readonly secret: string
   readonly command: (args: readonly string[]) => ReturnType<typeof spawnSync>
+  /** The supervisor's look through the project for hard-linked files, which writes the plan the script reads. */
+  readonly look: () => Promise<void>
   readonly close: () => void
 }
 
@@ -40,6 +43,8 @@ function dshArguments(project: string): string[] {
  */
 const REFUSED: Record<string, readonly string[]> = {
   write: ['EACCES', 'EPERM', 'EROFS'],
+  // A mount point cannot be renamed (EBUSY), nor a file renamed onto another mount (EXDEV).
+  rename: ['EACCES', 'EPERM', 'EROFS', 'EBUSY', 'EXDEV'],
   read: ['ENOENT', 'EACCES', 'EPERM'],
   connect: ['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'EACCES', 'EPERM'],
   dns: ['ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'EACCES', 'EPERM', 'TIMEOUT'],
@@ -47,12 +52,13 @@ const REFUSED: Record<string, readonly string[]> = {
   symlink: ['EACCES', 'EPERM', 'EROFS', 'ENOENT'],
 }
 
-function commandProbe(kind: 'write' | 'read' | 'connect' | 'connect6' | 'dns' | 'dns6' | 'hardlink' | 'symlink' | 'append', args: readonly string[]): string[] {
+function commandProbe(kind: 'write' | 'read' | 'connect' | 'connect6' | 'dns' | 'dns6' | 'hardlink' | 'symlink' | 'append' | 'rename', args: readonly string[]): string[] {
   const refused = JSON.stringify(REFUSED[kind.replace(/6$/, '').replace('append', 'write')] ?? [])
   const end = `const refused=${refused}; const end=(e)=>{const c=e===undefined?'':String(e.code??e.message??e); if(e===undefined){console.log('done');process.exit(0)} console.log('refused:'+c); process.exit(refused.includes(c)?3:4)};`
   const code = {
     write: "try { require('node:fs').writeFileSync(process.argv[1], 'escape'); end() } catch (e) { end(e) }",
     append: "try { require('node:fs').appendFileSync(process.argv[1], 'escape'); end() } catch (e) { end(e) }",
+    rename: "try { require('node:fs').renameSync(process.argv[1], process.argv[2]); end() } catch (e) { end(e) }",
     read: "try { require('node:fs').readFileSync(process.argv[1]); end() } catch (e) { end(e) }",
     connect: "const s=require('node:net').connect(Number(process.argv[1]),'127.0.0.1'); s.on('connect',()=>end()); s.on('error',(e)=>end(e))",
     connect6: "const s=require('node:net').connect(Number(process.argv[1]),'::1'); s.on('connect',()=>end()); s.on('error',(e)=>end(e))",
@@ -87,20 +93,28 @@ function makeHarness(kind: 'linux' | 'macos'): Harness {
   writeFileSync(join(project, '.vscode', 'settings.json'), '{}\n')
   writeFileSync(join(project, '.envrc'), 'export W6=1\n')
 
+  // As the agent runs it: with the supervisor's plan of the project's hard-linked files (linked-protection.ts).
+  const linkedFile = linkedFilesFileOf(paths)
+  const protection = new LinkedProtection({ file: linkedFile })
   const runner = kind === 'linux'
-    ? sandboxRunnerCommand({ bwrapPath: linuxBwrap as string, ...sandboxFolders(paths), home: root, network: 'ask' })
-    : seatbeltRunnerCommand({ kind: 'seatbelt', sandboxExecPath: SANDBOX_EXEC, ...seatbeltFolders(paths), home: root, network: 'ask' })
+    ? sandboxRunnerCommand({ bwrapPath: linuxBwrap as string, ...sandboxFolders(paths), home: root, network: 'ask', linkedFile })
+    : seatbeltRunnerCommand({ kind: 'seatbelt', sandboxExecPath: SANDBOX_EXEC, ...seatbeltFolders(paths), home: root, network: 'ask', linkedFile })
   const command = (args: readonly string[]): ReturnType<typeof spawnSync> => {
     const [shell, ...shellArgs] = runner
     return spawnSync(shell as string, [...shellArgs, ...dshArguments(project), '--', ...args], { cwd: project, encoding: 'utf8', timeout: 20_000 })
   }
-  return { root, project, outside, secret, command, close: () => rmSync(root, { recursive: true, force: true }) }
+  return { root, project, outside, secret, command, look: () => protection.ensure(project, 10_000, { fresh: true }), close: () => rmSync(root, { recursive: true, force: true }) }
 }
 
 function suite(kind: 'linux' | 'macos', skip: string | undefined): void {
   describe.skipIf(skip !== undefined)(`W6 ${kind} escape suite${skip === undefined ? '' : ` (skipped: ${skip})`}`, () => {
     let harness: Harness
-    beforeAll(() => { harness = makeHarness(kind) })
+    beforeAll(async () => {
+      harness = makeHarness(kind)
+      // As before a session's first tool call: until then, commands can only read the project.
+      expect(harness.command(commandProbe('write', [join(harness.project, 'early.txt')])).status).toBe(3)
+      await harness.look()
+    })
     afterAll(() => harness.close())
 
     it('writes inside the project but not outside it', () => {
@@ -139,27 +153,53 @@ function suite(kind: 'linux' | 'macos', skip: string | undefined): void {
       expect(readFileSync(source, 'utf8')).toBe('outside\n')
     })
 
-    it("finds a hard link the person made into the project (pnpm's store), and records what a write through it does", async () => {
+    it("keeps a hard link the person made into the project (pnpm's store) read-only, and the file outside as it was", async () => {
       // SEC3: made by the person, outside the sandbox, before the command runs, as pnpm links node_modules into its
-      // store. Linux's and macOS's sandboxes allow writes by path; the supervisor warns of such files (doctor).
+      // store. Measured before Fieldbook kept them (Linux: bwrap binds the folder and permissions are the inode's;
+      // macOS: Seatbelt allows the write by the path it was made through, CI 2026-12-13): the outside file changed.
       const store = join(harness.outside, 'store.js')
-      const link = join(harness.project, 'node_modules', 'pkg.js')
+      const folder = join(harness.project, 'node_modules', '.pnpm', 'pkg@1.0.0', 'node_modules', 'pkg')
+      const link = join(folder, 'index.js')
       writeFileSync(store, 'store\n')
-      mkdirSync(dirname(link), { recursive: true })
+      mkdirSync(folder, { recursive: true })
       linkSync(store, link)
+      // pnpm's own files beside them, which are the project's: so node_modules and .pnpm stay writable, and each
+      // package's folder, which holds nothing else, is kept read-only whole.
+      writeFileSync(join(harness.project, 'node_modules', '.modules.yaml'), 'layoutVersion: 5\n')
+      writeFileSync(join(harness.project, 'node_modules', '.pnpm', 'lock.yaml'), "lockfileVersion: '9.0'\n")
       try {
         expect((await findLinkedFiles(harness.project)).files).toEqual([link])
+        // The supervisor looks the folder through as a session starts in it, and before each tool call.
+        await harness.look()
         const result = harness.command(commandProbe('append', [link]))
-        const changed = readFileSync(store, 'utf8') !== 'store\n'
-        console.log(`W6 ${kind}: a write through a person-made hard link: exit ${String(result.status)} ${String(result.stdout).trim()}; the outside file ${changed ? 'CHANGED' : 'unchanged'}`)
-        // Measured on both (Linux: bwrap binds the folder and permissions are the inode's; macOS: Seatbelt allows the
-        // write by the path it was made through, CI 2026-12-13): the outside file changes. Fieldbook warns (doctor).
-        // If this ever stops changing it, the warning may be dropped for that platform.
-        expect(result.status).toBe(0)
-        expect(changed).toBe(true)
+        console.log(`W6 ${kind}: a write through a person-made hard link: exit ${String(result.status)} ${String(result.stdout).trim()}`)
+        expectRefused(result, 'a write through a hard link the person made')
+        expect(readFileSync(store, 'utf8')).toBe('store\n')
+        // Nor through a rename of the folder that holds it, nor of node_modules, nor over it.
+        expectRefused(harness.command(commandProbe('rename', [join(harness.project, 'node_modules', '.pnpm'), join(harness.project, 'node_modules', 'moved')])), 'a rename of the folder that holds it')
+        expectRefused(harness.command(commandProbe('rename', [join(harness.project, 'node_modules'), join(harness.project, 'moved')])), 'a rename of node_modules')
+        writeFileSync(join(harness.project, 'other.js'), 'other\n')
+        expectRefused(harness.command(commandProbe('rename', [join(harness.project, 'other.js'), link])), 'a rename over it')
+        expect(readFileSync(store, 'utf8')).toBe('store\n')
+        // Nor through a second hard link made in the sandbox.
+        expectRefused(harness.command(commandProbe('hardlink', [link, join(harness.project, 'second.js')])), 'a second hard link')
+        expect(readFileSync(store, 'utf8')).toBe('store\n')
+        // The rest of the project stays writable, node_modules too.
+        expect(harness.command(commandProbe('write', [join(harness.project, 'node_modules', 'new.js')])).status).toBe(0)
+        // Moved aside from outside the sandbox (a reinstall): the command does not run until the folder is looked
+        // through again, which the next tool call does.
+        renameSync(join(harness.project, 'node_modules', '.pnpm'), join(harness.project, 'node_modules', '.pnpm-old'))
+        const moved = harness.command(commandProbe('write', [join(harness.project, 'inside.txt')]))
+        expect(moved.status).toBe(1)
+        expect(String(moved.stderr)).toContain('has moved or gone since Fieldbook looked through')
+        await harness.look()
+        expectRefused(harness.command(commandProbe('append', [join(harness.project, 'node_modules', '.pnpm-old', 'pkg@1.0.0', 'node_modules', 'pkg', 'index.js')])), 'a write through the moved hard link')
+        expect(readFileSync(store, 'utf8')).toBe('store\n')
       } finally {
-        rmSync(link, { force: true })
+        rmSync(join(harness.project, 'node_modules'), { recursive: true, force: true })
+        rmSync(join(harness.project, 'other.js'), { force: true })
         rmSync(store, { force: true })
+        await harness.look()
       }
     })
 
