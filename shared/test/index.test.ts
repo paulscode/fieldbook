@@ -176,6 +176,7 @@ const PUBLIC_API: string[] = [
   'readOwnerAndDacl',
   'windowsSecurityFrom',
   'profileToolFolders',
+  'projectMarkerName',
   'PROXY_PORT_RANGE',
   'readWindowsProxyPort',
   'SANDBOX_RECORD_KEY',
