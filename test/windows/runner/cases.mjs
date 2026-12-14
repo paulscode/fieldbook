@@ -47,6 +47,8 @@ const write = (...roots) => [...FIXED, '--tmpfs', '/tmp', ...[...roots, ...(extr
 
 // The markers' folder the runner is given: the one named, or one of this run's own (--access-ready).
 let accessDir = option('--access', undefined)
+let markerFile = ''
+let markerBefore
 const accessReady = option('--access-ready', undefined)
 if (accessReady !== undefined) {
   const record = JSON.parse(readFileSync(join(accessReady, 'windows-access.json'), 'utf8'))
@@ -54,9 +56,12 @@ if (accessReady !== undefined) {
   const granted = (record.projects ?? []).find((each) => key(each.real) === key(project))
   if (typeof granted?.generation !== 'string') throw new Error(`cases.mjs: the access record in ${accessReady} has no generation for ${project} (granted as ${String(granted?.real)})`)
   const runnerModule = await import(pathToFileURL(script).href)
-  accessDir = join(option('--scratch', dirname(project)), 'w6-markers')
+  // --in-place: the real markers' folder (its run files seen by the supervisor), its marker put back after (hold).
+  accessDir = args.includes('--in-place') ? join(accessReady, 'windows-access') : join(option('--scratch', dirname(project)), 'w6-markers')
   mkdirSync(accessDir, { recursive: true })
-  writeFileSync(join(accessDir, runnerModule.projectWriteSid(project)), `ready ${granted.generation}\n`)
+  markerFile = join(accessDir, runnerModule.projectWriteSid(project))
+  markerBefore = existsSync(markerFile) ? readFileSync(markerFile, 'utf8') : undefined
+  writeFileSync(markerFile, `ready ${granted.generation}\n`)
 }
 
 function options(extra = {}) {
@@ -202,6 +207,26 @@ const cases = {
     if (junctionAlias !== undefined) rmSync(junctionAlias, { force: true })
     rmSync(outside, { force: true })
     rmSync(join(outsideDir, 'hardlink-source.txt'), { force: true })
+  },
+  // A command that outlives its session, as a background one of dsh's does (`npm run dev`): it appends a line to a file
+  // in the project each second for --seconds, and its failures to another, through the runner given the real markers'
+  // folder (--access-ready <state> --in-place: the folder's marker says ready with its record's generation for as long
+  // as the runner takes to start, then what it said before). Its runner holds the folder's run file all along.
+  async hold() {
+    const seconds = Number(option('--seconds', '30'))
+    const ticks = join(project, 'bg-ticks.txt')
+    const misses = join(project, 'bg-misses.txt')
+    const command = pwsh(`foreach ($i in 1..${String(seconds)}) { try { Add-Content -LiteralPath '${ticks}' -Value ('tick ' + $i) -ErrorAction Stop } catch { try { Add-Content -LiteralPath '${misses}' -Value ('miss ' + $i + ' ' + $_.Exception.Message) } catch { } }; Start-Sleep -Seconds 1 }`)
+    const child = spawn(node, [script, options(), ...write(project), '--', ...command], { cwd: project, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let said = ''
+    child.stdout.on('data', (d) => (said += d))
+    child.stderr.on('data', (d) => (said += d))
+    const started = Date.now()
+    while (!existsSync(ticks) && Date.now() - started < 120000 && child.exitCode === null) await new Promise((resolve) => setTimeout(resolve, 200))
+    if (markerBefore !== undefined) writeFileSync(markerFile, markerBefore)
+    const code = await new Promise((resolve) => (child.exitCode !== null ? resolve(child.exitCode) : child.on('exit', resolve)))
+    show('a command outliving its session', { status: code, stdout: said, stderr: '', ms: Date.now() - started })
+    if (code !== 0) process.exitCode = 1
   },
   async kill() {
     // A command that starts a child and sleeps; the runner is killed (as dsh's Job runner would on a timeout): the

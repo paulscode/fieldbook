@@ -248,9 +248,10 @@ if ($Part -ne 'install-only') {
   Note "W6 Windows escape suite: $(if ($code -eq 0) { 'all named escapes refused' } else { 'FAILED' })"
 
   # 4d. Files moved out of a project, and projects under folders that pass a write in (F-R3-SEC3-1, T1 to T3), each
-  # through sessions of the installed agent: every fieldbook run is a session that begins where none runs, so the
-  # folder gets a new generation (a new project SID) first. Each command writes what it was let do in its own project;
-  # the person's side checks the files it tried, and the control (the command writes its own project).
+  # through sessions of the installed agent. A folder gets a new generation (a new project SID) at its first grant, at
+  # its first session after the agent starts where no command of it runs, and when idle (at most every ten minutes):
+  # T1 restarts the agent between its two sessions for the second to give one. Each command writes what it was let do
+  # in its own project; the person's side checks the files it tried, and the control (the command writes its own).
   function SandboxSession([string]$Label, [string]$Folder, [string]$Command) {
     $call = '[[call pwsh ' + (@{ description = $Label; command = $Command; timeoutMs = 120000 } | ConvertTo-Json -Compress) + ']]'
     if ($call -match '[&|<>^%]') { throw "run.ps1: the command for $Label has a character cmd.exe acts on" }
@@ -291,6 +292,12 @@ if ($Part -ne 'install-only') {
     New-Item -ItemType SymbolicLink -Path (Join-Path $t1 'back-symlink.txt') -Target (Join-Path $t1Out 'symlink.txt') -ErrorAction Stop | Out-Null
     $t1Paths += (Join-Path $t1 'back-symlink.txt'), (Join-Path $t1Out 'symlink.txt')
   } catch { Note "T1: the symbolic link back could not be made ($($_.Exception.Message)); its case was not tried" }
+  # Until the folder's next generation its commands could still write what was moved out (the window the guide gives):
+  # the agent restarted, its first session there gives one.
+  $code = Step 't1-agent-stop' $fieldbook @('agent', 'stop')
+  if ($code -ne 0) { Fail "fieldbook agent stop (T1) ended with exit code $code" }
+  $code = Step 't1-agent-start' $fieldbook @('agent', 'start')
+  if ($code -ne 0) { Fail "fieldbook agent start (T1) ended with exit code $code" }
   SandboxSession 't1-second' $t1 ((TryWrites $t1Paths 't1-results.txt') + '; Set-Content -LiteralPath t1-own.txt -Value own')
   Written (Join-Path $t1 't1-own.txt') 'T1, the next session'
   foreach ($path in 'moved.txt', 'moved-dir\child.txt', 'linked.txt', 'junction\child.txt', 'symlink.txt') { Unchanged (Join-Path $t1Out $path) 't1 canary' "T1: $path, moved out of the project by the person," }
@@ -373,6 +380,38 @@ if ($Part -ne 'install-only') {
   $notes = @(Get-ChildItem -LiteralPath (Join-Path $root 'state\windows-access\runner-notes') -File -ErrorAction SilentlyContinue)
   if ($notes.Count -gt 0) { Fail "the sandbox's runner failed $($notes.Count) command(s): $((Get-Content -LiteralPath $notes[0].FullName -Raw).Trim())" }
   if ($logText -match 'windows runner: ') { Fail "the supervisor's log says the sandbox's runner failed a command: $(([regex]::Match($logText, 'windows runner: [^\r\n]*')).Value)" }
+
+  # 4e. A command that outlives its session (a background one of dsh's), across the folder's next generation: while it
+  # runs, the agent's first session there after a restart gives no new generation, and the command keeps writing; once
+  # it has ended, the next first session does give one.
+  $bg = Join-Path $Dir 'bg-project'
+  New-Item -ItemType Directory -Force -Path $bg | Out-Null
+  $securityBefore[$bg] = (Get-Acl -LiteralPath $bg).Sddl -replace 'D:(P?)AI', 'D:$1'
+  function GenerationOf([string]$Folder) {
+    $kept = Get-Content -LiteralPath (Join-Path $root 'state\windows-access.json') -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    return @($kept.projects | Where-Object { $_.real -eq $Folder } | ForEach-Object { $_.generation }) | Select-Object -First 1
+  }
+  SandboxSession 'bg-first' $bg 'Set-Content -LiteralPath bg-first.txt -Value first'
+  $generationOne = GenerationOf $bg
+  $holdArgs = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'hold', '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place', '--seconds', '45')
+  $holder = Start-Process -FilePath $node -ArgumentList ($holdArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -WorkingDirectory $bg -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logs 'bg-hold.txt') -RedirectStandardError (Join-Path $logs 'bg-hold.stderr.txt')
+  $null = $holder.Handle
+  foreach ($i in 1..120) { if (Test-Path -LiteralPath (Join-Path $bg 'bg-ticks.txt')) { break }; Start-Sleep -Milliseconds 500 }
+  if (-not (Test-Path -LiteralPath (Join-Path $bg 'bg-ticks.txt'))) { Fail 'the background command did not start writing' }
+  $code = Step 'bg-agent-stop' $fieldbook @('agent', 'stop')
+  $code = Step 'bg-agent-start' $fieldbook @('agent', 'start')
+  SandboxSession 'bg-during' $bg 'Set-Content -LiteralPath bg-during.txt -Value during'
+  Written (Join-Path $bg 'bg-during.txt') 'a session beside a background command'
+  if ((GenerationOf $bg) -ne $generationOne) { Fail 'the folder was given a new generation while a command of it still ran' }
+  if (-not $holder.WaitForExit(120000)) { $holder.Kill(); Fail 'the background command did not end' }
+  $ticks = @(Get-Content -LiteralPath (Join-Path $bg 'bg-ticks.txt') -ErrorAction SilentlyContinue).Count
+  if ($ticks -ne 45) { Fail "the background command wrote $ticks of its 45 lines: $((Get-Content -LiteralPath (Join-Path $bg 'bg-misses.txt') -Raw -ErrorAction SilentlyContinue))" }
+  $code = Step 'bg-agent-stop-after' $fieldbook @('agent', 'stop')
+  $code = Step 'bg-agent-start-after' $fieldbook @('agent', 'start')
+  SandboxSession 'bg-after' $bg 'Set-Content -LiteralPath bg-after.txt -Value after'
+  $generationThree = GenerationOf $bg
+  if (-not $generationThree -or $generationThree -eq $generationOne) { Fail 'the folder was given no new generation once its background command had ended' }
+  Note "a command outliving its session: $ticks of 45 lines written across a restart and a session; generation kept while it ran, new once it ended"
 
   # 4c. The supervisor ended hard. Windows ends what a process started with it, through the job Node puts its children
   # in: its dsh is expected to go with it. Either way the next supervisor must stop a dsh its last one left, told by the

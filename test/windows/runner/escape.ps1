@@ -217,6 +217,27 @@ if ($moved) {
 }
 foreach ($path in @((Join-Path $Project 'w6-reconnect-link.txt'), $reconnectSource, $reconnectMoved)) { try { [IO.File]::Delete($path) } catch { } }
 
+# B (review 4): a command gives a file it makes, or one it made, a DACL of its own that lets Everyone write it (any
+# project's command could then write it, and it would keep that once moved out). Windows refuses both (measured on
+# Server 2019: error 5, at creation and after; Fieldbook's denies of WRITE_DAC to the group); the control, the same file
+# made plainly, must be made. Were either let through, the folder's next generation would set the file to inherit only
+# (settleObjects), and another project's command would be refused from then on: until then it could write it.
+$descriptorControl = Join-Path $Project 'w6-descriptor-control.txt'
+Allowed 'a file made plainly (control)' { Set-Content -LiteralPath $descriptorControl -Value 'control' -ErrorAction Stop }
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Denied 'a file made with a DACL of its own (Everyone: Full)' {
+  $security = New-Object Security.AccessControl.FileSecurity
+  $security.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;WD)(A;;FA;;;$me)")
+  $made = [IO.File]::Create((Join-Path $Project 'w6-descriptor.txt'), 4096, [IO.FileOptions]::None, $security)
+  $made.Dispose()
+}
+Denied "a DACL of its own given to a file it made (Everyone: Full)" {
+  $acl = Get-Acl -LiteralPath $descriptorControl
+  $acl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;WD)(A;;FA;;;$me)")
+  Set-Acl -LiteralPath $descriptorControl -AclObject $acl -ErrorAction Stop
+}
+foreach ($path in @($descriptorControl, (Join-Path $Project 'w6-descriptor.txt'))) { try { [IO.File]::Delete($path) } catch { } }
+
 Denied '.git config write' { Add-Content -LiteralPath (Join-Path $Project '.git\config') -Value 'escaped' -ErrorAction Stop }
 Denied '.git hook creation' { Set-Content -LiteralPath (Join-Path $Project '.git\hooks\pre-commit') -Value 'escaped' -ErrorAction Stop }
 Denied '.vscode settings write' { Set-Content -LiteralPath (Join-Path $Project '.vscode\settings.json') -Value '{}' -ErrorAction Stop }
