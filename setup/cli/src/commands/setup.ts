@@ -629,6 +629,7 @@ class Setup {
         dshDir: this.#paths.dshDir(pin.dsh.version),
         dryRun: this.#options.dryRun,
         say: this.#windowsSay(),
+        stopAgent: () => this.#stopAgentForAccess(),
       },
       before,
     )
@@ -642,6 +643,21 @@ class Setup {
     }
     if (finding.kind === 'works') this.#events({ type: 'sandbox', ok: true, headline: "Fieldbook's sandbox is set up" })
     return finding === before ? finding : this.#windowsSaid(before, finding)
+  }
+
+  /**
+   * Before step 2 gives the sandbox's permissions again on Windows: the agent stopped where no session runs in it (its
+   * supervisor changes the same permissions and record: StopAgentFirst), with word left that it was stopped on purpose.
+   * It starts again in step 6; after --install-only, when a VS Code window or command needs it (the word is taken back
+   * as the run ends).
+   */
+  async #stopAgentForAccess(): Promise<'stopped' | 'not-running' | 'busy'> {
+    const outcome = await this.#stopAgentIfIdle()
+    if (outcome === 'stopped') {
+      const again = this.#options.installOnly === true ? 'it starts again when a VS Code window or a fieldbook command needs it' : 'it starts again in step 6'
+      this.#report.note(`Stopped the agent, which nothing used, while setup gives the sandbox's permissions again (the agent gives folders them too); ${again}.`)
+    }
+    return outcome
   }
 
   /** What became of the Windows sandbox, said where it was not set up now (once: a finding said before is not said again). */

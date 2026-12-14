@@ -11,7 +11,9 @@
 //   needs nothing of DeepSeek Harness's (the SIDs come from -Check, not from koffi).
 // - Every run, after DeepSeek Harness's install: Fieldbook's runner installed from the text built in; the group given
 //   read access to Fieldbook's Node, dsh and the runner, and every folder granted to the sandbox granted again under
-//   the group's SID now (reapplyAccess, through koffi), the record of it kept in the state folder.
+//   the group's SID now (reapplyAccess, through koffi), the record of it kept in the state folder. The agent is stopped
+//   first (StopAgentFirst): its supervisor changes the same permissions and the same record, under a lock of its own
+//   process's, so the two never work at once; while a session runs, nothing is given again (setup again does it).
 // - Uninstall: the person's grants taken back first (removeAllAccess, with what the accounts made given to the person),
 //   then the elevated step's undo (one UAC prompt), its report, and the DPAPI files removed.
 import { execFile } from 'node:child_process'
@@ -241,14 +243,40 @@ export interface WindowsSandboxAsk extends WindowsSandboxContext {
   readonly dryRun: boolean
 }
 
+/** The calls through koffi that the sandbox's permissions need: the SIDs, and the permissions' backend. */
+export interface WindowsNative {
+  readonly personSid: () => string
+  readonly groupSid: () => string | undefined
+  readonly accountSids: () => string[]
+  readonly backend: () => AclBackend
+}
+
+/**
+ * Stop the agent, if it runs, before the sandbox's permissions are given again (reapplyAccess). Its supervisor changes
+ * the same folders' permissions and writes the same record (WindowsProjectAccess), one change at a time under a lock
+ * of its own process's: with setup's or update's at the same moment, a store file's own permissions put back by one
+ * could meet a folder's grant carried down to it by the other (the file left writable to the sandbox), and one's
+ * record could overwrite the other's. Left as word that it was stopped on purpose, so that no VS Code window starts it
+ * again meanwhile.
+ * @returns `busy` where a session runs (or the agent would not stop): nothing is given then.
+ */
+export type StopAgentFirst = () => Promise<'stopped' | 'not-running' | 'busy'>
+
+/** Said where a session runs, and the sandbox's permissions were not given again. */
+export const ACCESS_SKIPPED_BUSY = "A session is running in the agent, which gives folders the sandbox's permissions too, so they were not given again now."
+/** What to do then. */
+export const ACCESS_SKIPPED_FIX = 'Run fieldbook setup again once no session is running (fieldbook agent status says): it gives them then.'
+
 /** Everything step 2 needs. */
 export interface WindowsSandboxSetup extends WindowsSandboxContext {
   readonly nodeDir: string
   readonly dshDir: string
   readonly say: WindowsSay
   readonly dryRun: boolean
+  /** Stop the agent before the permissions are given again (StopAgentFirst). */
+  readonly stopAgent: StopAgentFirst
   /** For tests: the SIDs and the permissions' backend (koffi's when left out). */
-  readonly native?: { readonly personSid: () => string; readonly groupSid: () => string | undefined; readonly accountSids: () => string[]; readonly backend: () => AclBackend }
+  readonly native?: WindowsNative
 }
 
 /** The elevated step's ends after which running setup again may set the sandbox up, as things are. */
@@ -333,7 +361,7 @@ export async function askForWindowsSandbox(setup: WindowsSandboxAsk, before: Win
 }
 
 /** The calls through koffi in Fieldbook's copy of dsh. */
-function nativeOf(koffi: string): NonNullable<WindowsSandboxSetup['native']> {
+function nativeOf(koffi: string): WindowsNative {
   return {
     personSid: () => currentUserSid(koffi),
     groupSid: () => {
@@ -366,7 +394,7 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
     return { finding: { ...none, kind: 'needs-setup' }, changes }
   }
   if (before.accountsReady !== true) return { finding: { ...none, kind: 'failed', why: "the sandbox's accounts were not set up before DeepSeek Harness's install (a bug in Fieldbook)" }, changes }
-  let native: NonNullable<WindowsSandboxSetup['native']>
+  let native: WindowsNative
   let personSid: string
   try {
     native = setup.native ?? nativeOf(koffi)
@@ -385,6 +413,11 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
   if (group === undefined) return { finding: { ...none, kind: 'failed', why: `the group ${WINDOWS_SANDBOX_GROUP} is not there` }, changes }
   const home = setup.env['USERPROFILE']
   if (home === undefined || !win32.isAbsolute(home)) return { finding: { ...none, kind: 'failed', why: 'USERPROFILE does not say where your profile folder is' }, changes }
+  // Never while the agent's supervisor may be changing the same permissions, or writing the same record.
+  if ((await setup.stopAgent()) === 'busy') {
+    say.warn(ACCESS_SKIPPED_BUSY, ACCESS_SKIPPED_FIX)
+    return { finding: { ...none, kind: 'works', record: { windowsRunner: runner.path, koffi, groupSid: group } }, changes }
+  }
   const recordFile = accessRecordFile(paths.stateDir)
   const before2 = await readAccessRecord(recordFile)
   let applied: Awaited<ReturnType<typeof reapplyAccess>>
@@ -404,22 +437,30 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
 /**
  * update, after it installed DeepSeek Harness again: the sandbox's permissions given again as setup gives them each run
  * (reapplyAccess: the reads of Node, DeepSeek Harness and the runner, and every recorded folder), through koffi in the
- * DeepSeek Harness just installed.
- * @returns undefined when done; what went wrong otherwise.
+ * DeepSeek Harness just installed, once the agent is stopped (StopAgentFirst).
+ * @returns `done`; `busy` where a session runs, and nothing was given; what went wrong otherwise.
  */
-export async function grantWindowsReadsAgain(paths: FieldbookPaths, env: NodeJS.ProcessEnv, { nodeDir, dshDir }: { nodeDir: string; dshDir: string }): Promise<string | undefined> {
+export async function grantWindowsReadsAgain(
+  paths: FieldbookPaths,
+  env: NodeJS.ProcessEnv,
+  { nodeDir, dshDir }: { nodeDir: string; dshDir: string },
+  { stopAgent, native: given }: { readonly stopAgent: StopAgentFirst; readonly native?: WindowsNative | undefined },
+): Promise<'done' | 'busy' | { readonly failed: string }> {
   const home = env['USERPROFILE']
-  if (home === undefined || !win32.isAbsolute(home)) return 'USERPROFILE does not say where your profile folder is'
+  if (home === undefined || !win32.isAbsolute(home)) return { failed: 'USERPROFILE does not say where your profile folder is' }
   try {
-    const native = nativeOf(windowsKoffiFolder(dshDir))
+    const native = given ?? nativeOf(windowsKoffiFolder(dshDir))
     const groupSid = native.groupSid()
-    if (groupSid === undefined) return `the group ${WINDOWS_SANDBOX_GROUP} is not there`
+    if (groupSid === undefined) return { failed: `the group ${WINDOWS_SANDBOX_GROUP} is not there` }
+    const personSid = native.personSid()
+    // Never while the agent's supervisor may be changing the same permissions, or writing the same record.
+    if ((await stopAgent()) === 'busy') return 'busy'
     const recordFile = accessRecordFile(paths.stateDir)
-    const applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid, personSid: native.personSid(), home, readFolders: [nodeDir, dshDir, dirname(windowsRunnerPath(paths.dataDir))] })
+    const applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid, personSid, home, readFolders: [nodeDir, dshDir, dirname(windowsRunnerPath(paths.dataDir))] })
     await writeAccessRecord(recordFile, applied.record)
-    return applied.failed.length === 0 ? undefined : applied.failed.slice(0, 3).join('; ')
+    return applied.failed.length === 0 ? 'done' : { failed: applied.failed.slice(0, 3).join('; ') }
   } catch (error) {
-    return messageOf(error)
+    return { failed: messageOf(error) }
   }
 }
 

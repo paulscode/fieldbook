@@ -13,7 +13,7 @@
 //   5. removing the old versions once nothing uses them, and a new Node, which today only setup.sh can install.
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { agentStatus, canonicalJson, clearStoppedOnPurpose, isWindowsSandboxRecord, makeRunFolder, markStoppedOnPurpose, planStart, readInstall, stopAgent, writeFileAtomic, writeInstall } from '@fieldbook/shared'
+import { agentStatus, canonicalJson, clearStoppedOnPurpose, isWindowsSandboxRecord, makeRunFolder, markStoppedOnPurpose, planStart, readInstall, stopAgent, windowsKoffiFolder, writeFileAtomic, writeInstall } from '@fieldbook/shared'
 import type { FieldbookPaths, InstallRecord } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
@@ -21,7 +21,7 @@ import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, nodeFilesSha256, readLauncher, readOwnPin } from '../core.ts'
 import { checkDshInstall, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { checkNodeFiles, nodeDirOf } from '../node-files.ts'
-import { grantWindowsReadsAgain, installRunner } from '../windows-setup.ts'
+import { ACCESS_SKIPPED_BUSY, ACCESS_SKIPPED_FIX, grantWindowsReadsAgain, installRunner } from '../windows-setup.ts'
 import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
 import { processSignals } from '../signals.ts'
 import { Report, tilde } from '../report.ts'
@@ -166,11 +166,15 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
     }
     say(report, false, `DeepSeek Harness ${pin.dsh.version}`, repaired)
     // Windows: the sandbox's group read DeepSeek Harness through an entry on its folder, which went with the old
-    // install: given again (with the rest of the sandbox's permissions, as setup gives them each run).
+    // install: given again (with the rest of the sandbox's permissions, as setup gives them each run). The agent was
+    // stopped before the install, and is stopped again, or found not running, right before: the person may have
+    // started it meanwhile, and its supervisor changes the same permissions and record (StopAgentFirst).
     if (install.sandbox !== null && isWindowsSandboxRecord(install.sandbox)) {
-      const regranted = await grantWindowsReadsAgain(paths, env, { nodeDir: paths.nodeDir(install.node.version), dshDir: root })
-      if (regranted === undefined) report.ok("The sandbox may read DeepSeek Harness again")
-      else report.warn(`The sandbox may not read the DeepSeek Harness just installed: ${regranted}`, 'Run fieldbook setup again: it gives the sandbox its permissions anew.')
+      const stopAgent = async (): Promise<'stopped' | 'busy'> => ((await stopIfIdle(paths, report)) ? 'stopped' : 'busy')
+      const regranted = await grantWindowsReadsAgain(paths, env, { nodeDir: paths.nodeDir(install.node.version), dshDir: root }, { stopAgent, native: io.windowsNative?.(windowsKoffiFolder(root)) })
+      if (regranted === 'done') report.ok("The sandbox may read DeepSeek Harness again")
+      else if (regranted === 'busy') report.warn(`${ACCESS_SKIPPED_BUSY} Until they are, the sandbox may not read the DeepSeek Harness just installed.`, ACCESS_SKIPPED_FIX)
+      else report.warn(`The sandbox may not read the DeepSeek Harness just installed: ${regranted.failed}`, 'Run fieldbook setup again: it gives the sandbox its permissions anew.')
     }
   }
 

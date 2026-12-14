@@ -3,7 +3,7 @@ import { AgentError, fieldbookPaths, STARTED_BY_VARIABLE } from '@fieldbook/shar
 import type { FieldbookPaths, RunnerCheck, SupervisorCommand, WindowsRunnerOptions } from '@fieldbook/shared'
 import type { Asker } from './ask.ts'
 import type { Signals } from './signals.ts'
-import type { RunProgram } from './windows-setup.ts'
+import type { RunProgram, WindowsNative } from './windows-setup.ts'
 
 /** Fieldbook's version, as the patch and the status report it. */
 export const VERSION = '0.1.0'
@@ -80,6 +80,8 @@ export interface Io {
    * left out; tests give their own).
    */
   readonly windowsRunnerCheck?: (options: Omit<WindowsRunnerOptions, 'network'>) => Promise<RunnerCheck>
+  /** On Windows, the calls through koffi (in the DeepSeek Harness at `koffi`) that update gives permissions with: koffi's when left out. */
+  readonly windowsNative?: (koffi: string) => WindowsNative
 }
 
 /**

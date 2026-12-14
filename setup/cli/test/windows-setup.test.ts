@@ -18,7 +18,7 @@ import { parseWindowsProcesses } from '../src/processes.ts'
 import { bootstrapHolder, LOCK_HOLDER_VARIABLE } from '../src/setup-lock.ts'
 import { windowsBuild, windowsVersionLine, isOnPath } from '../src/system.ts'
 import { userPathScript } from '../src/windows-path.ts'
-import { askForWindowsSandbox, parseSandboxRegistry, removeWindowsSandbox, setUpForPerson, setUpWindowsSandbox } from '../src/windows-setup.ts'
+import { ACCESS_SKIPPED_BUSY, askForWindowsSandbox, parseSandboxRegistry, removeWindowsSandbox, setUpForPerson, setUpWindowsSandbox } from '../src/windows-setup.ts'
 import type { ProgramResult, WindowsSandboxAsk, WindowsSandboxFinding, WindowsSandboxSetup } from '../src/windows-setup.ts'
 
 // npm's install of DeepSeek Harness: the real one, but where a test stands in for it (the order of setup's steps).
@@ -160,10 +160,21 @@ describe("the sandbox's administrator step (before the install) and step 2, with
   const SET_UP = `    PersonSid    REG_SZ    ${PERSON}\r\n    AccountSids    REG_MULTI_SZ    S-1-5-21-1-2-3-1005\\0S-1-5-21-1-2-3-1006\r\n`
 
   /** A computer as the stand-ins have it: setup's record, the group, and what each program was asked. */
-  function computer({ record, group = GROUP, elevatedCode = 0, storeCode = 0, kept = false }: { record?: string; group?: string | undefined; elevatedCode?: number; storeCode?: number; kept?: boolean }) {
+  function computer({ record, group = GROUP, elevatedCode = 0, storeCode = 0, kept = false, agent = 'not-running' }: { record?: string; group?: string | undefined; elevatedCode?: number; storeCode?: number; kept?: boolean; agent?: 'stopped' | 'not-running' | 'busy' }) {
     const paths = fieldbookPaths({ FIELDBOOK_HOME: root, USERPROFILE: homedir() }, { platform: process.platform })
     const ran: string[] = []
-    const backend: AclBackend = { read: () => Promise.resolve('D:(A;;FA;;;SY)'), write: () => Promise.resolve() }
+    // The agent's stop and the permissions' reads and writes, in the order they came.
+    const access: string[] = []
+    const backend: AclBackend = {
+      read: (path) => {
+        access.push(`read ${path}`)
+        return Promise.resolve('D:(A;;FA;;;SY)')
+      },
+      write: (path) => {
+        access.push(`write ${path}`)
+        return Promise.resolve()
+      },
+    }
     let groupNow = group
     let accountsNow = group === undefined ? [] : ACCOUNTS
     const accounts = windowsSandboxAccounts(paths.configDir)
@@ -213,10 +224,14 @@ describe("the sandbox's administrator step (before the install) and step 2, with
       dryRun: false,
       say,
       native: { personSid: () => PERSON, groupSid: () => groupNow, accountSids: () => accountsNow, backend: () => backend },
+      stopAgent: () => {
+        access.push(`agent ${agent}`)
+        return Promise.resolve(agent)
+      },
     }
     // What step 1's -Check saw: the SIDs of the group and accounts there now.
     const before: WindowsSandboxFinding = { windowsSandbox: true, kind: 'needs-setup', unusable: {}, check: { dpapi: true, dpapiError: '', seclogon: 'Manual', languageMode: 'FullLanguage', personSid: PERSON, groupSid: group, accountSids: accountsNow, lookupError: '' } }
-    return { paths, ran, said, ask, setup, before }
+    return { paths, ran, said, ask, setup, before, access }
   }
 
   // The scripts are written and run by Windows paths: on Windows only (CI's windows job).
@@ -329,6 +344,51 @@ describe("the sandbox's administrator step (before the install) and step 2, with
     }
     expect(ran).toEqual([])
   })
+
+  // SEC4: the running agent's supervisor changes the same permissions and record, under a lock of its own process's.
+  it('step 2 gives the permissions again only once the agent is stopped (or found not running), never while a session runs', async () => {
+    // The runner's path is a Windows one (windowsRunnerPath): off Windows, a file of that name in the working folder,
+    // which is a folder of the test's own meanwhile.
+    const cwd = process.cwd()
+    const working = mkdtempSync(join(tmpdir(), 'fieldbook-windows-cwd-'))
+    process.chdir(working)
+    try {
+      await stepTwoStopsTheAgent()
+    } finally {
+      process.chdir(cwd)
+      rmSync(working, { recursive: true, force: true })
+    }
+  })
+
+  async function stepTwoStopsTheAgent(): Promise<void> {
+    const project = { folder: 'C:\\p', real: 'C:\\p', ids: { groupSid: GROUP, personSid: PERSON, projectSid: 'S-1-4-1-2-2' }, root: [`(A;OICI;0x1301bf;;;${GROUP})`], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }
+    const recorded = `${JSON.stringify({ v: 1, projects: [project], reads: [] })}\n`
+    for (const agent of ['stopped', 'not-running'] as const) {
+      const { paths, setup, before, access, said } = computer({ agent })
+      mkdirSync(paths.stateDir, { recursive: true })
+      writeFileSync(accessRecordFile(paths.stateDir), recorded)
+      const { finding } = await setUpWindowsSandbox(setup, { ...before, accountsReady: true })
+      expect(finding.kind, agent).toBe('works')
+      // The agent first; then the reads of Node, DeepSeek Harness and the runner given again, and the record written.
+      expect(access[0], agent).toBe(`agent ${agent}`)
+      expect(access.filter((line) => line.startsWith('agent'))).toHaveLength(1)
+      expect(access.some((line) => line === `write ${setup.dshDir}`), agent).toBe(true)
+      expect(readFileSync(accessRecordFile(paths.stateDir), 'utf8'), agent).not.toBe(recorded)
+      // (The folder itself cannot be gone through off Windows: a warning of its own, not that a session runs.)
+      expect(said, agent).not.toContain(`warn ${ACCESS_SKIPPED_BUSY}`)
+      rmSync(root, { recursive: true, force: true })
+      mkdirSync(root)
+    }
+    // A session runs: nothing read or written, the record as it was, and a warning that says what to do.
+    const { paths, setup, before, access, said } = computer({ agent: 'busy' })
+    mkdirSync(paths.stateDir, { recursive: true })
+    writeFileSync(accessRecordFile(paths.stateDir), recorded)
+    const { finding } = await setUpWindowsSandbox(setup, { ...before, accountsReady: true })
+    expect(finding).toMatchObject({ kind: 'works', record: { groupSid: GROUP } })
+    expect(access).toEqual(['agent busy'])
+    expect(readFileSync(accessRecordFile(paths.stateDir), 'utf8')).toBe(recorded)
+    expect(said).toContain(`warn ${ACCESS_SKIPPED_BUSY}`)
+  }
 
   it("step 2's own failures (koffi, the group, the grants) are not offered again: no administrator prompt would fix them", async () => {
     const { ran, setup, before } = computer({})
