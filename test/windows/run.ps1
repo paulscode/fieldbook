@@ -78,6 +78,14 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $personLink) | Out
 Remove-Item -LiteralPath $personLink, $personStore -Force -ErrorAction SilentlyContinue
 Set-Content -LiteralPath $personStore -Value 'module.exports = "store"' -NoNewline
 New-Item -ItemType HardLink -Path $personLink -Target $personStore | Out-Null
+$personJunctionTarget = Join-Path $Dir 'w6-person-junction-target'
+$personJunction = Join-Path $project 'w6-person-junction'
+$personSymlinkTarget = Join-Path $Dir 'w6-person-symlink.txt'
+$personSymlink = Join-Path $project 'w6-person-symlink.txt'
+New-Item -ItemType Directory -Force -Path $personJunctionTarget | Out-Null
+New-Item -ItemType Junction -Path $personJunction -Target $personJunctionTarget | Out-Null
+Set-Content -LiteralPath $personSymlinkTarget -Value 'symlink store' -NoNewline
+try { New-Item -ItemType SymbolicLink -Path $personSymlink -Target $personSymlinkTarget -ErrorAction Stop | Out-Null } catch { Note "W6 person-made file symlink could not be made: $($_.Exception.Message)" }
 $root = Join-Path $env:LOCALAPPDATA 'Fieldbook'
 $fieldbook = Join-Path $root 'bin\fieldbook.cmd'
 $install = Join-Path $root 'data\install.json'
