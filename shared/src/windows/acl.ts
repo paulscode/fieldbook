@@ -717,9 +717,12 @@ export function protectedLinkedDacl(original: string, groupSid: string): string 
   return aclText('D', acl)
 }
 
-/** Whether the file has the explicit Medium integrity label that a Low command cannot write through. */
+/**
+ * Whether the file has LINKED_LABEL's kind of label: explicit, on the file itself (not inherit-only), Medium, and
+ * no-write-up (NW). A Medium label without NW (no-read-up alone) does not keep a Low command from writing.
+ */
 function hasLinkedMediumLabel(sddl: string): boolean {
-  return parseSddl(sddl).label?.aces.some((entry) => isExplicit(entry) && entry.type === 'ML' && entry.sid === 'S-1-16-8192') === true
+  return parseSddl(sddl).label?.aces.some((entry) => isExplicit(entry) && entry.type === 'ML' && !entry.flags.includes('IO') && entry.sid === 'S-1-16-8192' && entry.mask !== undefined && (entry.mask & 1) === 1) === true
 }
 
 /** Whether a file is protected by Fieldbook for one of these groups, including the Medium label Low commands cannot write through. */
@@ -825,21 +828,14 @@ export async function protectLinkedFiles(backend: AclBackend, real: string, grou
           // A record from before this design (no original): taken as none.
           if (was !== undefined && typeof was.original !== 'string') was = undefined
           const now = await target.read()
+          // Protected means both its DACL and its Medium label (protectedFor): one with either gone (a Low label after a
+          // move out and back, F-R3-SEC3-1) is protected again below, from what its record says it was.
           if (was !== undefined && protectedFor(now, [groupSid])) {
             // Found again: no longer kept for another's sake only.
             if (was.stale === true) {
               const { stale: _stale, ...held } = was
               current.set(path.toLowerCase(), held)
             }
-            continue
-          }
-          if (was !== undefined && !hasLinkedMediumLabel(now)) {
-            // The recorded DACL may still be protected while a moved object carries an inherited Low label. Restore
-            // both pieces: a protected DACL without the Medium label is writable by a Low command (F-R3-SEC3-1).
-            const original = was.original
-            const dacl = protectedLinkedDacl(original, groupSid)
-            if (dacl === undefined) throw new Error('it has no access control list: Fieldbook cannot keep commands from it')
-            await (target.writeExact ?? target.write)({ dacl, label: LINKED_LABEL })
             continue
           }
           const original =

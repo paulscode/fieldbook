@@ -803,6 +803,23 @@ describe('hard-linked files in a project (SEC3)', () => {
     expect(low.label?.aces.some((entry) => entry.sid === 'S-1-16-4096')).toBe(false)
   })
 
+  it('protects again a linked file whose DACL is still protected but whose label is Low or not no-write-up, and finds its record again (no longer kept for another only)', async () => {
+    const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: inherited })
+    const first = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([linkedPath]) })
+    const protectedDacl = (backend.state.get(linkedPath) ?? '').replace(/S:.*$/, '')
+    expect(protectedDacl).toMatch(/^D:P\(/)
+    // Fieldbook's protected DACL kept whole, its label Low (moved out of a granted folder and linked back), or Medium
+    // with no-read-up alone: either lets a Low command write it.
+    for (const label of ['S:(ML;;NW;;;LW)', 'S:(ML;;NR;;;ME)', 'S:(ML;OICIIO;NW;;;ME)']) {
+      backend.state.set(linkedPath, `${protectedDacl}${label}`)
+      const earlier = { ...first.record, linked: [{ path: linkedPath, original: inherited, stale: true as const }] }
+      const again = await refreshProject(backend, earlier, { scan: scanOf([]), linked: linkedOf([linkedPath]) })
+      expect(again.failed).toEqual([])
+      expect(backend.state.get(linkedPath)).toBe(`${protectedDacl}${LINKED_LABEL}`)
+      expect(again.record.linked).toEqual([{ path: linkedPath, original: inherited }])
+    }
+  })
+
   it('takes a record from before this design ({ path, added }) back gracefully at Forget', async () => {
     const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: `D:AI(D;;0xc0116;;;${GROUP})(A;ID;FA;;;SY)` })
     const { record } = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([]) })
