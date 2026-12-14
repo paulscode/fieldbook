@@ -45,6 +45,7 @@ const FILE_OPEN = 1
 const FILE_DIRECTORY_FILE = 0x1
 const FILE_SYNCHRONOUS_IO_NONALERT = 0x20
 const FILE_OPEN_REPARSE_POINT = 0x200000
+const FILE_OPEN_BY_FILE_ID = 0x2000
 const OBJ_CASE_INSENSITIVE = 0x40
 const OBJ_DONT_REPARSE = 0x1000
 const FILE_ATTRIBUTE_NORMAL = 0x80
@@ -62,6 +63,9 @@ const STATUS_STOPPED_ON_SYMLINK = 0x8000002d
 const STATUS_INVALID_PARAMETER = 0xc000000d
 const STATUS_OBJECT_NAME_INVALID = 0xc0000033
 const STATUS_DELETE_PENDING = 0xc0000056
+const STATUS_OBJECT_NAME_NOT_FOUND = 0xc0000034
+const STATUS_FILE_DELETED = 0xc0000123
+const STATUS_NOT_FOUND = 0xc0000225
 const STATUS_REPARSE_POINT_ENCOUNTERED = 0xc000050b
 
 /** A Windows call that failed: `code` is Windows' error number. */
@@ -190,6 +194,24 @@ function ntCreate(native: Native, root: bigint | undefined, name: string, access
   const out = Buffer.alloc(8)
   const io = Buffer.alloc(16)
   const status = (native.NtCreateFile(out, access >>> 0, attributes, io, null, FILE_ATTRIBUTE_NORMAL, share, FILE_OPEN, (options | FILE_SYNCHRONOUS_IO_NONALERT) >>> 0, null, 0) as number) >>> 0
+  return status === STATUS_SUCCESS ? out.readBigUInt64LE(0) : status
+}
+
+/** NtCreateFile by file ID (an 8-byte name) relative to a volume's root: the handle, or the NTSTATUS. */
+function ntCreateById(native: Native, root: bigint, id: Buffer): bigint | number {
+  const attributes = Buffer.alloc(64 + id.length)
+  id.copy(attributes, 64)
+  const base = native.koffi.address(attributes)
+  attributes.writeUInt16LE(id.length, 48)
+  attributes.writeUInt16LE(id.length, 50)
+  attributes.writeBigUInt64LE(base + 64n, 56)
+  attributes.writeUInt32LE(48, 0)
+  attributes.writeBigUInt64LE(root, 8)
+  attributes.writeBigUInt64LE(base + 48n, 16)
+  attributes.writeUInt32LE(0, 24)
+  const out = Buffer.alloc(8)
+  const io = Buffer.alloc(16)
+  const status = (native.NtCreateFile(out, (FILE_READ_ATTRIBUTES | SYNCHRONIZE) >>> 0, attributes, io, null, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, (FILE_OPEN_BY_FILE_ID | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT) >>> 0, null, 0) as number) >>> 0
   return status === STATUS_SUCCESS ? out.readBigUInt64LE(0) : status
 }
 
@@ -408,6 +430,11 @@ export interface HandleSecurityOps<H = bigint> {
   readOwner(handle: H): Promise<string>
   writeSecurity(handle: H, info: number, sddl: string): Promise<number>
   writeOwner(handle: H, sid: string): Promise<number>
+  /**
+   * Whether a file is on a volume, by its ID (FILE_OPEN_BY_FILE_ID relative to the volume's root, whose serial must be
+   * `volume`): 'unknown' where the volume is not there or not that one.
+   */
+  existsById?(near: string, volume: number, fileId: bigint): 'present' | 'gone' | 'unknown'
   /** Write a DACL and/or label exactly as given (NtSetSecurityObject: nothing worked out, nothing carried down). */
   writeExact?(handle: H, info: number, sddl: string): Promise<number>
   /**
@@ -696,6 +723,11 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
         while (held.length > 0) ops.close(held.pop() as H)
       }
     },
+    exists: ops.existsById === undefined ? undefined : async (identity, near) => {
+      const match = /^([0-9a-f]+):([0-9a-f]+)$/.exec(identity)
+      if (match === null) return 'unknown'
+      return ops.existsById?.(near, Number.parseInt(match[1] as string, 16), BigInt(`0x${match[2] as string}`)) ?? 'unknown'
+    },
     names: ops.names === undefined ? undefined : async (path, enough) => (ops.names as NonNullable<HandleSecurityOps<H>['names']>)(path, enough),
     read: (path) => withOpened(path, (target) => target.read()),
     owner: (path) => withOpened(path, (target) => (target.owner as () => Promise<string>)()),
@@ -819,6 +851,29 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
         return status === STATUS_SUCCESS ? 0 : ntToDos(native, status)
       } finally {
         native.LocalFree(descriptor)
+      }
+    },
+    existsById(near, volume, fileId) {
+      const mount = Buffer.alloc(2 * 1024)
+      if ((native.GetVolumePathNameW(near.replace(/\//g, '\\'), mount, 1024) as number) === 0) return 'unknown'
+      const root = mount.toString('utf16le').replace(/\0.*$/s, '')
+      const rootHandle = ntCreate(native, undefined, ntPath(root), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, OBJ_CASE_INSENSITIVE)
+      if (typeof rootHandle !== 'bigint') return 'unknown'
+      try {
+        if (this.identity(rootHandle).volume !== volume) return 'unknown'
+        const id = Buffer.alloc(8)
+        id.writeBigUInt64LE(fileId, 0)
+        const status = ntCreateById(native, rootHandle, id)
+        if (typeof status === 'bigint') {
+          native.NtClose(status)
+          return 'present'
+        }
+        // No file of that ID (or of that ID's sequence: a record used again is another file).
+        if (status === STATUS_INVALID_PARAMETER || status === STATUS_OBJECT_NAME_NOT_FOUND || status === STATUS_FILE_DELETED || status === STATUS_NOT_FOUND || status === STATUS_DELETE_PENDING) return 'gone'
+        // Refused, or anything else: it may well be there.
+        return 'present'
+      } finally {
+        native.NtClose(rootHandle)
       }
     },
     names(path, enough) {

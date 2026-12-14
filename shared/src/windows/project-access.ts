@@ -170,10 +170,11 @@ export async function reapplyAccess(backend: AclBackend, record: AccessRecord, {
   const granted = await grantReads(backend, reads, readPlan(home, readFolders, groupSid))
   failed.push(...granted.failed)
   const projects: ProjectRecord[] = []
-  for (const project of record.projects) {
+  for (const [at, project] of record.projects.entries()) {
     const ids: AccessIds = { groupSid, personSid, projectSid: project.ids.projectSid }
     try {
-      const others = linkedLookups(record.projects.filter((other) => other !== project))
+      // What the others say now: those granted again already (as they came out), and those still to come.
+      const others = linkedLookups([...projects, ...record.projects.slice(at + 1)])
       const outcome = await grantProject(backend, { folder: project.folder, real: project.real, ids, earlier: project, now, scan, knownOriginal: others.knownOriginal, keep: others.keep, projectRoots: record.projects.map((each) => each.real) })
       projects.push(outcome.record)
       failed.push(...outcome.failed)
@@ -220,6 +221,8 @@ export interface WindowsProjectAccessOptions {
   /** A folder's real path (links followed): node:fs's realpath by default. */
   readonly realFolder?: (folder: string) => Promise<string>
   readonly scan?: (folder: string) => Promise<ProjectScan>
+  /** How a folder's hard-linked files are found (tests give their own). */
+  readonly linked?: ((folder: string) => Promise<LinkedFiles>) | undefined
   readonly now?: () => number
   /** Told doctor's findings (findings()) each time they change. */
   readonly onFindings?: (findings: readonly CheckFinding[]) => void
@@ -346,10 +349,12 @@ export class WindowsProjectAccess {
             this.#ids ??= this.#options.ids()
             const owners = await this.#ids.then((ids) => ids.accountSids ?? [], () => [])
             const left: ProjectRecord[] = []
-            for (const project of here) {
+            for (const [at, project] of here.entries()) {
               folders.push(project.real)
-              const { keep } = linkedLookups([...this.#record.projects.filter((each) => !here.includes(each)), ...left])
-              const removal = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record), owners, { keep, knownOriginal: this.#knownOriginal(project.real), projectRoots: this.#projectRoots(project.real) })
+              // Others' records, those of this folder still to come, and those of it kept (not finished): a file any of
+              // them links stays protected.
+              const { keep } = linkedLookups([...this.#record.projects.filter((each) => !here.includes(each)), ...here.slice(at + 1), ...left])
+              const removal = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record), owners, { keep, knownOriginal: this.#knownOriginal(project.real), projectRoots: this.#projectRoots(project.real), linked: this.#options.linked })
               // Kept with what is still protected of it, as it now is (links found since recorded too).
               if (removal.failed.length > 0) left.push({ ...project, linked: removal.linked })
               failed.push(...removal.failed)
@@ -491,8 +496,8 @@ export class WindowsProjectAccess {
       }
       const outcome =
         first || earlier === undefined
-          ? await grantProject(this.#options.backend, { folder, real, ids, earlier, now, scan: this.#options.scan, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real) })
-          : await refreshProject(this.#options.backend, earlier, { now, scan: this.#options.scan, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real) })
+          ? await grantProject(this.#options.backend, { folder, real, ids, earlier, now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real) })
+          : await refreshProject(this.#options.backend, earlier, { now, scan: this.#options.scan, linked: this.#options.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real) })
       const others = this.#record.projects.filter((project) => keyOf(project.real) !== keyOf(real))
       await this.#save({ ...this.#record, projects: [...others, outcome.record] })
       if (first) this.#options.log(`windows access: ${real}: granted to the sandbox in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths, ${String(outcome.record.linked?.length ?? 0)} hard-linked files kept from being changed)`)

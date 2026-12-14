@@ -49,6 +49,7 @@
 //
 // The decisions here are made on SDDL text (parseSddl, mergeAces, removeAces): Windows reads and writes it
 // (acl-native.ts), and tests can check it on any system.
+import { existsSync } from 'node:fs'
 import { lstat, opendir } from 'node:fs/promises'
 import { win32 } from 'node:path'
 import { findLinkedFiles } from '../linked-files.ts'
@@ -507,6 +508,11 @@ export interface AclBackend {
    * once it says the names read so far will do.
    */
   names?(path: string, enough?: (names: readonly string[]) => boolean): Promise<string[]>
+  /**
+   * Whether the file of this identity is still on the volume `near` is on (opened by its ID): 'unknown' where the
+   * volume is not there (a drive unplugged) or cannot be told. Where the backend can tell.
+   */
+  exists?(identity: string, near: string): Promise<'present' | 'gone' | 'unknown'>
 }
 
 async function withTarget<T>(backend: AclBackend, path: string, options: { readonly root?: string | undefined } | undefined, body: (target: AclTarget) => Promise<T>): Promise<T> {
@@ -791,7 +797,9 @@ export async function protectLinkedFiles(backend: AclBackend, real: string, grou
           if (identity !== undefined && !ownOriginal.has(identity)) ownOriginal.set(identity, original)
           try {
             // Read until one outside every project is had (a store file may have hundreds of names).
-            const names = ((await backend.names?.(path, (read) => read.some((name) => !insideAny(name, projectRoots)))) ?? []).filter((name) => name.toLowerCase() !== path.toLowerCase())
+            // Read until a few outside every project (by text) are had: a store file may have hundreds of names, and a
+            // name that looks outside may be inside a project reached another way (told by identity when it is used).
+            const names = ((await backend.names?.(path, (read) => read.filter((name) => !insideAny(name, projectRoots)).length >= OUTSIDE_NAMES)) ?? []).filter((name) => name.toLowerCase() !== path.toLowerCase())
             // Those outside every project first: what it is put back through.
             const outside = names.filter((name) => !insideAny(name, projectRoots))
             const ordered = [...outside, ...names.filter((name) => !outside.includes(name))].slice(0, 32)
@@ -832,8 +840,12 @@ export async function protectLinkedFiles(backend: AclBackend, real: string, grou
         kept.push(entry)
         continue
       }
-      // Another granted project's record has it (and what it was): that one puts it back, in its turn.
-      if (entry.identity !== undefined && keep?.(entry.identity) === true) continue
+      // Another granted project's record has it (and what it was): that one puts it back, in its turn. Kept here too,
+      // never dropped: two projects deciding at once must not each leave it to the other.
+      if (entry.identity !== undefined && keep?.(entry.identity) === true) {
+        kept.push(entry)
+        continue
+      }
       try {
         if ((await restoreLinked(backend, entry, real, ours, { projectRoots, rootGranted: true, places })) === 'kept') kept.push(entry)
       } catch {
@@ -843,6 +855,9 @@ export async function protectLinkedFiles(backend: AclBackend, real: string, grou
   }
   return { linked: [...current.values(), ...kept], failed, found, whole }
 }
+
+/** How many names outside every project (by text) are read and recorded for a linked file. */
+const OUTSIDE_NAMES = 3
 
 /** Whether a path is in (or is) one of these folders. */
 function insideAny(path: string, folders: readonly string[]): boolean {
@@ -874,8 +889,9 @@ interface ProjectPlaces {
  * Each folder's identity read once.
  */
 export function projectPlaces(backend: AclBackend, roots: readonly string[]): ProjectPlaces {
-  const identities = new Map<string, Promise<string | undefined>>()
-  const identityOf = (path: string): Promise<string | undefined> => {
+  // Each folder's identity, or 'gone', or 'refused' (it could not be read: taken as inside, never as outside).
+  const identities = new Map<string, Promise<string | 'gone' | 'refused'>>()
+  const identityOf = (path: string): Promise<string | 'gone' | 'refused'> => {
     const key = path.toLowerCase()
     let found = identities.get(key)
     if (found === undefined) {
@@ -883,29 +899,32 @@ export function projectPlaces(backend: AclBackend, roots: readonly string[]): Pr
         try {
           const target = await openOutside(backend, path)
           try {
-            return target.identity?.()
+            return target.identity?.() ?? 'refused'
           } finally {
             target.close()
           }
-        } catch {
-          return undefined
+        } catch (error) {
+          return isGone(error) ? 'gone' : 'refused'
         }
       })()
       identities.set(key, found)
     }
     return found
   }
-  let rootIdentities: Promise<Set<string>> | undefined
+  let rootIdentities: Promise<readonly (string | 'gone' | 'refused')[]> | undefined
   return {
     async inside(path) {
       if (insideAny(path, roots)) return true
       if (backend.open === undefined || roots.length === 0) return false
-      rootIdentities ??= Promise.all(roots.map(identityOf)).then((all) => new Set(all.filter((identity) => identity !== undefined)))
-      const known = await rootIdentities
+      rootIdentities ??= Promise.all(roots.map(identityOf))
+      const all = await rootIdentities
+      // A project's folder that could not be read: where it is cannot be told, so nothing is taken to be outside it.
+      if (all.includes('refused')) return true
+      const known = new Set(all.filter((identity) => identity !== 'gone'))
       if (known.size === 0) return false
       for (let folder = win32.dirname(path), steps = 0; steps < 128; steps += 1) {
         const identity = await identityOf(folder)
-        if (identity !== undefined && known.has(identity)) return true
+        if (identity === 'refused' || known.has(identity)) return true
         const up = win32.dirname(folder)
         if (up === folder) break
         folder = up
@@ -962,17 +981,23 @@ export async function restoreLinked(backend: AclBackend, entry: LinkedRecord, re
       if (!isGone(error)) everyNameGone = false
     }
   }
+  // Not at any name known: done only once it is known to be gone (asked by its identity, where the backend can; a name
+  // never recorded may still hold it), never because no name is known.
+  const gone = async (): Promise<'done' | 'kept'> => {
+    if (entry.identity !== undefined && backend.exists !== undefined) return (await backend.exists(entry.identity, entry.path)) === 'gone' ? 'done' : 'kept'
+    return everyNameGone && (entry.names?.length ?? 0) > 0 ? 'done' : 'kept'
+  }
   let target: AclTarget
   try {
     target = await openIn(backend, entry.path, real)
   } catch (error) {
     if (!isGone(error)) throw error
-    // Not at its name here either: gone wherever it was known (pnpm's store pruned), or kept for the next try.
-    return everyNameGone ? 'done' : 'kept'
+    // Not at its name here either (pnpm's store pruned, the project's name removed).
+    return gone()
   }
   try {
     // Another file at its name here (a plain copy, a reinstall): it is not here; as above.
-    if (!isIt(target)) return everyNameGone ? 'done' : 'kept'
+    if (!isIt(target)) return await gone()
     if (rootGranted) return 'kept'
     // In a project that holds this one (nested), still granted: never through its name there.
     const others = projectRoots.filter((root) => root.toLowerCase() !== real.toLowerCase())
@@ -1231,7 +1256,9 @@ export async function returnOwnership(backend: AclBackend, folder: string, owner
  * paths go whatever the record says. With `owners` (the sandbox accounts' SIDs), what they own there is the person's
  * first (returnOwnership). @returns what could not be taken back.
  */
-export async function removeProjectAccess(backend: AclBackend, record: ProjectRecord, groupSids: readonly string[] = [record.ids.groupSid], owners: readonly string[] = [], { linked: findLinked = findProjectLinkedFiles, keep, knownOriginal, projectRoots = [record.real] }: LinkedOptions & { readonly keep?: ((identity: string) => boolean) | undefined } = {}): Promise<RemovalOutcome> {
+export async function removeProjectAccess(backend: AclBackend, record: ProjectRecord, groupSids: readonly string[] = [record.ids.groupSid], owners: readonly string[] = [], { linked: findLinked = findProjectLinkedFiles, keep, knownOriginal, projectRoots = [record.real], volumePresent = defaultVolumePresent }: LinkedOptions & { readonly keep?: ((identity: string) => boolean) | undefined; readonly volumePresent?: ((path: string) => boolean) | undefined } = {}): Promise<RemovalOutcome> {
+  // A project on a drive that is not there (unplugged): not taken for gone (its grant comes back with the drive).
+  if (!volumePresent(record.real)) return { failed: [`${record.real}: its drive is not there; Fieldbook takes its permissions back once it is`], linked: [...(record.linked ?? [])] }
   const failed: string[] = []
   if (owners.length > 0) failed.push(...(await returnOwnership(backend, record.real, owners, record.ids.personSid, { strip: [...groupSids, record.ids.projectSid] })).failed)
   // Taking entries back carries the folder's entries down again: hard links made since the grant are protected (and
@@ -1264,10 +1291,16 @@ export async function removeProjectAccess(backend: AclBackend, record: ProjectRe
   // Last, once nothing more is carried down: each hard-linked file as it was, but one another granted project still
   // links (it stays protected for that one). Through the project's own name only if its grant is gone.
   const left: LinkedRecord[] = []
+  const places = projectPlaces(backend, projectRoots)
   for (const entry of linked) {
-    if (entry.identity !== undefined && keep?.(entry.identity) === true) continue
+    // Another granted project still has it: not put back, and so still this project's too (kept with it if this
+    // project is kept, so that it goes on counting for the other's turn).
+    if (entry.identity !== undefined && keep?.(entry.identity) === true) {
+      left.push(entry)
+      continue
+    }
     try {
-      if ((await restoreLinked(backend, entry, record.real, groupSids, { projectRoots, rootGranted })) === 'kept') {
+      if ((await restoreLinked(backend, entry, record.real, groupSids, { projectRoots, rootGranted, places })) === 'kept') {
         left.push(entry)
         failed.push(
           rootGranted
@@ -1283,7 +1316,13 @@ export async function removeProjectAccess(backend: AclBackend, record: ProjectRe
   return { failed, linked: left }
 }
 
-/** What taking a project back did: what failed, and its hard-linked files still protected (to keep recorded). */
+/** Whether the volume a path is on is there (Windows: its drive's root exists); elsewhere (tests' paths) always. */
+function defaultVolumePresent(path: string): boolean {
+  if (process.platform !== 'win32') return true
+  return existsSync(win32.parse(path).root)
+}
+
+/** What taking a project back did: what failed, and its hard-linked files not put back (to keep recorded). */
 export interface RemovalOutcome {
   readonly failed: string[]
   readonly linked: LinkedRecord[]

@@ -8,10 +8,11 @@ import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
   ace, aclText, addToPath, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectLabel,
-  LINKED_LABEL, linkedFileAce, projectPlaces, protectedAces, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
+  LINKED_LABEL, linkedFileAce, projectPlaces, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
 import type { AclBackend, LinkedRecord, ProjectScan } from '../src/windows/acl.ts'
+import { accessRecordFile, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { testFolder } from './test-folder.ts'
 
 const cleanup: (() => void)[] = []
@@ -522,14 +523,14 @@ describe('hard-linked files in a project (SEC3)', () => {
     expect(fs.get(p1)?.dacl).toContain('D:P')
   })
 
-  it("leaves to another project's record a file it no longer finds, and keeps one record of a file a path names again", async () => {
+  it("leaves to another project's record a file it no longer finds (kept, never dropped), and keeps one record of a file a path names again", async () => {
     const { fs, storeFile, p1, p2 } = storeTree()
     const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([p1, p2]) })
     const identity = first.record.linked?.[0]?.identity as string
     fs.unlink(p1)
     fs.unlink(p2)
     const after = await refreshProject(fs.backend, { ...first.record, linkedAgain: true }, { scan: scanOf([]), linked: linkedOf([]), keep: (one) => one === identity })
-    expect(after.record.linked).toEqual([])
+    expect(after.record.linked?.map((entry) => entry.identity)).toEqual([identity, identity])
     expect(fs.get(storeFile)?.dacl).toContain('D:P')
     // p1 to another file, then back to the first: one record of it, no orphan left over.
     const { fs: fs2, p1: q1 } = storeTree()
@@ -547,14 +548,148 @@ describe('hard-linked files in a project (SEC3)', () => {
     expect(c.record.linked?.filter((entry) => entry.identity === a.record.linked?.[0]?.identity)).toHaveLength(1)
   })
 
-  it('never writes a record with no identity onto a file whose identity can be told (it is dropped instead)', async () => {
+  it('never writes a record with no identity onto a file whose identity can be told, nor takes it for gone (it stays)', async () => {
     const { fs, p1 } = storeTree()
     fs.unlink(`${real}\\a\\LICENSE.md`)
     const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([p1]) })
     const { identity: _identity, names: _names, ...noIdentity } = first.record.linked?.[0] as LinkedRecord
-    // Not written (it cannot be told to be this file); the record, which can never be, is dropped.
-    expect(await restoreLinked(fs.backend, noIdentity, real, [GROUP], { projectRoots: [real], rootGranted: false })).toBe('done')
+    // Not written (it cannot be told to be this file), and not taken for gone (no name of it is known).
+    expect(await restoreLinked(fs.backend, noIdentity, real, [GROUP], { projectRoots: [real], rootGranted: false })).toBe('kept')
     expect(fs.get(p1)?.dacl).toContain('D:P')
+  })
+
+  /** Two granted projects A (`real`) and B, each naming one store file X. */
+  async function twoProjects() {
+    const { fs, storeFile } = storeTree()
+    const b = 'C:\\Users\\you\\b'
+    fs.put(b, { kind: 'dir', dacl: ROOT_BEFORE, label: '', owner: PERSON })
+    const inA = `${real}\\a\\LICENSE`
+    const inB = `${b}\\LICENSE`
+    fs.unlink(`${real}\\a\\LICENSE.md`)
+    fs.link(inB, storeFile)
+    const roots = [real, b]
+    const finder = (folder: string) => linkedOf(folder.toLowerCase() === real.toLowerCase() ? [inA] : [inB])()
+    const a = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: finder, projectRoots: roots })
+    const bb = await grantProject(fs.backend, { folder: b, real: b, ids: { ...IDS, projectSid: 'S-1-4-9-9-2' }, scan: scanOf([]), linked: finder, projectRoots: roots })
+    return { fs, storeFile, b, inA, inB, finder, records: [a.record, bb.record] }
+  }
+
+  it("uninstall that cannot finish A keeps A's record of a file B also links, so B's turn leaves it protected", async () => {
+    const { fs, storeFile, finder, records } = await twoProjects()
+    // A's own folder cannot be written (its grant cannot be taken back).
+    fs.hooks.onBeforeWrite = (node) => {
+      if (node === fs.get(real)) throw Object.assign(new Error('Access is denied'), { code: 5 })
+    }
+    const { record } = await removeAllAccess(fs.backend, { v: 1, projects: records, reads: [] }, { linked: finder })
+    expect(record.projects.map((project) => project.real)).toEqual([real])
+    expect(record.projects[0]?.linked?.map((entry) => entry.identity)).toEqual([records[0]?.linked?.[0]?.identity])
+    expect(fs.get(storeFile)?.dacl).toContain('D:P')
+  })
+
+  it("Forget of one folder recorded twice (two names for it) that cannot finish keeps each record's file protected for the other", async () => {
+    const { fs, storeFile } = storeTree()
+    fs.unlink(`${real}\\a\\LICENSE.md`)
+    const p1 = `${real}\\a\\LICENSE`
+    const finder = linkedOf([p1])
+    const one = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: finder })
+    // The same folder recorded again under another name for it (a link to it that a session ran in).
+    const two = { ...one.record, folder: 'C:\\Users\\you\\alias', ids: { ...IDS, projectSid: 'S-1-4-9-9-2' } }
+    const stateDir = mkdtempSync(join(testFolder(), 'forget-keep-'))
+    cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
+    await writeAccessRecord(accessRecordFile(stateDir), { v: 1, projects: [one.record, two], reads: [] })
+    const access = new WindowsProjectAccess({ backend: fs.backend, ids: async () => ({ groupSid: GROUP, personSid: PERSON, accountSids: [] }), stateDir, log: () => undefined, realFolder: async (folder) => (folder === 'C:\\Users\\you\\alias' ? real : folder), linked: finder })
+    await access.open()
+    // Its grant cannot be taken back: neither record finishes.
+    fs.hooks.onBeforeWrite = (node) => {
+      if (node === fs.get(real)) throw Object.assign(new Error('Access is denied'), { code: 5 })
+    }
+    const result = await access.forgetUnlessRunning(real)
+    expect(result !== 'busy' && result.failed.length > 0).toBe(true)
+    expect(fs.get(storeFile)?.dacl).toContain('D:P')
+    expect(access.record.projects.map((project) => project.linked?.length)).toEqual([1, 1])
+  })
+
+  it("is not done with a file it cannot find at a name it knows while the file is still there under another (asked by its ID)", async () => {
+    const { fs, storeFile, p1 } = storeTree()
+    fs.unlink(`${real}\\a\\LICENSE.md`)
+    const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([p1]) })
+    // No name of it recorded; its name here now holds another file; the store's file lives on under an unrecorded name.
+    const { names: _names, ...entry } = first.record.linked?.[0] as LinkedRecord
+    fs.link('C:\\Users\\you\\elsewhere.js', storeFile)
+    fs.unlink(storeFile)
+    fs.unlink(p1)
+    fs.put(p1, { kind: 'file', dacl: inherited, label: '', owner: PERSON })
+    expect(await restoreLinked(fs.backend, entry, real, [GROUP], { projectRoots: [real], rootGranted: true })).toBe('kept')
+    // Gone everywhere (its last name removed): done.
+    fs.unlink('C:\\Users\\you\\elsewhere.js')
+    expect(await restoreLinked(fs.backend, entry, real, [GROUP], { projectRoots: [real], rootGranted: true })).toBe('done')
+  })
+
+  it('takes a name to be inside a project when a folder on the way (or a project folder) cannot be read', async () => {
+    const { fs } = storeTree()
+    fs.put('D:\\', { kind: 'dir', dacl: inherited, label: '', owner: PERSON })
+    fs.put('D:\\x', { kind: 'dir', dacl: inherited, label: '', owner: PERSON })
+    expect(await projectPlaces(fs.backend, [real]).inside('D:\\x\\f.js')).toBe(false)
+    fs.hooks.onOpen = (node) => (node === fs.get('D:\\x') ? ERROR_SHARING_VIOLATION : undefined)
+    expect(await projectPlaces(fs.backend, [real]).inside('D:\\x\\f.js')).toBe(true)
+    fs.hooks.onOpen = (node) => (node === fs.get(real) ? 5 : undefined)
+    expect(await projectPlaces(fs.backend, [real]).inside('D:\\x\\f.js')).toBe(true)
+  })
+
+  it('reads names until a few outside every project are had, not all of them', async () => {
+    const { fs, storeFile, p1 } = storeTree()
+    fs.unlink(`${real}\\a\\LICENSE.md`)
+    for (const at of [1, 2, 3, 4, 5, 6]) fs.link(`C:\\Users\\you\\store\\copy${String(at)}.js`, storeFile)
+    const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([p1]) })
+    expect(first.record.linked?.[0]?.names).toHaveLength(3)
+  })
+
+  it('keeps one record of a file: no orphan beside a found record of it, nor two orphans of one file', async () => {
+    const { fs, p1 } = storeTree()
+    fs.unlink(`${real}\\a\\LICENSE.md`)
+    const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([p1]) })
+    const x = first.record.linked?.[0] as LinkedRecord
+    const twice = await protectLinkedFiles(fs.backend, real, GROUP, [x, { ...x }], linkedOf([p1]))
+    expect(twice.linked).toHaveLength(1)
+    // Y: another file, still there under a name not recorded, its path here now X's: kept, once.
+    const other = fs.put('C:\\Users\\you\\store\\y.js', { kind: 'file', dacl: inherited, label: '', owner: PERSON })
+    const yIdentity = `${other.volume.toString(16)}:${other.id.toString(16)}`
+    const y = { path: p1, identity: yIdentity, original: inherited }
+    const orphaned = await protectLinkedFiles(fs.backend, real, GROUP, [x, y, { ...y }], linkedOf([p1]))
+    expect(orphaned.linked.filter((entry) => entry.identity === yIdentity)).toHaveLength(1)
+  })
+
+  it("returns every record when Forget's look is not whole, and keeps a project whose drive is not there", async () => {
+    const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: inherited })
+    const { record } = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([linkedPath]) })
+    const partial = await removeProjectAccess(backend, record, [GROUP], [], { linked: linkedOf([linkedPath], { partial: true }) })
+    expect(partial.linked).toEqual(record.linked)
+    const granted = backend.state.get(real)
+    const unplugged = await removeProjectAccess(backend, record, [GROUP], [], { linked: linkedOf([linkedPath]), volumePresent: () => false })
+    expect(unplugged.failed[0]).toMatch(/drive is not there/)
+    expect(unplugged.linked).toEqual(record.linked)
+    expect(backend.state.get(real)).toBe(granted)
+  })
+
+  it('reads each project folder once for all the files Forget puts back', async () => {
+    const { fs, storeFile } = storeTree()
+    fs.unlink(`${real}\\a\\LICENSE.md`)
+    const files = [1, 2, 3, 4, 5].map((at) => `${real}\\a\\f${String(at)}.js`)
+    for (const [at, path] of files.entries()) {
+      fs.put(`C:\\Users\\you\\store\\g${String(at)}.js`, { kind: 'file', dacl: `D:AI(A;ID;FA;;;${PERSON})`, label: '', owner: PERSON })
+      fs.link(path, `C:\\Users\\you\\store\\g${String(at)}.js`)
+    }
+    void storeFile
+    const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf(files), projectRoots: [real, 'C:\\Users\\you\\other'] })
+    let rootOpens = 0
+    fs.hooks.onOpen = (node) => {
+      if (node === fs.get(real)) rootOpens += 1
+      return undefined
+    }
+    const removal = await removeProjectAccess(fs.backend, first.record, [GROUP], [], { linked: linkedOf(files), projectRoots: [real, 'C:\\Users\\you\\other'] })
+    expect(removal.failed).toEqual([])
+    // Its own walks and writes open it a few times; the places check once, not once per file.
+    expect(rootOpens).toBeLessThanOrEqual(5)
   })
 
   it('takes nothing back at Forget when its look for hard links is not whole', async () => {
@@ -850,9 +985,19 @@ function virtualNtfs() {
       return { volume: handle.node.volume, fileId: handle.node.id }
     },
     names(path, enough) {
-      void enough
       const node = nodes.get(key(path))
-      return node === undefined ? [] : [...nodes.entries()].filter(([, each]) => each === node).map(([name]) => name)
+      const found: string[] = []
+      if (node === undefined) return found
+      // As the native one: one name at a time, until it has enough.
+      for (const [name, each] of nodes.entries()) {
+        if (each !== node) continue
+        found.push(name)
+        if (enough?.(found) === true) break
+      }
+      return found
+    },
+    existsById(_near, volume, fileId) {
+      return [...nodes.values()].some((each) => each.volume === volume && each.id === fileId) ? 'present' : 'gone'
     },
     finalPath(handle) {
       const real = handle.opened !== undefined && nodes.get(handle.opened) === handle.node ? handle.opened : pathOfNode(handle.node)
