@@ -423,7 +423,8 @@ describe("the sandbox's administrator step (before the install) and step 2, with
     for (const path of ['C:\\Users\\you\\AppData', 'C:\\Users\\you\\AppData\\Local', 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data\\node']) expect(written.get(path)).toContain(`;;;${GROUP})`)
   })
 
-  it("step 2 gives the folders on the way to Node by the profile's real path too (USERPROFILE as an 8.3 name)", async () => {
+  // Step 2 installs the runner by its Windows path: on Windows only (CI's windows job), as the tests above.
+  it.runIf(process.platform === 'win32')("step 2 gives the folders on the way to Node by the profile's real path too (USERPROFILE as an 8.3 name)", async () => {
     const { setup, before, access } = computer({})
     const nodeDir = 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data\\node\\24.22.3'
     const realPath = async (path: string) => path.replace(/^C:\\Users\\YOU~1(?=\\|$)/, 'C:\\Users\\you')
