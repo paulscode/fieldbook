@@ -5,7 +5,9 @@
 // On the project's own folder, each inheritable (OI)(CI), so that Windows carries it to everything in it:
 // - Modify for the sandbox accounts' group (WINDOWS_SANDBOX_GROUP), never for an account: the account's own access
 //   check. A grant to an account would let every project's commands write in every project (its SID is one of the
-//   restricted token's);
+//   restricted token's). A moved object can carry this grant outside the project; linked files get explicit Medium
+//   labels and are looked for again at every refresh (F-R3-SEC3-1). Junction/symlink relocation remains a separate
+//   design boundary;
 // - Modify for the project's own SID (projectWriteSid), which only the tokens of that folder's commands carry: the
 //   restricted token's second check. So a command writes only in its own session's folder;
 // - READ_CONTROL alone for OWNER RIGHTS (S-1-3-4): what a sandbox account makes there belongs to it, and an owner may
@@ -595,6 +597,8 @@ export interface ProjectRecord {
 /** Everything Fieldbook added to permissions on this computer, kept in the state folder (windows-access.json). */
 export interface AccessRecord {
   readonly v: 1
+  /** Monotonic writer generation: a supervisor that read after the lock timeout may never replace a newer record. */
+  readonly revision?: number | undefined
   readonly projects: readonly ProjectRecord[]
   /** Read grants to the group (Fieldbook's Node, dsh and runner; tool folders the person chose). */
   readonly reads: readonly PathRecord[]
@@ -713,12 +717,19 @@ export function protectedLinkedDacl(original: string, groupSid: string): string 
   return aclText('D', acl)
 }
 
-/** Whether a file is protected by Fieldbook for one of these groups (its explicit write deny), as linked files are. */
+/** Whether the file has the explicit Medium integrity label that a Low command cannot write through. */
+function hasLinkedMediumLabel(sddl: string): boolean {
+  return parseSddl(sddl).label?.aces.some((entry) => isExplicit(entry) && entry.type === 'ML' && entry.sid === 'S-1-16-8192') === true
+}
+
+/** Whether a file is protected by Fieldbook for one of these groups, including the Medium label Low commands cannot write through. */
 function protectedFor(sddl: string, groupSids: readonly string[]): boolean {
-  const dacl = parseSddl(sddl).dacl
+  const now = parseSddl(sddl)
+  const dacl = now.dacl
   if (dacl === null || !dacl.flags.includes('P')) return false
   const sids = new Set(groupSids.map(normalSid))
-  return dacl.aces.some((entry) => isExplicit(entry) && entry.type === 'D' && entry.mask === RIGHTS.linkedFile && sids.has(entry.sid))
+  const denied = dacl.aces.some((entry) => isExplicit(entry) && entry.type === 'D' && entry.mask === RIGHTS.linkedFile && sids.has(entry.sid))
+  return denied && hasLinkedMediumLabel(sddl)
 }
 
 /** What a protected file was before, worked out from it where no record says (a record lost): Fieldbook's entries off. */
@@ -820,6 +831,15 @@ export async function protectLinkedFiles(backend: AclBackend, real: string, grou
               const { stale: _stale, ...held } = was
               current.set(path.toLowerCase(), held)
             }
+            continue
+          }
+          if (was !== undefined && !hasLinkedMediumLabel(now)) {
+            // The recorded DACL may still be protected while a moved object carries an inherited Low label. Restore
+            // both pieces: a protected DACL without the Medium label is writable by a Low command (F-R3-SEC3-1).
+            const original = was.original
+            const dacl = protectedLinkedDacl(original, groupSid)
+            if (dacl === undefined) throw new Error('it has no access control list: Fieldbook cannot keep commands from it')
+            await (target.writeExact ?? target.write)({ dacl, label: LINKED_LABEL })
             continue
           }
           const original =
@@ -1163,9 +1183,10 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
     if (folder === undefined || !links.whole) linkedAgain = !links.whole
     if (!links.whole) throw new Error(`${folder ?? record.real}: not written while hard links in it are not all kept from commands`)
   }
-  // Its hard-linked files never looked for (a grant from before SEC3), or not all kept from commands last time: looked
-  // for first, whatever is written. Otherwise just before the folder's own entries are written again, if they are.
-  const lookedFirst = linked === undefined || linkedAgain === true
+  // A link may have appeared after the previous scan, including the first hard link in a project. Always look before
+  // marking the folder ready: skipping this when linked is already [] lets a moved granted file stay writable
+  // through its new name (F-R3-SEC3-1).
+  const lookedFirst = true
   try {
     if (lookedFirst) await linkedUnder(undefined)
   } catch (error) {

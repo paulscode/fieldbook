@@ -568,6 +568,32 @@ describe('the access lock, across processes (SEC4)', () => {
     expect(said.at(-1)).toBe(`windows access: ${accessLockFile(stuck.stateDir)} was held for 0 s; the record is read without it`)
   })
 
+  it('reopens and retries rather than saving a stale supervisor snapshot after a newer writer', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE })
+    const { access, stateDir, logs, marker } = keeper(backend)
+    await access.open()
+    await writeAccessRecord(accessRecordFile(stateDir), access.record)
+    access.markUnlockedRead()
+    await writeAccessRecord(accessRecordFile(stateDir), { ...access.record, reads: [{ path: 'C:\\newer', added: [] }] })
+    await access.started(PROJECT, 'stale-write')
+    expect((await readAccessRecord(accessRecordFile(stateDir))).reads.map((entry) => entry.path)).toEqual(['C:\\newer'])
+    expect(logs.some((line) => line.includes('will reopen it rather than overwrite it'))).toBe(true)
+    expect(logs.some((line) => line.includes('StaleAccessRecordError'))).toBe(false)
+    expect(marker(PROJECT)).toBe('ready\n')
+    expect((await readAccessRecord(accessRecordFile(stateDir))).projects).toHaveLength(1)
+  })
+
+  it('allows an unlocked supervisor to save when the record revision has not changed', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE })
+    const { access, stateDir, marker } = keeper(backend)
+    await access.open()
+    access.markUnlockedRead()
+    await access.started(PROJECT, 'unchanged-revision')
+    expect(marker(PROJECT)).toBe('ready\n')
+    expect((await readAccessRecord(accessRecordFile(stateDir))).projects).toHaveLength(1)
+    expect((await readAccessRecord(accessRecordFile(stateDir))).revision).toBe(1)
+  })
+
   it('gives up waiting when the supervisor stops, and reads nothing', async () => {
     const { stateDir, opened, access } = stateWithRecord('kept')
     writeFileSync(accessLockFile(stateDir), `${process.pid}\n`)

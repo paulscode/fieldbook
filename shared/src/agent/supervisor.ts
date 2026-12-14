@@ -1015,7 +1015,7 @@ class Supervisor {
     })
     try {
       // Under the access lock: never while setup, update or uninstall is changing the permissions and the record.
-      await openUnderAccessLock(access, this.#options.paths.stateDir, { stopped: () => this.#stopped, log: (line) => this.#log.note(line), ...(this.#options.accessLockWaitMs === undefined ? {} : { waitMs: this.#options.accessLockWaitMs }) })
+      await openUnderAccessLock(access, this.#options.paths.stateDir, { stopped: () => this.#stopped, log: (line) => this.#log.note(line), unlockedRead: (read) => { if (read) access.markUnlockedRead() }, ...(this.#options.accessLockWaitMs === undefined ? {} : { waitMs: this.#options.accessLockWaitMs }) })
       this.#windowsAccess = access
     } catch (error) {
       this.#log.note(`windows access: could not read the record of the folders' permissions, so commands wait until it can: ${messageOf(error)}`)

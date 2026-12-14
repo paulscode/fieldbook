@@ -79,7 +79,7 @@ export async function withAccessLock<T>(stateDir: string, operation: () => Promi
  * read) must not leave the supervisor without its record for good.
  * @throws LockTimeoutError when stopped while waiting; what open throws.
  */
-export async function openUnderAccessLock(access: Pick<WindowsProjectAccess, 'open'>, stateDir: string, { waitMs = 10 * 60_000, stepMs = 10_000, stopped = () => false, log = () => undefined }: { waitMs?: number; stepMs?: number; stopped?: () => boolean; log?: (line: string) => void } = {}): Promise<void> {
+export async function openUnderAccessLock(access: Pick<WindowsProjectAccess, 'open'>, stateDir: string, { waitMs = 10 * 60_000, stepMs = 10_000, stopped = () => false, log = () => undefined, unlockedRead = false }: { waitMs?: number; stepMs?: number; stopped?: () => boolean; log?: (line: string) => void; unlockedRead?: (read: boolean) => void } = {}): Promise<void> {
   const deadline = Date.now() + waitMs
   let said = false
   for (;;) {
@@ -91,6 +91,7 @@ export async function openUnderAccessLock(access: Pick<WindowsProjectAccess, 'op
       if (stopped()) throw error
       if (Date.now() >= deadline) {
         log(`windows access: ${accessLockFile(stateDir)} was held for ${String(Math.round(waitMs / 1000))} s; the record is read without it`)
+        unlockedRead?.(true)
         await access.open()
         return
       }
@@ -182,7 +183,7 @@ export async function writeAccessRecord(file: string, record: AccessRecord): Pro
     const { linked: _linked, ...rest } = project
     projects.push({ ...rest, linkedIn: true })
   }
-  await writeFileAtomic(file, `${JSON.stringify({ ...record, projects }, null, 1)}\n`, { mode: 0o600, dirMode: 0o700 })
+  await writeFileAtomic(file, `${JSON.stringify({ ...record, revision: Math.max(0, record.revision ?? 0) + 1, projects }, null, 1)}\n`, { mode: 0o600, dirMode: 0o700 })
   // Those of projects no longer recorded go.
   const folder = join(dirname(file), LINKED_RECORDS_NAME)
   for (const name of await readdir(folder).catch(() => [] as string[])) {
@@ -344,7 +345,11 @@ function keyOf(folder: string): string {
   return projectWriteSid(folder)
 }
 
-/** The supervisor's keeper of project permissions on Windows: follows sessions as the checkpoints' tracker sees them. */
+/** The on-disk record advanced after an unlocked supervisor read; its snapshot must not be committed. */
+export class StaleAccessRecordError extends Error {
+  override name = 'StaleAccessRecordError'
+}
+
 export class WindowsProjectAccess {
   readonly #options: WindowsProjectAccessOptions
   readonly #folders = new Map<string, FolderState>()
@@ -355,6 +360,8 @@ export class WindowsProjectAccess {
   #record: AccessRecord = EMPTY_RECORD
   #ids: Promise<{ readonly groupSid: string; readonly personSid: string; readonly accountSids?: readonly string[] }> | undefined
   #saving: Promise<void> = Promise.resolve()
+  /** The fallback read was not serialized: before every save, prove no newer writer won meanwhile. */
+  #uncertainRead = false
   /** Problems of the last grant or refresh, by folder: doctor's "worth a look". */
   readonly #problems = new Map<string, CheckFinding>()
 
@@ -366,6 +373,11 @@ export class WindowsProjectAccess {
   async open(): Promise<void> {
     this.#record = await readAccessRecord(accessRecordFile(this.#options.stateDir))
     for (const project of this.#record.projects) await this.#mark(project.real, 'stale').catch(() => undefined)
+  }
+
+  /** openUnderAccessLock tells the supervisor whether its first record was read outside the writer lock. */
+  markUnlockedRead(): void {
+    this.#uncertainRead = true
   }
 
   /**
@@ -546,7 +558,18 @@ export class WindowsProjectAccess {
   }
 
   #queue(state: FolderState, work: () => Promise<void>): Promise<void> {
-    const next = state.work.then(() => this.#locked(work)).catch((error: unknown) => this.#options.log(`windows access: ${state.real}: ${messageOf(error)}`))
+    const next = state.work.then(() => this.#locked(work)).catch(async (error: unknown) => {
+      if (error instanceof StaleAccessRecordError) {
+        // The fallback record is stale. Wait for the live writer and reopen under its lock, then run this operation
+        // against that state; never commit the old snapshot, and do not leave commands running without a fresh marker.
+        this.#options.log('windows access: reopening the changed record before the next operation')
+        await withAccessLock(this.#options.stateDir, () => this.open())
+        this.#uncertainRead = false
+        await this.#locked(work).catch((again: unknown) => this.#options.log(`windows access: ${state.real}: ${messageOf(again)}`))
+        return
+      }
+      this.#options.log(`windows access: ${state.real}: ${messageOf(error)}`)
+    })
     state.work = next
     return next
   }
@@ -648,6 +671,17 @@ export class WindowsProjectAccess {
   }
 
   async #save(record: AccessRecord): Promise<void> {
+    if (this.#uncertainRead) {
+      const file = accessRecordFile(this.#options.stateDir)
+      const latest = await readAccessRecord(file)
+      if ((latest.revision ?? 0) !== (this.#record.revision ?? 0)) {
+        // Never commit the stale in-memory snapshot. Reconcile the queued operation from the newest record on the
+        // next supervisor open, rather than overwriting a live setup/update/uninstall writer after the timeout.
+        this.#options.log('windows access: the record changed after the unlocked read; this supervisor will reopen it rather than overwrite it')
+        throw new StaleAccessRecordError()
+      }
+      this.#uncertainRead = false
+    }
     this.#record = record
     const saving = this.#saving.then(() => writeAccessRecord(accessRecordFile(this.#options.stateDir), record))
     this.#saving = saving.catch(() => undefined)

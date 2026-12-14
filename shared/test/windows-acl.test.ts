@@ -774,7 +774,7 @@ describe('hard-linked files in a project (SEC3)', () => {
     expect(backend.state.get(linkedPath)).toContain('D:P')
   })
 
-  it('looks for hard links just before the folder\'s own entries are written again by a refresh, not before', async () => {
+  it('looks for a new hard link on every refresh, even where no link was recorded before', async () => {
     const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: inherited })
     const first = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([]) })
     let looked = 0
@@ -783,12 +783,24 @@ describe('hard-linked files in a project (SEC3)', () => {
       return { files: [linkedPath], count: 1, partial: false, unreadable: [] }
     }
     await refreshProject(backend, first.record, { scan: scanOf([]), linked: finder })
-    expect(looked).toBe(0)
-    backend.state.set(real, ROOT_BEFORE)
-    const writes = backend.writes.length
-    await refreshProject(backend, first.record, { scan: scanOf([]), linked: finder })
     expect(looked).toBe(1)
-    expect(backend.writes.slice(writes)).toEqual([linkedPath, real])
+    expect(backend.state.get(linkedPath)).toContain(LINKED_LABEL)
+    const second = await refreshProject(backend, first.record, { scan: scanOf([]), linked: finder })
+    expect(looked).toBe(2)
+    expect(second.record.linked).toHaveLength(1)
+  })
+
+  it('restores a linked file Medium label before writing again', async () => {
+    const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: inherited })
+    const first = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([linkedPath]) })
+    const moved = `D:(A;OICI;0x1301bf;;;${PROJECT_SID})(D;OICIID;WDWO;;;${GROUP})S:AI(ML;OICI;NW;;;LW)`
+    backend.state.set(linkedPath, moved)
+    const earlier = { ...first.record, linked: [{ path: linkedPath, original: inherited }] }
+    const again = await refreshProject(backend, earlier, { scan: scanOf([]), linked: linkedOf([linkedPath]) })
+    expect(again.failed).toEqual([])
+    expect(backend.state.get(linkedPath)).toContain(LINKED_LABEL)
+    const low = parseSddl(backend.state.get(linkedPath) ?? '')
+    expect(low.label?.aces.some((entry) => entry.sid === 'S-1-16-4096')).toBe(false)
   })
 
   it('takes a record from before this design ({ path, added }) back gracefully at Forget', async () => {
