@@ -134,6 +134,8 @@ export async function writeAccessRecord(file: string, record: AccessRecord): Pro
     await rm(path, { force: true })
     linkedWritten.delete(path)
   }
+  // With none left, the folder goes too (uninstall leaves no state folder behind).
+  if (kept.size === 0) await rm(folder, { recursive: true, force: true })
 }
 
 /**

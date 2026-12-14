@@ -353,6 +353,7 @@ describe("a project's hard-linked files' records (SEC3)", () => {
       await writeAccessRecord(file, { v: 1, projects: [project], reads: [] })
       await writeAccessRecord(file, { v: 1, projects: [], reads: [] })
       expect(existsSync(side)).toBe(false)
+      expect(existsSync(join(stateDir, LINKED_RECORDS_NAME))).toBe(false)
     } finally {
       rmSync(stateDir, { recursive: true, force: true })
     }
