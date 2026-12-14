@@ -30,11 +30,15 @@
 // MAX_LINK_ENTRIES entries), or with hard links in more places than can be kept read-only, is mounted read-only whole
 // for commands (on macOS, not allowed to them for writes), and each command says why. The supervisor looks through a
 // folder when a session starts in it and before each tool call (the guard's session-folder question waits for it, up to
-// LINKED_WAIT_MS), again whenever a protected file or a folder on the way to it is no longer the one found, and every
-// LINKED_AGAIN_MS in any case. A file a command finds moved since the last look is not mounted: the command does not run
-// (the next tool call looks again). Hard links made while a session runs (a `pnpm install` in a terminal) are kept
-// read-only from the next look on, not before; and a command started before that look does not hold them.
-import { lstat, realpath } from 'node:fs/promises'
+// LINKED_WAIT_MS), again whenever a protected file or a folder on the way to it is no longer the one found (commands
+// can then only read the folder until the new look ends), whenever something was added to or removed from the folder
+// itself or a folder on the way (a `pnpm install` a command ran outside the sandbox, on approval), and every
+// LINKED_AGAIN_MS in any case. A folder that went while the walk came to it makes the walk start again. A path a
+// command finds moved since the last look is not mounted: the command does not run (the next tool call looks again).
+// Hard links made while a session runs deeper than the folder and the folders on the way (a `pnpm install` in a
+// terminal, in a workspace's package) are kept read-only from the next look on, not before; and a command started
+// before that look does not hold them.
+import { lstat, realpath, rm } from 'node:fs/promises'
 import { posix } from 'node:path'
 import { writeFileAtomic } from './atomic.ts'
 import type { CheckFinding } from './agent/files.ts'
@@ -87,6 +91,9 @@ export function partialWhy(found: Pick<LinkedFiles, 'unreadable'>, maxEntries: n
 
 /** Why a command can only read a folder: too many places to keep read-only. */
 export const TOO_MANY_WHY = `it has ${WHAT.replace(', which it keeps commands from changing', '')} in too many places for Fieldbook to keep them all read-only: have pnpm copy packages rather than link them (package-import-method=copy in the project's .npmrc), and install again outside the sandbox`
+
+/** Why a command can only read a folder: what was kept moved, and the folder is being looked through again. */
+export const MOVED_WHY = 'files Fieldbook keeps read-only in it (files that are also somewhere else, hard links, such as pnpm\'s node_modules) moved since it looked, and it is looking through it again: try again in a moment'
 
 /** Why a command can only read a folder: a path the script cannot read one line at a time. */
 export const LINE_BREAK_WHY = 'a file in it that is also somewhere else (a hard link) has a line break in its path, which Fieldbook cannot keep read-only: rename it, or remove the link'
@@ -233,11 +240,13 @@ export function linkedFilesText(sections: readonly LinkedSection[]): string {
   return `${lines.join('\n')}\n`
 }
 
-/** A path as it was found: the same file or folder while these are the same. */
+/** A path as it was found: the same file or folder while dev and ino are; with nothing new in a folder while mtime is. */
 interface Identity {
   readonly path: string
   readonly dev: number
   readonly ino: number
+  readonly mtime: number
+  readonly folder: boolean
 }
 
 interface Entry {
@@ -308,18 +317,28 @@ export class LinkedProtection {
       return
     }
     const entry = this.#entries.get(real)
+    let again = fresh
     if (entry !== undefined && !fresh) {
       entry.usedAt = this.#now()
-      if (await same(entry.identities)) {
+      const now = await compare(entry.identities)
+      if (now === 'same') {
         // A session's fresh look under way: its commands wait for it, as for a first look.
         const starting = this.#fresh.get(real)
         if (starting !== undefined) await within(starting, waitMs)
         else if (this.#now() - entry.lookedAt >= (entry.result.ok ? LINKED_AGAIN_MS : LINKED_REFUSED_AGAIN_MS)) void this.#look(real, folder)
         return
       }
+      if (now === 'moved') {
+        // A path kept is no longer the one found (moved aside, replaced): the plan no longer holds, and commands can
+        // only read the folder until the look below ends, however long it takes.
+        this.#entries.set(real, { ...entry, result: { ok: false, why: MOVED_WHY }, identities: [] })
+        await this.#write().catch(() => undefined)
+      }
+      // Something new in the folder or a folder on the way (an install outside the sandbox, which may have made new
+      // hard links): looked through again, after any look under way, which may have begun before it.
+      again = true
     }
-    // A fresh look waits for one already under way (which may have begun before what is to be found), then looks.
-    const running = fresh ? this.#looking.get(real) : undefined
+    const running = again ? this.#looking.get(real) : undefined
     const looking = running === undefined ? this.#look(real, folder) : running.then(() => this.#look(real, folder))
     if (fresh) {
       const settled = looking.finally(() => {
@@ -341,6 +360,10 @@ export class LinkedProtection {
         await this.#write()
       } catch (error) {
         this.#options.log?.(`hard links: could not keep ${real}'s plan: ${error instanceof Error ? error.message : String(error)}`)
+        // The file may still hold an older plan: none is better (commands can only read every folder), and the folder
+        // is looked through again at the next tool call.
+        this.#entries.delete(real)
+        await rm(this.#options.file, { force: true }).catch(() => undefined)
       } finally {
         this.#looking.delete(real)
       }
@@ -370,7 +393,8 @@ export class LinkedProtection {
       const paths = [real, ...(result.ok ? [...result.plan.pins, ...result.plan.files, ...result.plan.folders] : [])]
       const identities = await identify(paths)
       last = this.#entry(real, shown, result, found.count, found.files.slice(0, 3), identities ?? [], lookedAt)
-      if (identities !== undefined) return last
+      // A folder gone while the walk came to it: what was in it may have moved where the walk had been.
+      if (identities !== undefined && found.changed !== true) return last
     }
     return this.#entry(real, shown, { ok: false, why: `its files changed while Fieldbook looked through it for ${WHAT}` }, last?.count ?? 0, [], [], this.#now())
   }
@@ -408,7 +432,7 @@ async function identify(paths: readonly string[]): Promise<Identity[] | undefine
   for (const path of paths) {
     try {
       const stats = await lstat(path)
-      identities.push({ path, dev: stats.dev, ino: stats.ino })
+      identities.push({ path, dev: stats.dev, ino: stats.ino, mtime: stats.mtimeMs, folder: stats.isDirectory() })
     } catch {
       return undefined
     }
@@ -416,11 +440,16 @@ async function identify(paths: readonly string[]): Promise<Identity[] | undefine
   return identities
 }
 
-/** Whether each path is still the file or folder it was. */
-async function same(identities: readonly Identity[]): Promise<boolean> {
-  if (identities.length === 0) return false
+/**
+ * How the paths are now: each the same file or folder, with nothing new in the folders (`same`); the same, with
+ * something added to or removed from the folder or a folder on the way to a kept one (`grown`: the root and the pins);
+ * or one gone or another (`moved`, and for a plan never made).
+ */
+async function compare(identities: readonly Identity[]): Promise<'same' | 'grown' | 'moved'> {
+  if (identities.length === 0) return 'moved'
   const now = await identify(identities.map((identity) => identity.path))
-  return now !== undefined && now.every((identity, index) => identity.dev === identities[index]?.dev && identity.ino === identities[index]?.ino)
+  if (now === undefined || !now.every((identity, index) => identity.dev === identities[index]?.dev && identity.ino === identities[index]?.ino)) return 'moved'
+  return now.every((identity, index) => !identity.folder || identity.mtime === identities[index]?.mtime) ? 'same' : 'grown'
 }
 
 /** A path for the person: relative to the folder when it is in it. */

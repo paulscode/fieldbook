@@ -512,9 +512,10 @@ Privacy panel say whether it does). In the sandbox, commands:
   yet; until it has, commands can only read the folder, and say so. Where many such files are in one folder that holds
   nothing else of yours (pnpm's `node_modules/.pnpm/<package>`, or `node_modules/.pnpm` itself in a big project),
   that folder is kept read-only whole; and where the folder cannot be looked through whole (a folder in it you cannot
-  read, or more than two million files), or has such files in too many places, commands can only read it. A hard link
-  made while a session runs (an install in a terminal) is kept read-only from Fieldbook's next look (within ten
-  minutes, or the next session), not before. Doctor says which folders have them, and what is kept read-only. Commands
+  read, or more than two million files), or has such files in too many places, commands can only read it. Fieldbook looks
+  again before a tool call when something is new at the top of the folder or in a folder on the way to those files
+  (such as an install that ran outside the sandbox), and every ten minutes; a hard link made deeper while a session
+  runs (an install in a terminal, in a workspace's package) is kept read-only from that next look, not before. Doctor says which folders have them, and what is kept read-only. Commands
   are also told to have pnpm copy or clone packages rather than link them;
 - cannot see Fieldbook's own files (the token among them) or your desktop session (the screen, keyboard and clipboard
   of the session you are logged in to);

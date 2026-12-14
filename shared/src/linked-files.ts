@@ -30,6 +30,11 @@ export interface LinkedFiles {
    * of the project's own): a folder with none of those at any depth can be kept read-only whole.
    */
   readonly mixed?: readonly string[]
+  /**
+   * A folder listed was gone (or no longer a folder) when the walk came to it: something moved or removed it meanwhile,
+   * and what was in it may now be somewhere the walk had already been.
+   */
+  readonly changed?: boolean
 }
 
 /** The most entries the walk reads before it stops (a big node_modules has a few hundred thousand). */
@@ -67,6 +72,7 @@ export async function findLinkedFiles(folder: string, { fs = nodeLinkFs, join = 
   let count = 0
   let entriesRead = 0
   let partial = false
+  let changed = false
   const note = (path: string, error: unknown): void => {
     partial = true
     if (unreadable.length < 20) unreadable.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
@@ -80,6 +86,7 @@ export async function findLinkedFiles(folder: string, { fs = nodeLinkFs, join = 
       // A folder gone (or no longer one) since it was listed has nothing in it to keep.
       const code = (error as { code?: unknown }).code
       if (code !== 'ENOENT' && code !== 'ENOTDIR') note(next, error)
+      else if (next !== folder) changed = true
       continue
     }
     const plain: string[] = []
@@ -117,7 +124,7 @@ export async function findLinkedFiles(folder: string, { fs = nodeLinkFs, join = 
       break
     }
   }
-  return withMixed ? { files, count, partial, unreadable, mixed } : { files, count, partial, unreadable }
+  return withMixed ? { files, count, partial, unreadable, mixed, changed } : { files, count, partial, unreadable }
 }
 
 /** Doctor's finding code for a project with hard-linked files, or one commands can only read for want of a whole look (Linux and macOS). */

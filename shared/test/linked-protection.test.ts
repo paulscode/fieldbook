@@ -156,6 +156,73 @@ describe('LinkedProtection: the supervisor looks folders through and writes the 
     expect(readFileSync(file, 'utf8')).toContain(`folder ${folder}\nrefuse Fieldbook could not look through it for files that are also somewhere else`)
   })
 
+  it('looks again when something is new in the folder, as after an install a command ran outside the sandbox', async () => {
+    const { folder, file, store } = project()
+    rmSync(join(folder, 'node_modules'), { recursive: true })
+    const protection = new LinkedProtection({ file })
+    await protection.ensure(folder, 5000)
+    expect(readFileSync(file, 'utf8')).toBe(linkedFilesText([{ real: folder, ok: true, plan: { pins: [], files: [], folders: [] } }]))
+    // As pnpm installs, outside the sandbox: node_modules, linked into its store.
+    mkdirSync(join(folder, 'node_modules', 'pkg'), { recursive: true })
+    writeFileSync(join(folder, 'node_modules', '.modules.yaml'), '')
+    linkSync(join(store, 'index.js'), join(folder, 'node_modules', 'pkg', 'index.js'))
+    await protection.ensure(folder, 5000)
+    expect(readFileSync(file, 'utf8')).toContain(`dir ${folder}/node_modules/pkg\n`)
+  })
+
+  it('keeps no plan in force while it looks again after a kept path moved, however long that takes', async () => {
+    const { folder, file } = project()
+    const { findLinkedFiles } = await import('../src/linked-files.ts')
+    let release: () => void = () => undefined
+    let slow = false
+    const protection = new LinkedProtection({
+      file,
+      find: async (real) => {
+        if (slow) await new Promise<void>((resolve) => (release = resolve))
+        return findLinkedFiles(real, { limit: Number.POSITIVE_INFINITY, mixed: true })
+      },
+    })
+    await protection.ensure(folder, 5000)
+    renameSync(join(folder, 'node_modules', '.pnpm'), join(folder, 'node_modules', '.pnpm-old'))
+    slow = true
+    await protection.ensure(folder, 50)
+    expect(readFileSync(file, 'utf8')).toContain(`folder ${folder}\nrefuse files Fieldbook keeps read-only in it`)
+    slow = false
+    release()
+    await protection.ensure(folder, 5000)
+    expect(readFileSync(file, 'utf8')).toContain(`dir ${folder}/node_modules/.pnpm-old\n`)
+  })
+
+  it('walks again where a folder went while the walk came to it, and refuses where that goes on', async () => {
+    const { folder, file } = project()
+    const { findLinkedFiles } = await import('../src/linked-files.ts')
+    let walks = 0
+    const changing = new LinkedProtection({ file, find: async (real) => ({ ...(await findLinkedFiles(real, { mixed: true })), changed: (walks += 1) < 2 }) })
+    await changing.ensure(folder, 5000)
+    expect(walks).toBe(2)
+    expect(readFileSync(file, 'utf8')).toContain(`folder ${folder}\nok\n`)
+    const always = new LinkedProtection({ file, find: async (real) => ({ ...(await findLinkedFiles(real, { mixed: true })), changed: true }) })
+    await always.ensure(folder, 5000)
+    expect(readFileSync(file, 'utf8')).toContain(`folder ${folder}\nrefuse its files changed while Fieldbook looked through it`)
+    // The walk itself says so: a folder listed, gone when it came to it.
+    const fs = { readdir: async (path: string) => (path === '/p' ? [{ name: 'gone', directory: true, link: false }] : Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))), links: async () => 1 }
+    expect((await findLinkedFiles('/p', { fs, mixed: true })).changed).toBe(true)
+  })
+
+  it('keeps no plan it could not write, and looks again', async () => {
+    const { folder, root } = project()
+    const blocked = join(root, 'blocked')
+    writeFileSync(blocked, '')
+    // The file's folder is a file: the write fails; the plan is not kept, so the next tool call looks again (and the
+    // file, where there is one, is removed: commands can only read every folder).
+    const { findLinkedFiles } = await import('../src/linked-files.ts')
+    let looks = 0
+    const protection = new LinkedProtection({ file: join(blocked, 'linked-files'), find: (real) => ((looks += 1), findLinkedFiles(real, { mixed: true })) })
+    await protection.ensure(folder, 5000)
+    await protection.ensure(folder, 5000)
+    expect(looks).toBe(2)
+  })
+
   it('names its file in the data folder', () => {
     expect(linkedFilesFileOf({ dataDir: '/home/you/.local/share/fieldbook' })).toBe('/home/you/.local/share/fieldbook/linked-files')
   })
