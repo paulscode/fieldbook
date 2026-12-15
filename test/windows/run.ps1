@@ -417,6 +417,7 @@ if ($Part -ne 'install-only') {
   if ($ticks -ne 45) { Fail "the background command wrote $ticks of its 45 lines: $((Get-Content -LiteralPath (Join-Path $bg 'bg-misses.txt') -Raw -ErrorAction SilentlyContinue))" }
   $code = Step 'bg-agent-stop-after' $fieldbook @('agent', 'stop')
   $code = Step 'bg-agent-start-after' $fieldbook @('agent', 'start')
+  $idleWatch = [Diagnostics.Stopwatch]::StartNew()
   SandboxSession 'bg-after' $bg 'Set-Content -LiteralPath bg-after.txt -Value after'
   $generationThree = GenerationOf $bg
   if (-not $generationThree -or $generationThree -eq $generationOne) { Fail 'the folder was given no new generation once its background command had ended' }
@@ -425,7 +426,6 @@ if ($Part -ne 'install-only') {
   # With no session or run file, an idle folder must get a new generation on the ten-minute timer. Keep the supervisor
   # up and poll the saved generation so this measures the real timer, not a source-level or shortened-delay substitute.
   $idleGeneration = GenerationOf $bg
-  $idleWatch = [Diagnostics.Stopwatch]::StartNew()
   while ($idleWatch.Elapsed.TotalMinutes -lt 12 -and (GenerationOf $bg) -eq $idleGeneration) { Start-Sleep -Seconds 5 }
   $generationIdle = GenerationOf $bg
   if (-not $generationIdle -or $generationIdle -eq $idleGeneration) { Fail 'the idle folder did not get a new generation within twelve minutes' }

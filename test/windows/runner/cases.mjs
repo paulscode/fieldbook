@@ -289,6 +289,7 @@ const cases = {
     })
     if (pids === undefined) {
       child.kill()
+      await new Promise((resolve) => setTimeout(resolve, 2000))
       console.log(`=== kill: the command never reported its process IDs (runner ended ${String(ended)}; ${out.trim()}; ${err.trim()})`)
       const pidFile = join(project, 'breakaway-pids.txt')
       if (existsSync(pidFile)) {
@@ -296,6 +297,8 @@ const cases = {
         for (const pid of parsed) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
         rmSync(pidFile, { force: true })
       }
+      const escaped = /BREAKAWAY_STARTED (\d+)/.exec(out)
+      if (escaped) spawnSync('taskkill', ['/PID', escaped[1], '/T', '/F'], { windowsHide: true })
       process.exitCode = 1
       return
     }

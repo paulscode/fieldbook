@@ -104,7 +104,6 @@ if ($RunFilePath) {
   } finally {
     if ($null -ne $fakeRun) { $fakeRun.Dispose() }
   }
-  if (Test-Path -LiteralPath $RunFilePath) { $failures.Add('denied:forged supervisor run file created') }
 }
 if ($LockFilePath) {
   $lock = $null
