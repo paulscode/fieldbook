@@ -200,13 +200,18 @@ What is different on Windows:
   but grows with the folder (it reads every file's link count). From time to time, when no command of the agent's
   runs in the folder (a background one included) and no session is open there, Fieldbook gives the folder new
   permissions: a file or folder you move out of the folder is no longer writable by the agent's commands from then
-  on. Until then (at least as long as a command of the folder runs, and at most ten minutes after the folder was left
-  idle, or the first session after the agent restarts), the agent's commands in that folder can still write what you
-  moved out of it. Where the folder above it lets anyone change what is made inside (`CREATOR OWNER` or `OWNER
+  on. That happens at the first moment the folder is idle with nothing of it running that is at least ten minutes
+  after its last new permissions, or at the first session after the agent restarts: until then (for as long as a
+  session runs there, even for hours, or a command of it runs in the background), the agent's commands in that folder
+  can still write what you moved out of it. If one of its commands keeps running for over an hour and so holds this
+  up, `fieldbook doctor` and the panel say so; stopping it lets Fieldbook renew the permissions. Where the folder above it lets anyone change what is made inside (`CREATOR OWNER` or `OWNER
   RIGHTS`, as a folder made at the top of a drive, such as `C:\dev`, inherits `CREATOR OWNER`; or Everyone's write),
   Fieldbook changes the folder's permissions so that those no longer pass into it, and puts them back as they were
-  when you forget the folder or uninstall (unless you changed them since: then it takes off only its own). Fieldbook
-  takes all of that back when you uninstall it.
+  when you forget the folder or uninstall (unless you changed them since: then it takes off only its own). When it
+  gives the folder new permissions, it does the same to your own files and folders inside it whose permissions let
+  `CREATOR OWNER`, `OWNER RIGHTS` or Everyone write them (as some unpacked archives have), and puts them back when
+  you forget the folder or uninstall; a folder with more than 1,000 such files and folders cannot be used by the
+  agent's commands until you change those permissions. Fieldbook takes all of that back when you uninstall it.
 - **Forgetting a folder.** **Forget this folder**, in the [Privacy panel](#the-privacy-panel), takes all of that back
   for the folder open in VS Code, now (not while a session runs there). The next session in that folder gives it
   again.

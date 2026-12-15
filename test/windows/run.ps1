@@ -252,11 +252,11 @@ if ($Part -ne 'install-only') {
   # its first session after the agent starts where no command of it runs, and when idle (at most every ten minutes):
   # T1 restarts the agent between its two sessions for the second to give one. Each command writes what it was let do
   # in its own project; the person's side checks the files it tried, and the control (the command writes its own).
-  function SandboxSession([string]$Label, [string]$Folder, [string]$Command) {
-    $call = '[[call pwsh ' + (@{ description = $Label; command = $Command; timeoutMs = 120000 } | ConvertTo-Json -Compress) + ']]'
+  function SandboxSession([string]$Label, [string]$Folder, [string]$Command, [int]$TimeoutMs = 120000, [switch]$AnyExit) {
+    $call = '[[call pwsh ' + (@{ description = $Label; command = $Command; timeoutMs = $TimeoutMs } | ConvertTo-Json -Compress) + ']]'
     if ($call -match '[&|<>^%]') { throw "run.ps1: the command for $Label has a character cmd.exe acts on" }
     $code = Step $Label $fieldbook @('run', "$Label. $call") $Folder
-    if ($code -ne 0) { Fail "fieldbook run ($Label) ended with exit code $code" }
+    if ($code -ne 0 -and -not $AnyExit) { Fail "fieldbook run ($Label) ended with exit code $code" }
   }
   # A command's attempts at each path: 'WRITTEN <path>' or 'refused <path>' in its project's results file.
   function TryWrites([string[]]$Paths, [string]$Results) {
@@ -412,6 +412,14 @@ if ($Part -ne 'install-only') {
   $generationThree = GenerationOf $bg
   if (-not $generationThree -or $generationThree -eq $generationOne) { Fail 'the folder was given no new generation once its background command had ended' }
   Note "a command outliving its session: $ticks of 45 lines written across a restart and a session; generation kept while it ran, new once it ended"
+  # A tool call dsh ends at its time limit: its runner (stage 1) must end with it, and its run file go, or the folder
+  # would never get a new generation.
+  $markers = Join-Path $root 'state\windows-access'
+  SandboxSession 'bg-timeout' $bg 'Set-Content -LiteralPath bg-timeout.txt -Value started; Start-Sleep -Seconds 90' -TimeoutMs 5000 -AnyExit
+  $leftRun = @()
+  foreach ($i in 1..30) { $leftRun = @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue); if ($leftRun.Count -eq 0) { break }; Start-Sleep 1 }
+  if (-not (Test-Path -LiteralPath (Join-Path $bg 'bg-timeout.txt'))) { Note 'the command dsh was to time out did not start' }
+  if ($leftRun.Count -gt 0) { Fail "a run file is left after dsh ended a command at its time limit: $($leftRun.Name -join ', ')" } else { Note 'a command dsh ended at its time limit left no run file' }
 
   # 4c. The supervisor ended hard. Windows ends what a process started with it, through the job Node puts its children
   # in: its dsh is expected to go with it. Either way the next supervisor must stop a dsh its last one left, told by the
