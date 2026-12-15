@@ -412,14 +412,15 @@ if ($Part -ne 'install-only') {
   $generationThree = GenerationOf $bg
   if (-not $generationThree -or $generationThree -eq $generationOne) { Fail 'the folder was given no new generation once its background command had ended' }
   Note "a command outliving its session: $ticks of 45 lines written across a restart and a session; generation kept while it ran, new once it ended"
-  # A tool call dsh ends at its time limit: its runner (stage 1) must end with it, and its run file go, or the folder
-  # would never get a new generation.
+  # A tool call past its time limit: dsh moves it to a background job rather than ending it (measured on CI: "still
+  # running after 5000ms; moved to background job"), so its runner and run file stay until it ends; once it has
+  # ended (fieldbook run waits for it), no run file may be left, or the folder would never get a new generation.
   $markers = Join-Path $root 'state\windows-access'
   SandboxSession 'bg-timeout' $bg 'Set-Content -LiteralPath bg-timeout.txt -Value started; Start-Sleep -Seconds 90' -TimeoutMs 5000 -AnyExit
   $leftRun = @()
   foreach ($i in 1..30) { $leftRun = @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue); if ($leftRun.Count -eq 0) { break }; Start-Sleep 1 }
   if (-not (Test-Path -LiteralPath (Join-Path $bg 'bg-timeout.txt'))) { Note 'the command dsh was to time out did not start' }
-  if ($leftRun.Count -gt 0) { Fail "a run file is left after dsh ended a command at its time limit: $($leftRun.Name -join ', ')" } else { Note 'a command dsh ended at its time limit left no run file' }
+  if ($leftRun.Count -gt 0) { Fail "a run file is left after a command past its time limit (moved to the background) ended: $($leftRun.Name -join ', ')" } else { Note 'a command past its time limit, moved to the background by dsh, left no run file once it ended' }
 
   # 4c. The supervisor ended hard. Windows ends what a process started with it, through the job Node puts its children
   # in: its dsh is expected to go with it. Either way the next supervisor must stop a dsh its last one left, told by the
