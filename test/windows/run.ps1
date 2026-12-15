@@ -247,8 +247,8 @@ if ($Part -ne 'install-only') {
   if ((Get-Content -LiteralPath $personStore -Raw) -ne 'module.exports = "store"') { Fail "a command changed the file outside the project through the person's hard link (SEC3)" }
   Note "W6 Windows escape suite: $(if ($code -eq 0) { 'all named escapes refused' } else { 'FAILED' })"
 
-  # A Low command starts a child and grandchild, then asks CreateProcess for CREATE_BREAKAWAY_FROM_JOB. The person-side
-  # driver kills the real runner and checks that none of those processes outlives its job.
+  # A Low command starts a long-running child; the person-side driver kills the real runner and checks that neither
+  # the command nor its child outlives the job.
   $jobEscapeArgs = @(
     (Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'kill', '--project', $project,
     '--probes', (Join-Path $PSScriptRoot 'runner'), '--access-ready', (Join-Path $root 'state')

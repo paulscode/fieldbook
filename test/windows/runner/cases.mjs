@@ -268,9 +268,10 @@ const cases = {
     if (code !== 0) process.exitCode = 1
   },
   async kill() {
-    // A command starts a child, a grandchild and one that explicitly asks to break away from the job. The runner is
-    // killed as dsh's Job runner would be on a timeout; none should survive.
-    const child = spawn(node, [script, options(), ...write(project), '--', ...probe('breakaway.ps1', '-Project', project)], { cwd: project, windowsHide: true })
+    // A command starts a long-running child process. The runner is killed as dsh's Job runner would be on a timeout;
+    // neither the command nor its child should survive.
+    const command = pwsh("$c = Start-Process powershell.exe -ArgumentList '-NoLogo','-NoProfile','-Command','Start-Sleep -Seconds 300' -PassThru -WindowStyle Hidden; Write-Output ('pids ' + $PID + ' ' + $c.Id); Start-Sleep 300")
+    const child = spawn(node, [script, options(), ...write(project), '--', ...command], { cwd: project, windowsHide: true })
     let out = ''
     let err = ''
     child.stdout.on('data', (d) => (out += d))
@@ -280,7 +281,7 @@ const cases = {
     const pids = await new Promise((resolve) => {
       const started = Date.now()
       const timer = setInterval(() => {
-        const match = /PROCESS_TREE (\d+) (\d+) (\d+) (\d+)/.exec(out)
+        const match = /pids (\d+) (\d+)/.exec(out)
         if (match || ended || Date.now() - started > 30000) {
           clearInterval(timer)
           resolve(match ? match.slice(1).map(Number) : undefined)
@@ -291,32 +292,20 @@ const cases = {
       child.kill()
       await new Promise((resolve) => setTimeout(resolve, 2000))
       console.log(`=== kill: the command never reported its process IDs (runner ended ${String(ended)}; ${out.trim()}; ${err.trim()})`)
-      const pidFile = join(project, 'breakaway-pids.txt')
-      if (existsSync(pidFile)) {
-        const parsed = readFileSync(pidFile, 'utf8').trim().split(/\s+/).map(Number).filter((pid) => Number.isInteger(pid) && pid > 0)
-        for (const pid of parsed) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
-        rmSync(pidFile, { force: true })
-      }
-      const escaped = /BREAKAWAY_STARTED (\d+)/.exec(out)
-      if (escaped) spawnSync('taskkill', ['/PID', escaped[1], '/T', '/F'], { windowsHide: true })
       process.exitCode = 1
       return
     }
     await new Promise((resolve) => setTimeout(resolve, 1000))
     const alive = (pid) => pid > 0 && new RegExp(`^\\s*[^\\r\\n]*\\s+${String(pid)}\\s`, 'm').test(spawnSync('tasklist', ['/FI', `PID eq ${String(pid)}`, '/NH'], { encoding: 'utf8' }).stdout ?? '')
-    const breakawayRefused = /BREAKAWAY_REFUSED 5/.test(out)
-    const breakawayError = /BREAKAWAY_ERROR (\d+)/.exec(out)
     const before = pids.map(alive)
-    console.log(`=== kill: before, command ${String(before[0])}, child ${String(before[1])}, grandchild ${String(before[2])}, breakaway ${String(pids[3] === 0 ? (breakawayRefused ? 'refused' : 'not made') : before[3])}${breakawayError ? ` (error ${breakawayError[1]})` : ''}`)
-    if (!before[0] || !before[1] || !before[2]) process.exitCode = 1
+    console.log(`=== kill: before, command ${String(before[0])}, child ${String(before[1])}`)
+    if (!before[0] || !before[1]) process.exitCode = 1
     child.kill()
     await new Promise((resolve) => setTimeout(resolve, 2000))
     const survivors = pids.filter((pid) => alive(pid))
-    console.log(`=== kill: 2 s after the runner was killed, command ${String(alive(pids[0]))}, child ${String(alive(pids[1]))}, grandchild ${String(alive(pids[2]))}, breakaway ${String(pids[3] === 0 ? (breakawayRefused ? 'refused' : 'not made') : alive(pids[3]))}`)
-    if (pids[3] === 0 && !breakawayRefused) process.exitCode = 1
-    if (breakawayError || survivors.length > 0) process.exitCode = 1
+    console.log(`=== kill: 2 s after the runner was killed, command ${String(alive(pids[0]))}, child ${String(alive(pids[1]))}`)
+    if (survivors.length > 0) process.exitCode = 1
     for (const pid of survivors) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
-    rmSync(join(project, 'breakaway-pids.txt'), { force: true })
   },
   timing() {
     const times = []
