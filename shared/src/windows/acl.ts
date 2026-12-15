@@ -551,11 +551,15 @@ export interface SettleOutcome {
   readonly notes: string[]
 }
 
-/** Whether two DACLs say the same: their flags' protection, and the same entries in the same order. */
+/**
+ * Whether two DACLs say the same of their own: their flags' protection, and the same explicit entries in the same order
+ * (what is inherited is worked out from the folder above, and is not what Fieldbook wrote).
+ */
 function sameDacl(a: string, b: string): boolean {
   const [one, two] = [parseSddl(a).dacl, parseSddl(b).dacl]
   if (one === null || two === null) return one === two
-  return one.flags.includes('P') === two.flags.includes('P') && one.aces.length === two.aces.length && one.aces.every((entry, at) => sameAce(entry, two.aces[at] as Ace))
+  const [mine, theirs] = [one.aces.filter(isExplicit), two.aces.filter(isExplicit)]
+  return one.flags.includes('P') === two.flags.includes('P') && mine.length === theirs.length && mine.every((entry, at) => sameAce(entry, theirs[at] as Ace))
 }
 
 /**

@@ -1089,6 +1089,8 @@ describe('review 4 of generations and rewrites', () => {
     expect(state[linked]?.sddl).toBe('D:P(A;;FA;;;WD)')
     expect(outcome.inner).toEqual([{ path: unpacked, identity: `id:${unpacked}`, before: 'D:AI(A;OICI;FA;;;WD)', written: 'D:AI(A;OICI;FA;;;S-1-5-11)' }])
     expect(outcome.notes[0]).toMatch(/looked at the owner and permissions of 4 files and folders in \d+ ms \(1 made by commands set to inherit only, 1 of others' rewritten\)/)
+    // As written, its inherited entries aside (they come from the folder above, and change with it).
+    state[unpacked] = { sddl: 'D:AI(A;OICI;FA;;;S-1-5-11)(A;OICIID;FA;;;SY)', owner: PERSON }
     expect((await restoreInner(backend, real, outcome.inner)).notes).toEqual([])
     expect(state[unpacked]?.sddl).toBe('D:AI(A;OICI;FA;;;WD)')
     // Above the most it records: none more written, and the folder waits, saying why.
@@ -1113,7 +1115,7 @@ describe('review 4 of generations and rewrites', () => {
       owner: async (path) => owners[path] ?? PERSON,
       setOwner: async (path, sid) => { owners[path] = sid },
     }
-    await returnOwnership(backend, root, [ACCOUNT], PERSON, { join: posix.join, strip: [GROUP, PROJECT_SID, OLD] })
+    await returnOwnership(backend, root, [ACCOUNT], PERSON, { join, strip: [GROUP, PROJECT_SID, OLD] })
     expect(state[file]).toBe(`D:AI(A;;FA;;;${NESTED})`)
   })
 })
