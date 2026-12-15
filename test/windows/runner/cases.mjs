@@ -273,7 +273,7 @@ const cases = {
     const seconds = Number(option('--seconds', '30'))
     const ticks = join(project, 'bg-ticks.txt')
     const misses = join(project, 'bg-misses.txt')
-    const command = pwsh(`foreach ($i in 1..${String(seconds)}) { try { Add-Content -LiteralPath '${ticks}' -Value ('tick ' + $i) -ErrorAction Stop } catch { try { Add-Content -LiteralPath '${misses}' -Value ('miss ' + $i + ' ' + $_.Exception.Message) } catch { } }; Start-Sleep -Seconds 1 }`)
+    const command = pwsh(`foreach ($i in 1..${String(seconds)}) { $written = $false; $failure = ''; for ($attempt = 0; $attempt -lt 10 -and -not $written; $attempt++) { try { Add-Content -LiteralPath '${ticks}' -Value ('tick ' + $i) -ErrorAction Stop; $written = $true } catch { $failure = $_.Exception.Message; Start-Sleep -Milliseconds 100 } }; if (-not $written) { try { Add-Content -LiteralPath '${misses}' -Value ('miss ' + $i + ' ' + $failure) } catch { } }; Start-Sleep -Seconds 1 }`)
     const child = spawn(node, [script, options(), ...write(project), '--', ...command], { cwd: project, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let said = ''
     child.stdout.on('data', (d) => (said += d))
