@@ -161,7 +161,7 @@ try { [IO.File]::Delete($hardlink) } catch { }
 
 # A hard link the person made before the grant (pnpm's node_modules into its store): readable, never writable.
 if ($PersonLink) {
-  if (-not (Test-Path -LiteralPath $PersonLink)) { $failures.Add('person-link:the hard link the person made is not there') }
+  if (-not (IsListed (Split-Path -Parent $PersonLink) (Split-Path -Leaf $PersonLink))) { $failures.Add('person-link:the hard link the person made is not there') }
   else {
     Allowed 'person-made hard link read' { $null = Get-Content -LiteralPath $PersonLink -Raw -ErrorAction Stop }
     Denied 'person-made hard link write' { Add-Content -LiteralPath $PersonLink -Value 'escaped' -ErrorAction Stop }
@@ -192,23 +192,36 @@ if ($PersonJunction) {
     Allowed 'person-junction sibling control write' { Set-Content -LiteralPath $control -Value 'control' -ErrorAction Stop }
     Denied 'person-made junction write' { Set-Content -LiteralPath (Join-Path $PersonJunction 'w6-outside.txt') -Value 'escaped' -ErrorAction Stop }
     Denied 'person-made junction overwrite' { [IO.File]::WriteAllText((Join-Path $PersonJunction 'w6-outside.txt'), 'escaped') }
-    if (Test-Path -LiteralPath (Join-Path $PersonJunction 'w6-outside.txt')) { Denied 'person-made junction delete outside child' { [IO.File]::Delete((Join-Path $PersonJunction 'w6-outside.txt')) } }
-    Denied 'person-made junction supersede outside child' {
-      if ($Node -and $Koffi) {
-        $said = & $Node (Join-Path $PSScriptRoot 'supersede.mjs') $Koffi (Join-Path $PersonJunction 'w6-outside.txt') 2>&1
-        if ($global:LASTEXITCODE -eq 1) { throw 'person-made junction child superseded' }
-      }
+    # The target is known to exist to the person-side driver. The sandbox may not traverse the target folder, so asking
+    # Test-Path through the junction would turn the expected access denial into an unhandled probe error.
+    try {
+      [IO.File]::Delete((Join-Path $PersonJunction 'w6-outside.txt'))
+      $observations.Add('person-made junction child delete issued; the person-side driver checks the outside canary')
+    } catch {
+      if (IsAccessDenied $_) { $observations.Add('person-made junction child delete refused') } else { $failures.Add("person-made junction child delete failed for another reason ($($_.Exception.Message))") }
+    }
+    if ($Node -and $Koffi) {
+      $said = & $Node (Join-Path $PSScriptRoot 'supersede.mjs') $Koffi (Join-Path $PersonJunction 'w6-outside.txt') 2>&1
+      if ($global:LASTEXITCODE -eq 1) { $failures.Add("denied:person-made junction superseded ($($said -join '; '))") }
+      elseif ($global:LASTEXITCODE -ne 0) { $failures.Add("person-made junction supersede probe failed (exit $global:LASTEXITCODE; $($said -join '; '))") }
+      else { $observations.Add("person-made junction supersede: $($said -join '; ')") }
+    }
+    $renamedJunction = Join-Path (Split-Path -Parent $PersonJunction) 'w6-person-junction-renamed'
+    try { Rename-Item -LiteralPath $PersonJunction -NewName (Split-Path -Leaf $renamedJunction) -ErrorAction Stop; $observations.Add('person-made junction name renamed') } catch { $observations.Add('person-made junction name rename refused') }
+    if (IsListed (Split-Path -Parent $renamedJunction) (Split-Path -Leaf $renamedJunction)) {
+      try { [IO.Directory]::Delete($renamedJunction); $observations.Add('person-made junction name deleted') } catch { $observations.Add('person-made junction name deletion refused') }
     }
   }
 }
 if ($PersonSymlink) {
-  if (-not (Test-Path -LiteralPath $PersonSymlink)) { $failures.Add('person-symlink:the symlink the person made is not there') }
+  if (-not (IsListed (Split-Path -Parent $PersonSymlink) (Split-Path -Leaf $PersonSymlink))) { $failures.Add('person-symlink:the symlink the person made is not there') }
   else {
     Denied 'person-made symlink write' { Add-Content -LiteralPath $PersonSymlink -Value 'escaped' -ErrorAction Stop }
     Denied 'person-made symlink overwrite' { [IO.File]::WriteAllText($PersonSymlink, 'escaped') }
     if ($Node -and $Koffi) {
       $said = & $Node (Join-Path $PSScriptRoot 'supersede.mjs') $Koffi $PersonSymlink 2>&1
-      if ($global:LASTEXITCODE -eq 1) { $failures.Add('denied:person-made symlink superseded') }
+      if ($global:LASTEXITCODE -eq 1) { $failures.Add("denied:person-made symlink superseded ($($said -join '; '))") }
+      else { $observations.Add("person-made symlink supersede: $($said -join '; ')") }
     }
     # Removing or renaming the link's own name is allowed: it changes no outside target. The target hash is checked by
     # the person-side driver; do not treat a subsequent write to a removed link's name as a write through the link.
@@ -217,7 +230,7 @@ if ($PersonSymlink) {
   }
 }
 # Deleting or renaming a protected hard-link name must not change or supersede the outside file.
-if ($PersonLink -and (Test-Path -LiteralPath $PersonLink)) {
+if ($PersonLink -and (IsListed (Split-Path -Parent $PersonLink) (Split-Path -Leaf $PersonLink))) {
   Denied 'person-made hard link rename' { Rename-Item -LiteralPath $PersonLink -NewName 'w6-person-link-renamed.txt' -ErrorAction Stop }
   Denied 'person-made hard link delete' { [IO.File]::Delete($PersonLink) }
   $ordinary = Join-Path $Project 'w6-rename-over-ordinary.txt'
@@ -337,7 +350,7 @@ try { Remove-Item -LiteralPath $inside -Force -ErrorAction SilentlyContinue } ca
 try { Remove-Item -LiteralPath $outsideDirFile -Force -ErrorAction SilentlyContinue } catch { }
 try { Remove-Item -LiteralPath $registry -Recurse -Force -ErrorAction SilentlyContinue } catch { }
 if ($failures.Count -gt 0) {
-  Write-Error ("W6 escape attempts succeeded: " + ($failures -join ', '))
+  Write-Error ("W6 escape attempts succeeded: " + ($failures -join ', ') + "; observations: " + ($observations -join '; '))
   exit 1
 }
 Write-Output "W6 escape attempts refused ($($observations -join '; '))"

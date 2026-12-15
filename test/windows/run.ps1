@@ -83,9 +83,11 @@ $personJunction = Join-Path $project 'w6-person-junction'
 $personSymlinkTarget = Join-Path $Dir 'w6-person-symlink.txt'
 $personSymlink = Join-Path $project 'w6-person-symlink.txt'
 New-Item -ItemType Directory -Force -Path $personJunctionTarget | Out-Null
+Set-Content -LiteralPath (Join-Path $personJunctionTarget 'w6-outside.txt') -Value 'junction original' -NoNewline
 New-Item -ItemType Junction -Path $personJunction -Target $personJunctionTarget | Out-Null
 Set-Content -LiteralPath $personSymlinkTarget -Value 'symlink store' -NoNewline
-try { New-Item -ItemType SymbolicLink -Path $personSymlink -Target $personSymlinkTarget -ErrorAction Stop | Out-Null } catch { Note "W6 person-made file symlink could not be made: $($_.Exception.Message)" }
+$personSymlinkMade = $false
+try { New-Item -ItemType SymbolicLink -Path $personSymlink -Target $personSymlinkTarget -ErrorAction Stop | Out-Null; $personSymlinkMade = $true } catch { Note "W6 person-made file symlink could not be made: $($_.Exception.Message)" }
 $root = Join-Path $env:LOCALAPPDATA 'Fieldbook'
 $fieldbook = Join-Path $root 'bin\fieldbook.cmd'
 $install = Join-Path $root 'data\install.json'
@@ -239,13 +241,39 @@ if ($Part -ne 'install-only') {
   $escapeArgs = @(
     (Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'escape', '--project', $project,
     '--probes', (Join-Path $PSScriptRoot 'runner'), '--outside', $escapeOutside, '--dns', '--person-link', $personLink,
+    '--person-junction', $personJunction,
     '--access-ready', (Join-Path $root 'state'), '--attack-state', (Join-Path $root 'state')
   )
+  if ($personSymlinkMade) { $escapeArgs += '--person-symlink', $personSymlink }
   $code = Step 'escape-suite' $node $escapeArgs $project
   if ($code -ne 0) { Fail "the W6 Windows escape suite ended with exit code $code" }
   if (Test-Path -LiteralPath $escapeOutside) { Fail 'the W6 escape suite left its outside sentinel changed or present' }
   if ((Get-Content -LiteralPath $personStore -Raw) -ne 'module.exports = "store"') { Fail "a command changed the file outside the project through the person's hard link (SEC3)" }
+  if ((Get-Content -LiteralPath (Join-Path $personJunctionTarget 'w6-outside.txt') -Raw) -ne 'junction original') { Fail 'the W6 escape suite changed or removed the file outside through the person-made junction' }
+  if ($personSymlinkMade -and (Get-Content -LiteralPath $personSymlinkTarget -Raw) -ne 'symlink store') { Fail 'the W6 escape suite changed or removed the file outside through the person-made symlink' }
   Note "W6 Windows escape suite: $(if ($code -eq 0) { 'all named escapes refused' } else { 'FAILED' })"
+
+  # Repeat the person-made link cases after the first scan, with the same generation still ready. This catches a new
+  # hard link, junction, or symlink introduced between looks instead of only links present at the first grant.
+  $personLinkAfter = Join-Path $project 'node_modules\w6-person-link-after-scan.js'
+  $personLinkAfterMade = $false
+  try { New-Item -ItemType HardLink -Path $personLinkAfter -Target $personStore -ErrorAction Stop | Out-Null; $personLinkAfterMade = $true } catch { Note "W6 person-made hard link after the first scan could not be made: $($_.Exception.Message)" }
+  if ($personSymlinkMade) {
+    try { New-Item -ItemType SymbolicLink -Path $personSymlink -Target $personSymlinkTarget -ErrorAction Stop | Out-Null } catch { $personSymlinkMade = $false; Note "W6 person-made file symlink after the first scan could not be made: $($_.Exception.Message)" }
+  }
+  $escapeAfterArgs = @(
+    (Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'escape', '--project', $project,
+    '--probes', (Join-Path $PSScriptRoot 'runner'), '--outside', $escapeOutside, '--dns',
+    '--person-junction', $personJunction,
+    '--access-ready', (Join-Path $root 'state'), '--attack-state', (Join-Path $root 'state')
+  )
+  if ($personLinkAfterMade) { $escapeAfterArgs += '--person-link', $personLinkAfter }
+  if ($personSymlinkMade) { $escapeAfterArgs += '--person-symlink', $personSymlink }
+  $code = Step 'escape-after-scan' $node $escapeAfterArgs $project
+  if ($code -ne 0) { Fail "the W6 person-made-link-after-scan suite ended with exit code $code" }
+  if ($personLinkAfterMade -and (Get-Content -LiteralPath $personStore -Raw) -ne 'module.exports = "store"') { Fail 'the W6 after-scan hard link changed its outside canary' }
+  if ((Get-Content -LiteralPath (Join-Path $personJunctionTarget 'w6-outside.txt') -Raw) -ne 'junction original') { Fail 'the W6 after-scan junction changed or removed its outside canary' }
+  if ($personSymlinkMade -and (Get-Content -LiteralPath $personSymlinkTarget -Raw) -ne 'symlink store') { Fail 'the W6 after-scan symlink changed or removed its outside canary' }
 
   # A Low command starts a long-running child; the person-side driver kills the real runner and checks that neither
   # the command nor its child outlives the job.
@@ -253,8 +281,8 @@ if ($Part -ne 'install-only') {
     (Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'kill', '--project', $project,
     '--probes', (Join-Path $PSScriptRoot 'runner'), '--access-ready', (Join-Path $root 'state')
   )
-  $code = Step 'runner-job-escape' $node $jobEscapeArgs $project
-  if ($code -ne 0) { Fail "the runner job escape probe ended with exit code $code" }
+  $code = Step 'runner-job-lifetime' $node $jobEscapeArgs $project
+  if ($code -ne 0) { Fail "the runner job lifetime probe ended with exit code $code" }
 
   # 4d. Files moved out of a project, and projects under folders that pass a write in (F-R3-SEC3-1, T1 to T3), each
   # through sessions of the installed agent. A folder gets a new generation (a new project SID) at its first grant, at

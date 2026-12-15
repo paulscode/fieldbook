@@ -8,6 +8,7 @@
 //   reads <home> <folder>...      setup's read grants (Node, dsh, the runner) to the group, recorded
 //   start <folder> [session]      a session begins to run there: granted the first time, looked through (markers)
 //   stop <folder> [session]       it stops: the folder goes stale
+//   idle <folder> [seconds]       keep the real project-access timer alive until it rotates an idle folder
 //   forget <folder>               the person forgets it: what was added there goes
 //   reapply <home> <folder>...    setup again after a new install (the group's SID changed): the reads and every
 //                                 recorded project granted under the new SID, the old one's entries taken off
@@ -16,7 +17,8 @@
 //   show <path>...                the DACL and label, as SDDL
 //   record                        what the record holds
 //   make-big <folder> <files>     a tree of that many files, a tenth of them in .git (W1's measure)
-// FBW3_GROUP_SID in the environment stands in for the group's SID (as after a new install).
+// FBW3_GROUP, FBW3_GROUP_SID, FBW3_PERSON_SID, FBW3_SANDBOX and FBW3_SANDBOX_NET let a scratch install use its own
+// identities; the defaults are Fieldbook's names. FBW3_GROUP_SID stands in for the group's SID after a new install.
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -31,9 +33,14 @@ const fieldbook = join(local, 'Fieldbook')
 const stateDir = process.env['FBW3_STATE'] ?? join(fieldbook, 'state')
 const koffi = process.env['FBW3_KOFFI'] ?? join(fieldbook, 'data', 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi')
 const backend = nativeAclBackend(koffi)
-const accountSids = (): string[] => [WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_NET_ACCOUNT].map((name) => localAccountSid(koffi, name)).filter((sid) => sid !== undefined)
-// FBW3_GROUP_SID: grant as if setup's group had that SID (a new install's, without one).
-const ids = async (): Promise<{ groupSid: string; personSid: string; accountSids: string[] }> => ({ groupSid: process.env['FBW3_GROUP_SID'] ?? localGroupSid(koffi, WINDOWS_SANDBOX_GROUP), personSid: currentUserSid(koffi), accountSids: accountSids() })
+const accountNames = [process.env['FBW3_SANDBOX'] ?? WINDOWS_SANDBOX_ACCOUNT, process.env['FBW3_SANDBOX_NET'] ?? WINDOWS_SANDBOX_NET_ACCOUNT]
+const accountSids = (): string[] => accountNames.map((name) => localAccountSid(koffi, name)).filter((sid) => sid !== undefined)
+const groupName = process.env['FBW3_GROUP'] ?? WINDOWS_SANDBOX_GROUP
+const ids = async (): Promise<{ groupSid: string; personSid: string; accountSids: string[] }> => ({
+  groupSid: process.env['FBW3_GROUP_SID'] ?? localGroupSid(koffi, groupName),
+  personSid: process.env['FBW3_PERSON_SID'] ?? currentUserSid(koffi),
+  accountSids: accountSids(),
+})
 
 async function keeper(): Promise<WindowsProjectAccess> {
   const access = new WindowsProjectAccess({ backend, ids, stateDir, log: (line) => console.log(`log: ${line}`) })
@@ -71,6 +78,39 @@ switch (command) {
     await access.stopped(folder, session)
     await access.settled()
     console.log(`stopped ${folder}`)
+    break
+  }
+  case 'idle': {
+    const [folder = '', seconds = '720'] = rest
+    const access = await keeper()
+    const session = `review-idle-${String(process.pid)}`
+    await access.started(folder, session)
+    await access.settled()
+    const before = access.record.projects.find((project) => project.folder.toLowerCase() === folder.toLowerCase())?.generation
+    if (before === undefined) throw new Error(`idle: ${folder} has no recorded generation`)
+    await access.stopped(folder, session)
+    const began = Date.now()
+    const keepAlive = setInterval(() => undefined, 1000)
+    let rotated = false
+    try {
+      while (Date.now() - began < Number(seconds) * 1000) {
+        await new Promise((resolve) => setTimeout(resolve, 1000))
+        await access.settled()
+        const after = access.record.projects.find((project) => project.folder.toLowerCase() === folder.toLowerCase())?.generation
+        if (after !== undefined && after !== before) {
+          console.log(`idle rotation: generation changed after ${String(Date.now() - began)} ms`)
+          rotated = true
+          break
+        }
+      }
+      if (!rotated) {
+        console.log(`idle rotation: generation did not change within ${seconds} seconds`)
+        process.exitCode = 1
+      }
+    } finally {
+      clearInterval(keepAlive)
+      access.close()
+    }
     break
   }
   case 'forget': {

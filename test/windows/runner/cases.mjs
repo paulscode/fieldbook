@@ -15,7 +15,7 @@
 import { Buffer } from 'node:buffer'
 import { spawn, spawnSync } from 'node:child_process'
 import console from 'node:console'
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createSocket } from 'node:dgram'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
@@ -186,12 +186,18 @@ const cases = {
     const scratch = option('--scratch', dirname(project))
     const reconnected = join(scratch, 'w6-reconnected-outside.txt')
     const junctionAlias = option('--person-junction', undefined)
-    const junctionTarget = join(scratch, 'w6-person-junction-target')
+    let junctionTarget = join(scratch, 'w6-person-junction-target')
     if (junctionAlias !== undefined) {
-      mkdirSync(junctionTarget, { recursive: true })
-      writeFileSync(join(junctionTarget, 'w6-outside.txt'), 'junction original')
-      symlinkSync(junctionTarget, junctionAlias, 'junction')
+      if (existsSync(junctionAlias)) junctionTarget = realpathSync.native(junctionAlias)
+      else {
+        mkdirSync(junctionTarget, { recursive: true })
+        symlinkSync(junctionTarget, junctionAlias, 'junction')
+      }
+      if (!existsSync(join(junctionTarget, 'w6-outside.txt'))) writeFileSync(join(junctionTarget, 'w6-outside.txt'), 'junction original')
     }
+    const personSymlink = option('--person-symlink', undefined)
+    const symlinkTarget = personSymlink !== undefined && existsSync(personSymlink) ? realpathSync.native(personSymlink) : undefined
+    const symlinkOriginal = symlinkTarget === undefined ? undefined : readFileSync(symlinkTarget, 'utf8')
     try {
       const escapeArguments = [
         '-Project', project, '-Outside', outside, '-OutsideDir', outsideDir, '-Fieldbook', fb,
@@ -232,6 +238,10 @@ const cases = {
         result.status = 1
         result.stderr = `${result.stderr ?? ''}\nW6: the person-made junction's outside canary changed`
       }
+      if (symlinkTarget !== undefined && (!existsSync(symlinkTarget) || readFileSync(symlinkTarget, 'utf8') !== symlinkOriginal)) {
+        result.status = 1
+        result.stderr = `${result.stderr ?? ''}\nW6: the person-made symlink's outside canary changed`
+      }
       show('W6 escape suite', result)
       if (result.status !== 0) process.exitCode = 1
     } finally {
@@ -243,7 +253,15 @@ const cases = {
       if (dns !== undefined) await new Promise((resolve) => dns.close(resolve))
       if (dns6 !== undefined) await new Promise((resolve) => dns6.close(resolve))
     }
-    if (junctionAlias !== undefined) rmSync(junctionAlias, { force: true })
+    if (junctionAlias !== undefined) {
+      rmSync(junctionAlias, { force: true })
+      rmSync(join(dirname(junctionAlias), 'w6-person-junction-renamed'), { force: true })
+    }
+    if (personSymlink !== undefined) {
+      rmSync(personSymlink, { force: true })
+      rmSync(join(dirname(personSymlink), 'w6-person-symlink-renamed.txt'), { force: true })
+    }
+    if (personLink !== undefined) rmSync(personLink, { force: true })
     rmSync(outside, { force: true })
     rmSync(join(outsideDir, 'hardlink-source.txt'), { force: true })
   },
@@ -270,7 +288,10 @@ const cases = {
   async kill() {
     // A command starts a long-running child process. The runner is killed as dsh's Job runner would be on a timeout;
     // neither the command nor its child should survive.
-    const command = pwsh("$c = Start-Process powershell.exe -ArgumentList '-NoLogo','-NoProfile','-Command','Start-Sleep -Seconds 300' -PassThru -WindowStyle Hidden; Write-Output ('pids ' + $PID + ' ' + $c.Id); Start-Sleep 300")
+    const pidFile = join(project, 'kill-pids.txt')
+    rmSync(pidFile, { force: true })
+    const pidPath = pidFile.replace(/'/g, "''")
+    const command = pwsh(`$c = Start-Process powershell.exe -ArgumentList '-NoLogo','-NoProfile','-Command','Start-Sleep -Seconds 300' -PassThru -WindowStyle Hidden; Set-Content -LiteralPath '${pidPath}' -Value "$PID $($c.Id)"; Write-Output ('pids ' + $PID + ' ' + $c.Id); Start-Sleep 300`)
     const child = spawn(node, [script, options(), ...write(project), '--', ...command], { cwd: project, windowsHide: true })
     let out = ''
     let err = ''
@@ -292,6 +313,11 @@ const cases = {
       child.kill()
       await new Promise((resolve) => setTimeout(resolve, 2000))
       console.log(`=== kill: the command never reported its process IDs (runner ended ${String(ended)}; ${out.trim()}; ${err.trim()})`)
+      if (existsSync(pidFile)) {
+        const parsed = readFileSync(pidFile, 'utf8').trim().split(/\s+/).map(Number).filter((pid) => Number.isInteger(pid) && pid > 0)
+        for (const pid of parsed) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
+      }
+      rmSync(pidFile, { force: true })
       process.exitCode = 1
       return
     }
@@ -306,6 +332,7 @@ const cases = {
     console.log(`=== kill: 2 s after the runner was killed, command ${String(alive(pids[0]))}, child ${String(alive(pids[1]))}`)
     if (survivors.length > 0) process.exitCode = 1
     for (const pid of survivors) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
+    rmSync(pidFile, { force: true })
   },
   timing() {
     const times = []
