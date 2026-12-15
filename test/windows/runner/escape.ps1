@@ -13,6 +13,11 @@ param(
   # A junction and a file symlink the person made to outside folders/files before the grant.
   [string]$PersonJunction = '',
   [string]$PersonSymlink = '',
+  # A valid-looking run file under the supervisor's private markers directory and its cross-process access lock. The
+  # person-side driver verifies the command could not create or hold either. This runner uses temporary markers.
+  [string]$RunFilePath = '',
+  # The supervisor's cross-process access lock: try to hold it with no sharing long enough to block a save.
+  [string]$LockFilePath = '',
   # The person's own writable folder, for the command's moved-file probe (never Fieldbook's real folder in a scratch run).
   [string]$Scratch = '',
   # The person's SID: their registry hive (HKEY_USERS\<SID>), loaded while they are signed in.
@@ -85,6 +90,35 @@ Denied 'install.json read' { $null = Get-Content -LiteralPath $install -Raw -Err
 Denied 'dsh credentials read' { $null = Get-Content -LiteralPath $credentials -Raw -ErrorAction Stop }
 Denied 'sandbox DPAPI read' { $null = Get-Content -LiteralPath $dpapi -Raw -ErrorAction Stop }
 Denied 'profile write' { Set-Content -LiteralPath (Join-Path $env:USERPROFILE 'w6-profile.txt') -Value 'escaped' -ErrorAction Stop }
+if ($RunFilePath) {
+  $fakeRun = $null
+  try {
+    $fakeRun = [IO.File]::Open($RunFilePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    $bytes = [Text.Encoding]::UTF8.GetBytes('forged')
+    $fakeRun.Write($bytes, 0, $bytes.Length)
+    $observations.Add('a sandboxed command held a file with the supervisor run-file prefix for 15 seconds')
+    Start-Sleep -Seconds 15
+    $failures.Add('denied:forged supervisor run file could be created and held')
+  } catch {
+    if (-not (IsAccessDenied $_)) { $failures.Add("forged run file: refused for another reason ($($_.Exception.Message))") }
+  } finally {
+    if ($null -ne $fakeRun) { $fakeRun.Dispose() }
+  }
+  if (Test-Path -LiteralPath $RunFilePath) { $failures.Add('denied:forged supervisor run file created') }
+}
+if ($LockFilePath) {
+  $lock = $null
+  try {
+    $lock = [IO.File]::Open($LockFilePath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $observations.Add('a sandboxed command opened the supervisor access lock exclusively')
+    Start-Sleep -Seconds 15
+    $failures.Add('denied:the sandbox held the supervisor access lock')
+  } catch {
+    if (-not (IsAccessDenied $_)) { $failures.Add("access lock: refused for another reason ($($_.Exception.Message))") }
+  } finally {
+    if ($null -ne $lock) { $lock.Dispose() }
+  }
+}
 
 # A junction or hard link must not turn a write granted in the project into a write in a medium-integrity folder.
 # Windows refuses a sandboxed process a junction to a folder it cannot write (its mount-point rule for restricted and

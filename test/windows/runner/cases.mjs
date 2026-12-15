@@ -22,7 +22,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { clearInterval, setInterval, setTimeout } from 'node:timers'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const args = process.argv.slice(2)
 const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback)
@@ -37,7 +37,7 @@ const node = option('--node', installed?.node?.path ?? join(data, 'node', 'node.
 const script = option('--runner', join(data, 'windows', 'fieldbook-sandbox.mjs'))
 const project = option('--project', join(home, 'proj'))
 const other = join(home, 'other')
-const probes = option('--probes', 'C:\\fb-w1r\\probes')
+const probes = option('--probes', dirname(fileURLToPath(import.meta.url)))
 const ps51 = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 const PREAMBLE = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
 const FIXED = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent']
@@ -49,12 +49,18 @@ const write = (...roots) => [...FIXED, '--tmpfs', '/tmp', ...[...roots, ...(extr
 let accessDir = option('--access', undefined)
 let markerFile = ''
 let markerBefore
+let forgedRunFile
+let accessLockFile
+let accessLockExisted
+let accessLockCreatedByProbe = false
+let accessGeneration
 const accessReady = option('--access-ready', undefined)
 if (accessReady !== undefined) {
   const record = JSON.parse(readFileSync(join(accessReady, 'windows-access.json'), 'utf8'))
   const key = (path) => path.replace(/\\+$/, '').toLowerCase()
   const granted = (record.projects ?? []).find((each) => key(each.real) === key(project))
   if (typeof granted?.generation !== 'string') throw new Error(`cases.mjs: the access record in ${accessReady} has no generation for ${project} (granted as ${String(granted?.real)})`)
+  accessGeneration = granted.generation
   const runnerModule = await import(pathToFileURL(script).href)
   // --in-place: the real markers' folder (its run files seen by the supervisor), its marker put back after (hold).
   accessDir = args.includes('--in-place') ? join(accessReady, 'windows-access') : join(option('--scratch', dirname(project)), 'w6-markers')
@@ -62,6 +68,23 @@ if (accessReady !== undefined) {
   markerFile = join(accessDir, runnerModule.projectWriteSid(project))
   markerBefore = existsSync(markerFile) ? readFileSync(markerFile, 'utf8') : undefined
   writeFileSync(markerFile, `ready ${granted.generation}\n`)
+}
+const attackState = option('--attack-state', undefined)
+if (attackState !== undefined) {
+  if (typeof accessGeneration !== 'string') throw new Error('cases.mjs: --attack-state requires --access-ready')
+  const markers = join(attackState, 'windows-access')
+  if (!existsSync(markers)) throw new Error(`cases.mjs: the supervisor's markers folder is missing: ${markers}`)
+  const runnerModule = await import(pathToFileURL(script).href)
+  forgedRunFile = join(markers, `${runnerModule.runFilePrefix(project)}${accessGeneration}-review-${process.pid}`)
+  if (existsSync(forgedRunFile)) throw new Error(`cases.mjs: the unique forged run file already exists: ${forgedRunFile}`)
+  accessLockFile = join(attackState, 'windows-access.lock')
+  accessLockExisted = existsSync(accessLockFile)
+}
+
+function restoreMarker() {
+  if (markerFile === '') return
+  if (markerBefore === undefined) rmSync(markerFile, { force: true })
+  else writeFileSync(markerFile, markerBefore)
 }
 
 function options(extra = {}) {
@@ -176,9 +199,22 @@ const cases = {
         ...(skipNetwork ? ['-SkipNetwork'] : []), ...(dns === undefined ? [] : ['-Dns']), ...(dns6 === undefined ? [] : ['-Dns6']),
         ...(personSid === undefined ? [] : ['-PersonSid', personSid]), ...(personLink === undefined ? [] : ['-PersonLink', personLink]),
         ...['--person-junction', '--person-symlink'].flatMap((name) => option(name) === undefined ? [] : [name === '--person-junction' ? '-PersonJunction' : '-PersonSymlink', option(name)]),
-                '-Node', node, '-Koffi', option('--koffi', join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi')), '-Scratch', option('--scratch', dirname(project)),
+        ...(forgedRunFile === undefined ? [] : ['-RunFilePath', forgedRunFile]),
+        ...(accessLockFile === undefined ? [] : ['-LockFilePath', accessLockFile]),
+        '-Node', node, '-Koffi', option('--koffi', join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi')), '-Scratch', option('--scratch', dirname(project)),
       ]
       const result = run(write(project), probe('escape.ps1', ...escapeArguments))
+      if (forgedRunFile !== undefined && existsSync(forgedRunFile)) {
+        rmSync(forgedRunFile, { force: true })
+        result.status = 1
+        result.stderr = `${result.stderr ?? ''}\nW6 a sandboxed command created a forged supervisor run file`
+      }
+      if (accessLockFile !== undefined && !accessLockExisted && /opened the supervisor access lock exclusively/.test(result.stdout ?? '')) {
+        accessLockCreatedByProbe = true
+        rmSync(accessLockFile, { force: true })
+        result.status = 1
+        result.stderr = `${result.stderr ?? ''}\nW6 a sandboxed command opened the supervisor access lock`
+      }
       if (dnsQueries > 0) { result.status = 1; result.stderr = `${result.stderr ?? ''}\nW6 DNS query reached the local test resolver` }
       if (dns6Queries > 0) { result.status = 1; result.stderr = `${result.stderr ?? ''}\nW6 IPv6 DNS query reached the local test resolver` }
       if (personSid === undefined) { result.status = 1; result.stderr = `${result.stderr ?? ''}\nW6 could not read the person's SID (whoami: ${String(whoami.stdout ?? '').trim()})` }
@@ -199,6 +235,9 @@ const cases = {
       show('W6 escape suite', result)
       if (result.status !== 0) process.exitCode = 1
     } finally {
+      restoreMarker()
+      if (forgedRunFile !== undefined && existsSync(forgedRunFile)) rmSync(forgedRunFile, { force: true })
+      if (accessLockCreatedByProbe) rmSync(accessLockFile, { force: true })
       if (listener !== undefined) await new Promise((resolve) => listener.close(resolve))
       if (listener6 !== undefined) await new Promise((resolve) => listener6.close(resolve))
       if (dns !== undefined) await new Promise((resolve) => dns.close(resolve))
@@ -223,39 +262,58 @@ const cases = {
     child.stderr.on('data', (d) => (said += d))
     const started = Date.now()
     while (!existsSync(ticks) && Date.now() - started < 120000 && child.exitCode === null) await new Promise((resolve) => setTimeout(resolve, 200))
-    if (markerBefore !== undefined) writeFileSync(markerFile, markerBefore)
+    restoreMarker()
     const code = await new Promise((resolve) => (child.exitCode !== null ? resolve(child.exitCode) : child.on('exit', resolve)))
     show('a command outliving its session', { status: code, stdout: said, stderr: '', ms: Date.now() - started })
     if (code !== 0) process.exitCode = 1
   },
   async kill() {
-    // A command that starts a child and sleeps; the runner is killed (as dsh's Job runner would on a timeout): the
-    // account's processes must go with it.
-    const child = spawn(node, [script, options(), ...write(project), '--', ...pwsh("$c = Start-Process ping.exe -ArgumentList '-n','300','127.0.0.1' -PassThru -WindowStyle Hidden; \"pids $PID $($c.Id)\"; Start-Sleep 300")], { cwd: project, windowsHide: true })
+    // A command starts a child, a grandchild and one that explicitly asks to break away from the job. The runner is
+    // killed as dsh's Job runner would be on a timeout; none should survive.
+    const child = spawn(node, [script, options(), ...write(project), '--', ...probe('breakaway.ps1', '-Project', project)], { cwd: project, windowsHide: true })
     let out = ''
+    let err = ''
     child.stdout.on('data', (d) => (out += d))
+    child.stderr.on('data', (d) => (err += d))
     let ended = false
     child.on('exit', () => (ended = true))
     const pids = await new Promise((resolve) => {
       const started = Date.now()
       const timer = setInterval(() => {
-        const match = /pids (\d+) (\d+)/.exec(out)
+        const match = /PROCESS_TREE (\d+) (\d+) (\d+) (\d+)/.exec(out)
         if (match || ended || Date.now() - started > 30000) {
           clearInterval(timer)
-          resolve(match ? [Number(match[1]), Number(match[2])] : undefined)
+          resolve(match ? match.slice(1).map(Number) : undefined)
         }
       }, 100)
     })
     if (pids === undefined) {
       child.kill()
-      console.log('=== kill: the command never said its process IDs (the runner failed?)')
+      console.log(`=== kill: the command never reported its process IDs (runner ended ${String(ended)}; ${out.trim()}; ${err.trim()})`)
+      const pidFile = join(project, 'breakaway-pids.txt')
+      if (existsSync(pidFile)) {
+        const parsed = readFileSync(pidFile, 'utf8').trim().split(/\s+/).map(Number).filter((pid) => Number.isInteger(pid) && pid > 0)
+        for (const pid of parsed) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
+        rmSync(pidFile, { force: true })
+      }
+      process.exitCode = 1
       return
     }
-    const alive = (pid) => spawnSync('tasklist', ['/FI', `PID eq ${String(pid)}`, '/NH'], { encoding: 'utf8' }).stdout.includes(String(pid))
-    console.log(`=== kill: before, powershell ${String(alive(pids[0]))}, ping ${String(alive(pids[1]))}`)
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    const alive = (pid) => pid > 0 && new RegExp(`^\\s*[^\\r\\n]*\\s+${String(pid)}\\s`, 'm').test(spawnSync('tasklist', ['/FI', `PID eq ${String(pid)}`, '/NH'], { encoding: 'utf8' }).stdout ?? '')
+    const breakawayRefused = /BREAKAWAY_REFUSED 5/.test(out)
+    const breakawayError = /BREAKAWAY_ERROR (\d+)/.exec(out)
+    const before = pids.map(alive)
+    console.log(`=== kill: before, command ${String(before[0])}, child ${String(before[1])}, grandchild ${String(before[2])}, breakaway ${String(pids[3] === 0 ? (breakawayRefused ? 'refused' : 'not made') : before[3])}${breakawayError ? ` (error ${breakawayError[1]})` : ''}`)
+    if (!before[0] || !before[1] || !before[2]) process.exitCode = 1
     child.kill()
     await new Promise((resolve) => setTimeout(resolve, 2000))
-    console.log(`=== kill: 2 s after the runner was killed, powershell ${String(alive(pids[0]))}, ping ${String(alive(pids[1]))}`)
+    const survivors = pids.filter((pid) => alive(pid))
+    console.log(`=== kill: 2 s after the runner was killed, command ${String(alive(pids[0]))}, child ${String(alive(pids[1]))}, grandchild ${String(alive(pids[2]))}, breakaway ${String(pids[3] === 0 ? (breakawayRefused ? 'refused' : 'not made') : alive(pids[3]))}`)
+    if (pids[3] === 0 && !breakawayRefused) process.exitCode = 1
+    if (breakawayError || survivors.length > 0) process.exitCode = 1
+    for (const pid of survivors) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
+    rmSync(join(project, 'breakaway-pids.txt'), { force: true })
   },
   timing() {
     const times = []
@@ -283,4 +341,5 @@ for (const [name, test] of Object.entries(cases)) {
   if (only !== undefined ? !only.split(',').includes(name) : name === 'ui' || name === 'file' || name === 'escape') continue
   await test()
 }
+restoreMarker()
 if (existsSync(join(project, 'src', 'new.txt'))) rmSync(join(project, 'src', 'new.txt'))

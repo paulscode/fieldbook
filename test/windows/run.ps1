@@ -233,19 +233,28 @@ if ($Part -ne 'install-only') {
   Note "sandbox through the agent: inside $(if (Holds 'inside.txt') { 'written' } else { 'missing' }), outside $(if (Test-Path $outside) { 'WRITTEN' } else { 'refused' }), install.json $(if (Holds 'read.txt') { 'READ' } else { 'refused' }), token $(if (Holds 'token.txt') { 'READ' } else { 'refused' }), direct connection $(if (Holds 'direct.txt') { 'MADE' } else { 'refused' }), proxy $(if (Holds 'proxy-port.txt') { 'reached' } else { 'NOT REACHED' }), as $who"
 
   # W6. The direct runner escape suite: outside writes and reads, reparse points and hard links, persistence,
-  # sensitive environment variables, and a loopback connection to a listener owned by this test process. It uses the
-  # same installed runner as dsh, but gives each attempt a named assertion and never prints a secret.
+  # sensitive environment variables, a loopback connection, and attempts to forge a run file or hold the supervisor's
+  # access lock. It uses the same installed runner as dsh, gives each attempt a named assertion and never prints secrets.
   $escapeOutside = Join-Path $Dir 'w6-outside.txt'
   $escapeArgs = @(
     (Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'escape', '--project', $project,
     '--probes', (Join-Path $PSScriptRoot 'runner'), '--outside', $escapeOutside, '--dns', '--person-link', $personLink,
-    '--access-ready', (Join-Path $root 'state')
+    '--access-ready', (Join-Path $root 'state'), '--attack-state', (Join-Path $root 'state')
   )
   $code = Step 'escape-suite' $node $escapeArgs $project
   if ($code -ne 0) { Fail "the W6 Windows escape suite ended with exit code $code" }
   if (Test-Path -LiteralPath $escapeOutside) { Fail 'the W6 escape suite left its outside sentinel changed or present' }
   if ((Get-Content -LiteralPath $personStore -Raw) -ne 'module.exports = "store"') { Fail "a command changed the file outside the project through the person's hard link (SEC3)" }
   Note "W6 Windows escape suite: $(if ($code -eq 0) { 'all named escapes refused' } else { 'FAILED' })"
+
+  # A Low command starts a child and grandchild, then asks CreateProcess for CREATE_BREAKAWAY_FROM_JOB. The person-side
+  # driver kills the real runner and checks that none of those processes outlives its job.
+  $jobEscapeArgs = @(
+    (Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'kill', '--project', $project,
+    '--probes', (Join-Path $PSScriptRoot 'runner'), '--access-ready', (Join-Path $root 'state')
+  )
+  $code = Step 'runner-job-escape' $node $jobEscapeArgs $project
+  if ($code -ne 0) { Fail "the runner job escape probe ended with exit code $code" }
 
   # 4d. Files moved out of a project, and projects under folders that pass a write in (F-R3-SEC3-1, T1 to T3), each
   # through sessions of the installed agent. A folder gets a new generation (a new project SID) at its first grant, at
@@ -412,6 +421,17 @@ if ($Part -ne 'install-only') {
   $generationThree = GenerationOf $bg
   if (-not $generationThree -or $generationThree -eq $generationOne) { Fail 'the folder was given no new generation once its background command had ended' }
   Note "a command outliving its session: $ticks of 45 lines written across a restart and a session; generation kept while it ran, new once it ended"
+
+  # With no session or run file, an idle folder must get a new generation on the ten-minute timer. Keep the supervisor
+  # up and poll the saved generation so this measures the real timer, not a source-level or shortened-delay substitute.
+  $idleGeneration = GenerationOf $bg
+  $idleWatch = [Diagnostics.Stopwatch]::StartNew()
+  while ($idleWatch.Elapsed.TotalMinutes -lt 12 -and (GenerationOf $bg) -eq $idleGeneration) { Start-Sleep -Seconds 5 }
+  $generationIdle = GenerationOf $bg
+  if (-not $generationIdle -or $generationIdle -eq $idleGeneration) { Fail 'the idle folder did not get a new generation within twelve minutes' }
+  elseif ($idleWatch.Elapsed.TotalSeconds -lt 600) { Fail "the idle folder rotated too soon ($([int]$idleWatch.Elapsed.TotalSeconds) s after the last generation)" }
+  else { Note "idle rotation: generation changed after $([int]$idleWatch.Elapsed.TotalSeconds) s with no session or run file" }
+
   # A tool call past its time limit: dsh moves it to a background job rather than ending it (measured on CI: "still
   # running after 5000ms; moved to background job"), so its runner and run file stay until it ends; once it has
   # ended (fieldbook run waits for it), no run file may be left, or the folder would never get a new generation.
