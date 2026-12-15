@@ -26,8 +26,12 @@
 // since this supervisor started, where no command of it runs; and while it is idle (no session there, no command of it
 // running), at most once every ROTATE_EVERY_MS (#rotateIdle, on a timer, tried again while a command still runs). A
 // session that begins meanwhile waits on `pending`, as at any grant. So what the person moves out of a project stays
-// writable by that project's commands until the next of these: at least until the folder is idle and nothing of it
-// runs, and at most ROTATE_EVERY_MS after that (or, with the supervisor stopped, its first session after it starts).
+// writable by that project's commands until the next of these: the first moment the folder is idle with nothing of it
+// running that is at least ROTATE_EVERY_MS after its last (a session that runs for hours keeps its SID throughout), or
+// its first session after the supervisor starts. Where a command of it has kept a new generation waiting for over
+// LONG_WAIT_MS, the person is told (doctor, the panel). A new generation begun and not finished (its write refused,
+// the lock not had) is never given up for the one before: the folder is not ready until one is finished, tried again
+// on the timer and at the next session.
 // The new SID is recorded (pendingProjectSid, its entries in the record's root) before it is written, so that Forget
 // and uninstall take it back even when the write is cut short; the next grant takes its entry off and keeps the last
 // whole generation. A record from before generations has none: its folder gets one at the next session's start.
@@ -52,7 +56,7 @@ import { EMPTY_RECORD, grantProject, grantReads, oneLook, parseAce, plannedGrant
 import type { AccessIds, AccessRecord, AclBackend, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import type { LinkedFiles } from '../linked-files.ts'
 import { isGeneration, newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
-import { WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
+import { WINDOWS_ACCESS_CODES, windowsAccessMessage, windowsOldGenerationMessage } from './wording.ts'
 
 /** The control request a window sends for "Forget this folder" (the supervisor answers it; forgetWindowsFolder asks). */
 export const WINDOWS_FORGET_REQUEST = 'windows-forget'
@@ -62,6 +66,9 @@ export const RUNNER_NOTES_PER_CHECK = 20
 
 /** How long an idle folder keeps its generation at least: a new one is given it no sooner (F-R3-SEC3-1). */
 export const ROTATE_EVERY_MS = 10 * 60_000
+
+/** How long a new generation may wait for a command of the folder to end before the person is told (doctor, panel). */
+export const LONG_WAIT_MS = 60 * 60_000
 
 /** How soon an idle folder's new generation is tried again where a command of it still ran. */
 export const ROTATE_RETRY_MS = 60_000
@@ -448,6 +455,8 @@ interface FolderState {
   rotatedAt: number
   /** Its next new generation, when idle. */
   timer: ReturnType<typeof setTimeout> | undefined
+  /** Since when a new generation has waited for a command of the folder to end (LONG_WAIT_MS: said to the person). */
+  waitingSince?: number | undefined
   /** The work under way for it, one after another. */
   work: Promise<void>
 }
@@ -506,10 +515,21 @@ export class WindowsProjectAccess {
       await this.#queue(state, async () => {
         await this.#mark(real, 'pending')
         // The first session there since this supervisor started: a new generation, where no command of the folder
-        // runs (looked for once the folder is pending, so that none starts unseen). Later ones keep the folder's.
-        const rotate = !state.checked && !(await this.#commandsRunning(real))
+        // runs (looked for once the folder is pending, so that none starts unseen). Later ones keep the folder's; but
+        // a new generation begun and not finished is finished first, whatever session this is (an older one is never
+        // given back: what was moved out before would be writable again), and the folder waits while a command of it
+        // from before still runs.
+        const unfinished = this.#find(real)?.pendingProjectSid !== undefined
+        const due = !state.checked || unfinished
+        const running = due && (await this.#commandsRunning(real))
         state.checked = true
-        await this.#prepare(folder, real, { rotate, after: 'ready' })
+        if (unfinished && running) {
+          await this.#failed(real, 'a new generation of its permissions was begun and not finished while a command of the folder from before still runs: Fieldbook finishes it once that command has ended')
+          this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
+          return
+        }
+        const done = await this.#prepare(folder, real, { rotate: due && !running, after: 'ready' })
+        if (!done && due && !running) this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
       })
     })
   }
@@ -579,9 +599,18 @@ export class WindowsProjectAccess {
     if (await this.#commandsRunning(state.real)) {
       await this.#mark(state.real, 'stale')
       this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
+      // Waiting long (a command that never ends): said to the person, once it is over LONG_WAIT_MS.
+      state.waitingSince ??= this.#now()
+      if (this.#now() - state.waitingSince >= LONG_WAIT_MS && !this.#problems.has(`${keyOf(state.real)}:old`)) {
+        this.#problems.set(`${keyOf(state.real)}:old`, { code: WINDOWS_ACCESS_CODES.oldGeneration, message: windowsOldGenerationMessage(state.real, Math.floor((this.#now() - state.waitingSince) / 60_000)), warning: true })
+        this.#options.log(`windows access: ${state.real}: a command of the folder has run for over an hour, so its permissions have not been renewed`)
+        this.#options.onFindings?.(this.findings())
+      }
       return
     }
-    await this.#prepare(record.folder, state.real, { rotate: true, after: 'stale' })
+    // A new generation that fails (a write refused, the lock not had) is tried again, and the folder is not ready
+    // meanwhile: its record says it was begun (pendingProjectSid), which the next session finishes first.
+    if (!(await this.#prepare(record.folder, state.real, { rotate: true, after: 'stale' }))) this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
   }
 
   /** Whether a command of the folder runs now (its run file, fieldbook-sandbox.mjs holdFolders); any doubt says yes. */
@@ -788,7 +817,7 @@ export class WindowsProjectAccess {
    * otherwise (a second session there) it keeps its own. A record with no generation, or one cut short in giving a new
    * one, gets a new one either way.
    */
-  async #prepare(folder: string, real: string, { rotate, after }: { readonly rotate: boolean; readonly after: 'ready' | 'stale' }): Promise<void> {
+  async #prepare(folder: string, real: string, { rotate, after }: { readonly rotate: boolean; readonly after: 'ready' | 'stale' }): Promise<boolean> {
     const now = this.#options.now?.() ?? Date.now()
     let group: { readonly groupSid: string; readonly personSid: string; readonly accountSids?: readonly string[] }
     try {
@@ -797,7 +826,7 @@ export class WindowsProjectAccess {
     } catch (error) {
       this.#ids = undefined
       await this.#failed(real, `the sandbox's group could not be found (${messageOf(error)})`)
-      return
+      return false
     }
     const started = Date.now()
     try {
@@ -806,8 +835,10 @@ export class WindowsProjectAccess {
       // Granted under another real folder before (the folder dsh names now leads elsewhere): that record stays, apart,
       // until the folder is forgotten or Fieldbook uninstalled.
       const earlier = this.#find(real)
-      // Kept, unless a new one is asked for, or the record has none (from before generations); one cut short in giving
-      // a new generation keeps its last whole one (the half-given one's entry goes in the grant below).
+      // A new generation begun and not finished is never given up for the one before it (what was moved out meanwhile
+      // would be writable again): it is begun anew, or nothing is done.
+      if (earlier?.pendingProjectSid !== undefined && !rotate) throw new Error('a new generation of its permissions was begun and not finished: Fieldbook finishes it once no command of the folder runs')
+      // Kept, unless a new one is asked for, or the record has none (from before generations).
       const kept = earlier !== undefined && !rotate && isGeneration(earlier.generation) && projectWriteSid(real, earlier.generation) === earlier.ids.projectSid ? earlier.generation : undefined
       const generation = kept ?? newGeneration()
       // The SID the runner gives the command's token is worked out from the folder dsh lets it write in, which is the
@@ -820,12 +851,15 @@ export class WindowsProjectAccess {
       // taken back, and the folder put back as it was.
       const planned = await plannedGrant(this.#options.backend, real, ids, { earlier, accountSids })
       const rootBefore = earlier?.rootBefore ?? planned.rootBefore
+      // What this start works from, as last recorded: the save at its end checks the record still says so.
+      let basis = earlier
       if (first) {
         const provisional: ProjectRecord =
           earlier === undefined
             ? { folder, real, ids, generation, root: planned.root, label: planned.label, protected: [], grantedAt: now, refreshedAt: 0, rootBefore }
             : { ...earlier, root: [...new Set([...earlier.root, ...planned.root])], label: earlier.label ?? planned.label, pendingGroupSid: ids.groupSid, pendingProjectSid: ids.projectSid === earlier.ids.projectSid ? earlier.pendingProjectSid : ids.projectSid, rootBefore }
         await this.#commit((latest) => withProject(latest, provisional))
+        basis = provisional
       } else if (earlier.rootBefore === undefined && rootBefore !== undefined) {
         await this.#commit((latest) => withProject(latest, { ...earlier, rootBefore }))
       }
@@ -834,12 +868,22 @@ export class WindowsProjectAccess {
       const look = this.#options.scan === undefined && this.#options.linked === undefined ? oneLook(real) : { scan: this.#options.scan, linked: this.#options.linked, relook: this.#options.relook, objects: this.#options.objects }
       const outcome =
         first || earlier === undefined
-          ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, rootBefore, relook: look.relook, objects: look.objects })
+          ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, rootBefore, relook: look.relook, objects: look.objects, recordInner: (inner) => this.#commit((latest) => { const now = latest.projects.find((project) => keyOf(project.real) === keyOf(real)); return now === undefined ? latest : withProject(latest, { ...now, inner }) }) })
           : await refreshProject(this.#options.backend, { ...earlier, rootBefore }, { now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, relook: look.relook })
-      await this.#commit((latest) => withProject(latest, outcome.record))
+      // Never over another generation's record (a second writer's): what it wrote stays, and this start fails.
+      await this.#commit((latest) => {
+        const there = latest.projects.find((project) => keyOf(project.real) === keyOf(real))
+        if (there !== undefined && basis !== undefined && (there.ids.projectSid !== basis.ids.projectSid || there.pendingProjectSid !== basis.pendingProjectSid)) throw new Error(`the record of ${real} was given another generation by another process meanwhile, so this one was not written over it`)
+        return withProject(latest, outcome.record)
+      })
       const way = await this.#grantWay(real, ids.groupSid)
       const renewed = outcome.record.ids.projectSid === ids.projectSid && ids.projectSid !== earlier?.ids.projectSid
-      if (renewed) this.#state(real).rotatedAt = now
+      if (renewed) {
+        const state = this.#state(real)
+        state.rotatedAt = now
+        state.waitingSince = undefined
+        this.#problems.delete(`${keyOf(real)}:old`)
+      }
       const what = earlier === undefined ? 'granted to the sandbox' : renewed ? 'granted under a new generation (no command of it running)' : first ? 'granted again' : 'looked through again'
       for (const note of outcome.notes ?? []) this.#options.log(`windows access: ${real}: ${note}`)
       this.#options.log(`windows access: ${real}: ${what} in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths, ${String(outcome.record.linked?.length ?? 0)} hard-linked files kept from being changed)`)
@@ -857,9 +901,12 @@ export class WindowsProjectAccess {
       // A protected path that could not be denied leaves a way out: no command runs there until it can be. Nor where the
       // folder could not be looked through whole (a .git past what was looked at would have no deny entry).
       const unprotected = outcome.failed.filter((line) => !line.startsWith('could not look in'))
-      await this.#mark(real, unprotected.length === 0 && outcome.record.ids.projectSid === ids.projectSid && outcome.record.pendingProjectSid === undefined ? (after === 'ready' ? { ready: generation } : 'stale') : { failed: windowsAccessMessage('incomplete', { folder: real, detail: (unprotected.length > 0 ? unprotected : outcome.failed).slice(0, 3).join('; ') }) })
+      const whole = unprotected.length === 0 && outcome.record.ids.projectSid === ids.projectSid && outcome.record.pendingProjectSid === undefined
+      await this.#mark(real, whole ? (after === 'ready' ? { ready: generation } : 'stale') : { failed: windowsAccessMessage('incomplete', { folder: real, detail: (unprotected.length > 0 ? unprotected : outcome.failed).slice(0, 3).join('; ') }) })
+      return whole
     } catch (error) {
       await this.#failed(real, messageOf(error))
+      return false
     }
   }
 

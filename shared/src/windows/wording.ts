@@ -16,7 +16,14 @@ export const WINDOWS_ACCESS_CODES = {
   proxyPortTaken: 'windows-proxy-port-taken',
   /** Setup's record of the proxy's port is not there (setup's elevated step not run, or undone). */
   proxyPortUnknown: 'windows-proxy-port-unknown',
+  /** A folder's permissions have waited over an hour to be renewed, for a command of it that is still running. */
+  oldGeneration: 'windows-access-old-generation',
 } as const
+
+/** A finding when a long-running command keeps a folder's permissions from being renewed. */
+export function windowsOldGenerationMessage(folder: string, minutes: number): string {
+  return `A command of the agent's has been running in ${folder} for over ${String(minutes)} minutes (one started in the background, perhaps), so Fieldbook has not renewed that folder's permissions: until it does, the agent's commands there can still write files and folders you moved out of it. Stopping that command lets Fieldbook renew them.`
+}
 
 type Kind = 'failed' | 'incomplete' | 'left'
 

@@ -11,7 +11,7 @@ import {
   LINKED_LABEL, linkedFileAce, lookThrough, MAX_INNER_RECORDS, oneLook, passesIntoProject, relookLinked, restoreInner, settleObjects, plannedGrant, projectPlaces, rewrittenRoot, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
-import type { AclBackend, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
+import type { AclBackend, InnerRecord, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
 import { accessRecordFile, linkedLookups, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { testFolder } from './test-folder.ts'
 
@@ -1088,7 +1088,7 @@ describe('review 4 of generations and rewrites', () => {
     expect(state[plain]?.sddl).toBe('D:AI(A;ID;FA;;;SY)')
     expect(state[linked]?.sddl).toBe('D:P(A;;FA;;;WD)')
     expect(outcome.inner).toEqual([{ path: unpacked, identity: `id:${unpacked}`, before: 'D:AI(A;OICI;FA;;;WD)', written: 'D:AI(A;OICI;FA;;;S-1-5-11)' }])
-    expect(outcome.notes[0]).toMatch(/looked at the owner and permissions of 4 files and folders in \d+ ms \(1 made by commands set to inherit only, 1 of others' rewritten\)/)
+    expect(outcome.notes[0]).toMatch(/looked at the owner and permissions of 4 files and folders in \d+ ms \(1 made by commands set to inherit only, 1 of others' rewritten, 2 written\)/)
     // As written, its inherited entries aside (they come from the folder above, and change with it).
     state[unpacked] = { sddl: 'D:AI(A;OICI;FA;;;S-1-5-11)(A;OICIID;FA;;;SY)', owner: PERSON }
     expect((await restoreInner(backend, real, outcome.inner)).notes).toEqual([])
@@ -1098,6 +1098,53 @@ describe('review 4 of generations and rewrites', () => {
     const over = await settleObjects(backend, real, [unpacked], { accountSids: [ACCOUNT], personSid: PERSON, groupSids: [GROUP], skip: new Set(), earlier: many })
     expect(over.failed[0]).toMatch(/more than 1000 files or folders whose own permissions let others' commands write them/)
     expect(state[unpacked]?.sddl).toBe('D:AI(A;OICI;FA;;;WD)')
+  })
+
+  it("records what it will rewrite of others' things before writing any, writes each only while it is as read, and skips a project nested in this one", async () => {
+    const vendor = `${real}\\vendor`
+    const nested = `${real}\\inner`
+    const nestedFile = `${real}\\inner\\made.txt`
+    const changing = `${real}\\changing`
+    const state: Record<string, { sddl: string; owner: string }> = {
+      [vendor]: { sddl: 'D:AI(A;OICI;FA;;;WD)', owner: PERSON },
+      [changing]: { sddl: 'D:AI(A;OICI;FA;;;WD)', owner: PERSON },
+      [nested]: { sddl: `D:PAI(A;OICI;0x1301bf;;;S-1-4-9-9-2)`, owner: ACCOUNT },
+      [nestedFile]: { sddl: `D:P(A;;FA;;;${ACCOUNT})`, owner: ACCOUNT },
+    }
+    const events: string[] = []
+    const target = (path: string) => ({ read: async () => state[path]?.sddl ?? '', write: async (change: { dacl?: string | undefined }) => { events.push(`write ${path}`); if (change.dacl !== undefined && state[path] !== undefined) state[path] = { ...state[path], sddl: change.dacl } }, owner: async () => state[path]?.owner ?? '', identity: () => `id:${path}`, close: () => undefined })
+    const backend: AclBackend = { read: async (path) => state[path]?.sddl ?? '', write: async () => undefined, open: async (path) => target(path) }
+    let recorded: InnerRecord[] = []
+    const outcome = await settleObjects(backend, real, [vendor, changing, nested, nestedFile], {
+      accountSids: [ACCOUNT], personSid: PERSON, groupSids: [GROUP], skip: new Set(), otherRoots: [real, nested],
+      record: async (inner) => {
+        events.push('record')
+        recorded = inner
+        // The person changes one between the look and the write: it is left as they made it.
+        state[changing] = { sddl: 'D:AI(A;OICI;FA;;;BU)', owner: PERSON }
+      },
+    })
+    expect(events).toEqual(['record', `write ${vendor}`])
+    expect(recorded.map((entry) => entry.path)).toEqual([vendor, changing])
+    expect(state[changing]?.sddl).toBe('D:AI(A;OICI;FA;;;BU)')
+    // The nested project's folder and what is in it: its own project's to look after.
+    expect(state[nested]?.sddl).toBe('D:PAI(A;OICI;0x1301bf;;;S-1-4-9-9-2)')
+    expect(state[nestedFile]?.sddl).toBe(`D:P(A;;FA;;;${ACCOUNT})`)
+    // Forget: the one written is put back; the one recorded and never written is as it was already (not said).
+    state[changing] = { sddl: 'D:AI(A;OICI;FA;;;WD)', owner: PERSON }
+    const back = await restoreInner(backend, real, outcome.inner)
+    expect(back.notes).toEqual([])
+    expect(state[vendor]?.sddl).toBe('D:AI(A;OICI;FA;;;WD)')
+  })
+
+  it("keeps a rewritten folder's record of what Fieldbook wrote through a new group, so that Forget puts it back", async () => {
+    const backend = memoryBackend({ [real]: 'D:AI(A;OICIIOID;GA;;;CO)(A;OICIID;FA;;;SY)' })
+    const first = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: none })
+    const second = await grantProject(backend, { folder: real, real, ids: { ...IDS, groupSid: NEW_GROUP }, earlier: first.record, scan: scanOf([]), linked: none })
+    expect(second.failed).toEqual([])
+    const removal = await removeProjectAccess(backend, second.record, [GROUP, NEW_GROUP])
+    expect(removal.notes).toEqual([])
+    expect(backend.state.get(real)).toBe('D:AI')
   })
 
   it("Forget takes off what a command named of this folder's SIDs (its earlier generations' too), never another project's", async () => {
@@ -1982,7 +2029,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     const look = oneLook(project)
     const granted = await grantProject(backend, { folder: project, real: project, ids, scan: look.scan, linked: look.linked, relook: look.relook, objects: look.objects })
     expect(granted.failed).toEqual([])
-    expect(granted.notes?.join('; ')).toMatch(/looked at the owner and permissions of 51 files and folders in \d+ ms \(0 made by commands set to inherit only, 1 of others' rewritten\)/)
+    expect(granted.notes?.join('; ')).toMatch(/looked at the owner and permissions of 51 files and folders in \d+ ms \(0 made by commands set to inherit only, 1 of others' rewritten, 1 written\)/)
     expect(await backend.read(open)).not.toMatch(/;WD\)/)
     expect(await backend.read(open)).toMatch(/\(A;;FA;;;AU\)/)
     expect(granted.record.inner?.map((entry) => entry.path)).toEqual([open])

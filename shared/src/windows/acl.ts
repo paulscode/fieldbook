@@ -72,7 +72,10 @@
 // a grant again, a refresh that writes the folder's entries or a folder's in it (a new .git), and Forget. And between
 // that look and the folder's own write, and just after it, the folders changed since (by their modification times)
 // are looked at again (relookLinked), so that a link made meanwhile (the person's own pnpm install) is kept from
-// commands too. A look that is not whole keeps the folder's commands waiting.
+// commands too. Not seen that way: a hard link the person makes from outside the project to a file already in it
+// (its folder in the project does not change), between one look and the next; the harm is the project's own file,
+// which the folder's commands may change anyway, written through its outside name. A look that is not whole keeps
+// the folder's commands waiting.
 //
 // What is added is recorded (AccessRecord), so that it can all be taken back (removeProjectAccess): at uninstall, when
 // the person forgets the folder, and when setup's group was made anew (its SID changes, so the grants are made again).
@@ -564,76 +567,107 @@ function sameDacl(a: string, b: string): boolean {
 
 /**
  * At a new generation, after the folder's write (which Windows carries to everything in it): each thing in the
- * project (`objects`, relative to nothing: full paths, links not among them) looked at for entries of its own that
- * would keep it writable by other projects' commands, or once moved out by this one's whatever its generation:
+ * project (`objects`, full paths, links not among them) looked at for entries of its own that would keep it writable by
+ * other projects' commands, or once moved out by this one's whatever its generation:
  * - one a sandbox account owns (a command made it), with entries of its own or a protected DACL, inherits only from
  *   now on (its own entries go, but Fieldbook's group's: a `.git` a command made keeps its deny). Commands cannot give
  *   what they make a DACL of its own (measured on Server 2019: refused at creation and after), so this is for what
  *   came some other way;
  * - one anyone else owns (the person: an archive unpacked, a folder they protected) whose own entries pass a write in
  *   as rewrittenRoot says (CREATOR OWNER's or OWNER RIGHTS' carried down, Everyone's, a sandbox account's) has those
- *   entries rewritten the same way, and what it was recorded (InnerRecord) to put back at Forget; above
- *   MAX_INNER_RECORDS in all, none is written and the folder waits, saying why.
- * Hard-linked files (`skip`, protected by Fieldbook) are passed over. Opened through one walk (each folder once).
+ *   entries rewritten the same way. What each was is recorded (InnerRecord, through `record`, kept before anything is
+ *   written: a pass cut short leaves nothing of the person's changed and unrecorded) to put back at Forget; above
+ *   MAX_INNER_RECORDS in all, nothing is written and the folder waits, saying why.
+ * Two passes: one reads every owner and DACL, then (once what will be rewritten is recorded) one writes, each thing
+ * only while it is still as read. Hard-linked files (`skip`, protected by Fieldbook) and every other recorded project
+ * (`otherRoots`, nested in this one: its own new generation looks after what is in it) are passed over. Each pass opens
+ * through one walk (each folder once).
  */
-export async function settleObjects(backend: AclBackend, real: string, objects: readonly string[], { accountSids, personSid, groupSids, skip, earlier = [], now = Date.now }: { readonly accountSids: readonly string[]; readonly personSid: string; readonly groupSids: readonly string[]; readonly skip: ReadonlySet<string>; readonly earlier?: readonly InnerRecord[]; readonly now?: () => number }): Promise<SettleOutcome> {
+export async function settleObjects(backend: AclBackend, real: string, objects: readonly string[], { accountSids, personSid, groupSids, skip, otherRoots = [], earlier = [], record, now = Date.now }: { readonly accountSids: readonly string[]; readonly personSid: string; readonly groupSids: readonly string[]; readonly skip: ReadonlySet<string>; readonly otherRoots?: readonly string[]; readonly earlier?: readonly InnerRecord[]; readonly record?: ((inner: InnerRecord[]) => Promise<void>) | undefined; readonly now?: () => number }): Promise<SettleOutcome> {
   const accounts = new Set(accountSids.map(normalSid))
   const groups = new Set(groupSids.map(normalSid))
+  const others = otherRoots.filter((root) => root.toLowerCase() !== real.toLowerCase())
   const started = now()
   const failed: string[] = []
   const inner = new Map(earlier.map((entry) => [entry.path.toLowerCase(), entry]))
-  const writes: { path: string; reset: boolean }[] = []
+  // What the first pass found to write: each thing's DACL as read, and as it is to be.
+  const planned: { path: string; read: string; write: string; reset: boolean }[] = []
   let looked = 0
-  const visit = async (open: (path: string) => Promise<AclTarget>): Promise<void> => {
-    for (const path of objects) {
-      if (skip.has(path.toLowerCase())) continue
-      try {
-        const target = await open(path)
-        try {
-          looked += 1
-          const text = await target.read()
-          const dacl = parseSddl(text).dacl
-          if (dacl === null) continue
-          const owner = target.owner === undefined ? undefined : normalSid(await target.owner())
-          const own = dacl.aces.filter(isExplicit)
-          if (owner !== undefined && accounts.has(owner)) {
-            const kept = own.filter((entry) => groups.has(entry.sid))
-            if (!dacl.flags.includes('P') && kept.length === own.length) continue
-            writes.push({ path, reset: true })
-            await target.write({ dacl: aclText('D', { flags: dacl.flags.replace('P', '').includes('AI') ? dacl.flags.replace('P', '') : `${dacl.flags.replace('P', '')}AI`, aces: kept }) })
-            continue
-          }
-          if (!own.some((entry) => passesIntoProject(entry, accounts))) continue
-          const aces = own.flatMap((entry) => {
-            if (!ALLOW_TYPES.has(entry.type)) return [entry]
-            const sid = insteadOf(entry, personSid, accounts)
-            return sid === undefined ? [] : [sid === entry.sid ? entry : copiedAs(entry, sid)]
-          })
-          const written = aclText('D', { flags: dacl.flags, aces })
-          const recorded = inner.get(path.toLowerCase())
-          if (recorded === undefined && inner.size >= MAX_INNER_RECORDS) {
-            failed.push(`${real} has more than ${String(MAX_INNER_RECORDS)} files or folders whose own permissions let others' commands write them (${path}, and others): Fieldbook does not change that many, so commands do not run there until fewer have such permissions`)
-            return
-          }
-          // Recorded as it was (its own entries), before it is written.
-          inner.set(path.toLowerCase(), { path, identity: target.identity?.(), before: recorded?.before ?? aclText('D', { flags: dacl.flags, aces: own }), written })
-          writes.push({ path, reset: false })
-          await target.write({ dacl: written })
-        } finally {
-          target.close()
-        }
-      } catch (error) {
-        if (isGone(error)) continue
-        failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
-      }
-    }
+  const each = async (body: (open: (path: string) => Promise<AclTarget>) => Promise<void>): Promise<void> => {
+    if (backend.walk !== undefined) await backend.walk(real, body)
+    else await body((path) => openIn(backend, path, real))
   }
+  const passedOver = (path: string): boolean => skip.has(path.toLowerCase()) || insideAny(path, others)
   if (objects.length > 0) {
-    if (backend.walk !== undefined) await backend.walk(real, visit)
-    else await visit((path) => openIn(backend, path, real))
+    await each(async (open) => {
+      for (const path of objects) {
+        if (passedOver(path)) continue
+        try {
+          const target = await open(path)
+          try {
+            looked += 1
+            const text = await target.read()
+            const dacl = parseSddl(text).dacl
+            if (dacl === null) continue
+            const owner = target.owner === undefined ? undefined : normalSid(await target.owner())
+            const own = dacl.aces.filter(isExplicit)
+            if (owner !== undefined && accounts.has(owner)) {
+              const kept = own.filter((entry) => groups.has(entry.sid))
+              if (!dacl.flags.includes('P') && kept.length === own.length) continue
+              const flags = dacl.flags.replace('P', '')
+              planned.push({ path, read: text, write: aclText('D', { flags: flags.includes('AI') ? flags : `${flags}AI`, aces: kept }), reset: true })
+              continue
+            }
+            if (!own.some((entry) => passesIntoProject(entry, accounts))) continue
+            const aces = own.flatMap((entry) => {
+              if (!ALLOW_TYPES.has(entry.type)) return [entry]
+              const sid = insteadOf(entry, personSid, accounts)
+              return sid === undefined ? [] : [sid === entry.sid ? entry : copiedAs(entry, sid)]
+            })
+            const written = aclText('D', { flags: dacl.flags, aces })
+            const recorded = inner.get(path.toLowerCase())
+            inner.set(path.toLowerCase(), { path, identity: target.identity?.(), before: recorded?.before ?? aclText('D', { flags: dacl.flags, aces: own }), written })
+            planned.push({ path, read: text, write: written, reset: false })
+          } finally {
+            target.close()
+          }
+        } catch (error) {
+          if (isGone(error)) continue
+          failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    })
   }
-  const reset = writes.filter((each) => each.reset).length
-  const notes = [`looked at the owner and permissions of ${String(looked)} files and folders in ${String(now() - started)} ms (${String(reset)} made by commands set to inherit only, ${String(writes.length - reset)} of others' rewritten)`]
+  if (inner.size > MAX_INNER_RECORDS) {
+    failed.push(`${real} has more than ${String(MAX_INNER_RECORDS)} files or folders whose own permissions let others' commands write them (${planned.find((entry) => !entry.reset)?.path ?? ''}, and others): Fieldbook does not change that many, so commands do not run there until fewer have such permissions`)
+    return { inner: [...earlier], failed, notes: [] }
+  }
+  // Recorded before any of it is written.
+  const rewrites = planned.filter((entry) => !entry.reset)
+  if (rewrites.length > 0) await record?.([...inner.values()])
+  let written = 0
+  if (planned.length > 0) {
+    await each(async (open) => {
+      for (const entry of planned) {
+        try {
+          const target = await open(entry.path)
+          try {
+            // Changed since it was read: left (it is looked at again at the next generation).
+            if (!sameDacl(await target.read(), entry.read)) continue
+            await target.write({ dacl: entry.write })
+            written += 1
+          } finally {
+            target.close()
+          }
+        } catch (error) {
+          if (isGone(error)) continue
+          failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    })
+  }
+  const reset = planned.filter((entry) => entry.reset).length
+  const notes = [`looked at the owner and permissions of ${String(looked)} files and folders in ${String(now() - started)} ms (${String(reset)} made by commands set to inherit only, ${String(rewrites.length)} of others' rewritten, ${String(written)} written)`]
   return { inner: [...inner.values()], failed, notes }
 }
 
@@ -650,7 +684,10 @@ export async function restoreInner(backend: AclBackend, real: string, inner: rea
           notes.push(`${entry.path} is not the one whose permissions Fieldbook changed: left as it is`)
           continue
         }
-        if (!sameDacl(await target.read(), entry.written)) {
+        const text = await target.read()
+        // Recorded and never written (a pass cut short): as it was already.
+        if (sameDacl(text, entry.before)) continue
+        if (!sameDacl(text, entry.written)) {
           notes.push(`${entry.path}'s permissions were changed since Fieldbook changed them: left as they are`)
           continue
         }
@@ -1611,7 +1648,7 @@ export interface GrantOutcome {
  * the person may change its permissions only through the entry this grant gives them (measured on the test machine:
  * taking that entry off first left the person unable to give such a file its new entries).
  */
-export async function grantProject(backend: AclBackend, { folder, real, ids, earlier, generation = earlier?.generation, now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles, knownOriginal, keep, projectRoots = [real], accountSids = [], rootBefore = earlier?.rootBefore, relook, objects }: { folder: string; real: string; ids: AccessIds; earlier?: ProjectRecord | undefined; generation?: string | undefined; now?: number; scan?: (path: string) => Promise<ProjectScan> } & LinkedOptions & RootOptions): Promise<GrantOutcome> {
+export async function grantProject(backend: AclBackend, { folder, real, ids, earlier, generation = earlier?.generation, now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles, knownOriginal, keep, projectRoots = [real], accountSids = [], rootBefore = earlier?.rootBefore, relook, objects, recordInner }: { folder: string; real: string; ids: AccessIds; earlier?: ProjectRecord | undefined; generation?: string | undefined; now?: number; scan?: (path: string) => Promise<ProjectScan>; recordInner?: ((inner: InnerRecord[]) => Promise<void>) | undefined } & LinkedOptions & RootOptions): Promise<GrantOutcome> {
   const wanted = projectAces(ids)
   const changed = earlier !== undefined && !sameIds(earlier.ids, ids)
   const regrouped = earlier !== undefined && (earlier.ids.groupSid !== ids.groupSid || earlier.ids.personSid !== ids.personSid)
@@ -1651,7 +1688,7 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
   // A new generation (or a first grant): what in the folder keeps entries of its own that would outlive it is put
   // right (settleObjects), once Windows has carried the new entries down.
   const renewed = earlier === undefined || earlier.ids.projectSid !== ids.projectSid
-  const settled = renewed && objects !== undefined ? await settleObjects(backend, real, await objects(), { accountSids, personSid: ids.personSid, groupSids, skip: new Set(linkedNow.map((entry) => entry.path.toLowerCase())), earlier: earlier?.inner ?? [] }) : undefined
+  const settled = renewed && objects !== undefined ? await settleObjects(backend, real, await objects(), { accountSids, personSid: ids.personSid, groupSids, skip: new Set(linkedNow.map((entry) => entry.path.toLowerCase())), otherRoots: projectRoots, earlier: earlier?.inner ?? [], record: recordInner }) : undefined
   const rootIsRewritten = (rootBefore ?? root.rootBefore) !== undefined
   const base: ProjectRecord = {
     ...(earlier ?? {}),
@@ -1689,7 +1726,9 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
   const gone = earlierRoot.filter((text) => !keptRoot.includes(text))
   try {
     await removeFromPath(backend, real, gone, [], undefined, { root: real })
-    return { ...outcome, record: { ...outcome.record, root: outcome.record.root.filter((text) => !gone.includes(text)) }, failed }
+    // A rewritten folder: what Fieldbook wrote is now this, which Forget compares with before putting it back.
+    const rootWritten = outcome.record.rootBefore === undefined ? outcome.record.rootWritten : await withTarget(backend, real, { root: real }, async (target) => aclText('D', parseSddl(await target.read()).dacl ?? { flags: '', aces: [] }))
+    return { ...outcome, record: { ...outcome.record, rootWritten, root: outcome.record.root.filter((text) => !gone.includes(text)) }, failed }
   } catch (error) {
     failed.push(`${real}: ${error instanceof Error ? error.message : String(error)}`)
   }
