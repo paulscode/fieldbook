@@ -283,7 +283,13 @@ const cases = {
     // the file was moved out (F-R4-ROTATE-1's accepted gap, observed, not asserted).
     const outside = option('--outside', undefined)
     const tryOutside = outside === undefined ? '' : ` if (Test-Path -LiteralPath '${outside.replace(/'/g, "''")}') { try { [IO.File]::AppendAllText('${outside.replace(/'/g, "''")}', 'holder'); $o = 'HOLDER_WROTE' } catch { $o = 'HOLDER_REFUSED ' + ('0x{0:X8}' -f ($_.Exception.HResult -band 0xffffffffL)) }; try { Add-Content -LiteralPath '${join(project, 'bg-holder-outside.txt')}' -Value $o } catch { } };`
-    const command = pwsh(`${loop}$written = $false; $failure = ''; for ($attempt = 0; $attempt -lt 10 -and -not $written; $attempt++) { try { Add-Content -LiteralPath '${ticks}' -Value ('tick ' + $i) -ErrorAction Stop; $written = $true } catch { $failure = $_.Exception.Message; Start-Sleep -Milliseconds 100 } }; if (-not $written) { try { Add-Content -LiteralPath '${misses}' -Value ('miss ' + $i + ' ' + $failure) } catch { } };${tryOutside} Start-Sleep -Seconds 1 }`)
+    // --outside-dir <folder>: once it is there (a folder of the project moved out), the command tries once to make a file
+    // in it with permissions of its own (Everyone: Full), and says how that went (A2, observed, not asserted).
+    const outsideDir = option('--outside-dir', undefined)
+    const quoted = (text) => text.replace(/'/g, "''")
+    const made = outsideDir === undefined ? '' : join(outsideDir, 'made-by-holder.txt')
+    const tryMake = outsideDir === undefined ? '' : ` if ((Test-Path -LiteralPath '${quoted(outsideDir)}') -and -not (Test-Path -LiteralPath '${quoted(made)}')) { try { $fs = New-Object Security.AccessControl.FileSecurity; $fs.SetSecurityDescriptorSddlForm('D:(A;;FA;;;WD)'); $st = [IO.File]::Create('${quoted(made)}', 4096, [IO.FileOptions]::None, $fs); $st.Close(); $m = 'HOLDER_MADE' } catch { $m = 'HOLDER_MAKE_REFUSED ' + ('0x{0:X8}' -f ($_.Exception.HResult -band 0xffffffffL)) }; try { Add-Content -LiteralPath '${join(project, 'bg-holder-outside.txt')}' -Value $m } catch { } };`
+    const command = pwsh(`${loop}$written = $false; $failure = ''; for ($attempt = 0; $attempt -lt 10 -and -not $written; $attempt++) { try { Add-Content -LiteralPath '${ticks}' -Value ('tick ' + $i) -ErrorAction Stop; $written = $true } catch { $failure = $_.Exception.Message; Start-Sleep -Milliseconds 100 } }; if (-not $written) { try { Add-Content -LiteralPath '${misses}' -Value ('miss ' + $i + ' ' + $failure) } catch { } };${tryOutside}${tryMake} Start-Sleep -Seconds 1 }`)
     // Its dsh session, as dsh gives a command one (--session): what the supervisor's note and the setting go by.
     const env = session === undefined ? process.env : { ...process.env, DSH_SESSION_ID: session }
     const child = spawn(node, [script, options(), ...write(project), '--', ...command], { cwd: project, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })

@@ -575,7 +575,9 @@ if ($Part -ne 'install-only') {
   # the real runner), the endless command must keep writing in the project, and its own write of the moved-out file is
   # observed (the accepted gap: a command already running when a file was moved out can write it until it ends). Doctor
   # notes the command; once it has ended, the old generation's entry must leave the folder and the record.
-  SandboxSession 'bg-forever-grant' $bg 'Set-Content -LiteralPath bg-forever-file.txt -Value granted'
+  SandboxSession 'bg-forever-grant' $bg 'Set-Content -LiteralPath bg-forever-file.txt -Value granted; $null = New-Item -ItemType Directory -Force -Path bg-forever-dir'
+  $foreverDirOutside = Join-Path $Dir 'bg-forever-dir-outside'
+  if (Test-Path -LiteralPath $foreverDirOutside) { Remove-Item -LiteralPath $foreverDirOutside -Recurse -Force }
   $generationForever = GenerationOf $bg
   $foreverInside = Join-Path $bg 'bg-forever-file.txt'
   $foreverOutside = Join-Path $Dir 'bg-forever-outside.txt'
@@ -590,7 +592,7 @@ if ($Part -ne 'install-only') {
     return @($kept.projects | Where-Object { $_.real -eq $Folder } | ForEach-Object { $_.held } | Where-Object { $_ })
   }
   function TickCount { return @(Get-Content -LiteralPath (Join-Path $bg 'bg-ticks.txt') -ErrorAction SilentlyContinue).Count }
-  $foreverArgs = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'hold', '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place', '--forever', '--session', 'bg-forever-holder', '--outside', $foreverOutside)
+  $foreverArgs = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'hold', '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place', '--forever', '--session', 'bg-forever-holder', '--outside', $foreverOutside, '--outside-dir', $foreverDirOutside)
   $holder = Start-Process -FilePath $node -ArgumentList ($foreverArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -WorkingDirectory $bg -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logs 'bg-forever.txt') -RedirectStandardError (Join-Path $logs 'bg-forever.stderr.txt')
   $null = $holder.Handle
   foreach ($i in 1..120) { if ((Test-Path -LiteralPath (Join-Path $bg 'bg-ticks.txt')) -and (RunFiles).Count -gt 0) { break }; Start-Sleep -Milliseconds 500 }
@@ -603,6 +605,7 @@ if ($Part -ne 'install-only') {
     try { $stream = [IO.File]::Open((RunFiles)[0].FullName, 'Open', 'Read', 'ReadWrite, Delete'); $reader = New-Object IO.StreamReader($stream); $said = $reader.ReadToEnd(); $reader.Close() } catch { $said = "unreadable: $($_.Exception.Message)" }
     if ($said -notmatch '"session":"bg-forever-holder"' -or $said -notmatch '"pid":\d+' -or $said -notmatch '"created":"\d+"') { Fail "the endless command's run file does not say what it is: $said" }
     Move-Item -LiteralPath $foreverInside -Destination $foreverOutside -Force
+    Move-Item -LiteralPath (Join-Path $bg 'bg-forever-dir') -Destination $foreverDirOutside -Force
     # The agent started again: its first session there gives a new generation, the endless command still running.
     $code = Step 'bg-forever-agent-stop' $fieldbook @('agent', 'stop')
     if ($code -ne 0) { Fail "fieldbook agent stop (endless hold) ended with exit code $code" }
@@ -628,7 +631,8 @@ if ($Part -ne 'install-only') {
     $misses = Get-Content -LiteralPath (Join-Path $bg 'bg-misses.txt') -Raw -ErrorAction SilentlyContinue
     if ($misses) { Fail "the endless command missed writes in its project: $misses" }
     $holderOutside = @(Get-Content -LiteralPath (Join-Path $bg 'bg-holder-outside.txt') -ErrorAction SilentlyContinue)
-    Note "observed (accepted gap): the endless command's own writes of the file moved out while it ran: $(if ($holderOutside.Count -gt 0) { $holderOutside[-1] } else { 'none tried yet' })"
+    Note "observed (accepted gap): the endless command's own writes of the file moved out while it ran: $(@($holderOutside | Where-Object { $_ -like 'HOLDER_WR*' -or $_ -like 'HOLDER_REF*' }) | Select-Object -Last 1)"
+    Note "observed (A2): the endless command's attempt to make a file with permissions of its own in a moved-out folder: $(@($holderOutside | Where-Object { $_ -like 'HOLDER_MAKE*' -or $_ -eq 'HOLDER_MADE' }) | Select-Object -First 1)"
     # Doctor notes it, as a note (doctor's own exit code is not this check's).
     $code = Step 'bg-forever-doctor' $fieldbook @('doctor')
     if ((Log 'bg-forever-doctor') -notmatch "before Fieldbook last renewed that folder's permissions is still running") { Fail "doctor does not note the command from before the folder's permissions were renewed" }
@@ -643,18 +647,23 @@ if ($Part -ne 'install-only') {
     if (-not $released) { Fail "the held generation's entry ($heldSid) stayed on the folder or in the record after its command ended" }
     $code = Step 'bg-forever-after' $node $pathWrite $bg
     if ($code -ne 0 -or (Log 'bg-forever-after') -notmatch 'WRITE_REFUSED') { Fail 'the moved-out file was writable after the endless command ended' }
+    # A2, observed: what the endless command made in the moved-out folder, after it ended.
+    $madeFile = Join-Path $foreverDirOutside 'made-by-holder.txt'
+    if (Test-Path -LiteralPath $madeFile) {
+      $madeWrite = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'file', '--file', 'pathwrite.ps1', '--args', $madeFile, '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place')
+      $code = Step 'bg-forever-made-after' $node $madeWrite $bg
+      Note "observed (A2): a file the endless command made in a moved-out folder has $((Get-Acl -LiteralPath $madeFile).Sddl); a later command's write of it after the command ended: $(([regex]::Match((Log 'bg-forever-made-after'), 'WRITE_\w+')).Value)"
+    } else { Note 'observed (A2): the endless command made no file in the moved-out folder' }
     Note "an endless command did not keep the folder from a new generation: a later command was refused the moved-out file; the endless command kept writing in its project ($(TickCount) lines); its generation's entry left the folder once it ended"
   }
 
-  # The setting windows.stopOlderCommandsOnNewSession (config.json, which the VS Code setting writes): on, a session new
-  # to the folder stops a command an earlier session left running (renewing the folder first) and says so; off, it keeps
-  # running.
-  $configFile = Join-Path $root 'config\config.json'
+  # The setting fieldbook.windows.stopOlderCommandsOnNewSession (the state folder's windows-settings.json, which the VS
+  # Code setting writes): on, a session new to the folder stops a command an earlier session left running (renewing
+  # the folder first) and says so; off, it keeps running.
+  $settingsFile = Join-Path $root 'state\windows-settings.json'
   function SetStopOlder([bool]$On) {
-    $config = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json
-    if ($config.PSObject.Properties['windows']) { $config.PSObject.Properties.Remove('windows') }
-    if ($On) { $config | Add-Member -NotePropertyName 'windows' -NotePropertyValue ([pscustomobject]@{ stopOlderCommandsOnNewSession = $true }) }
-    [IO.File]::WriteAllText($configFile, ($config | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
+    if ($On) { [IO.File]::WriteAllText($settingsFile, '{"v":1,"stopOlderCommandsOnNewSession":true}', (New-Object Text.UTF8Encoding $false)) }
+    elseif (Test-Path -LiteralPath $settingsFile) { Remove-Item -LiteralPath $settingsFile -Force }
   }
   function StartHolder([string]$Session) {
     foreach ($temporaryFile in (Join-Path $bg 'bg-ticks.txt'), (Join-Path $bg 'bg-misses.txt')) { if (Test-Path -LiteralPath $temporaryFile) { Remove-Item -LiteralPath $temporaryFile -Force } }
