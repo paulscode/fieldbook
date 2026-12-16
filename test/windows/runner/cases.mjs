@@ -48,6 +48,8 @@ const write = (...roots) => [...FIXED, '--tmpfs', '/tmp', ...[...roots, ...(extr
 // The markers' folder the runner is given: the one named, or one of this run's own (--access-ready).
 let accessDir = option('--access', undefined)
 let markerFile = ''
+/** What this wrote to the marker (--access-ready): restoreMarker puts back what was there only while it still says it. */
+let markerWritten
 let markerBefore
 let forgedRunFile
 let accessLockFile
@@ -67,7 +69,8 @@ if (accessReady !== undefined) {
   mkdirSync(accessDir, { recursive: true })
   markerFile = join(accessDir, runnerModule.projectWriteSid(project))
   markerBefore = existsSync(markerFile) ? readFileSync(markerFile, 'utf8') : undefined
-  writeFileSync(markerFile, `ready ${granted.generation}\n`)
+  markerWritten = `ready ${granted.generation}\n`
+  writeFileSync(markerFile, markerWritten)
 }
 const attackState = option('--attack-state', undefined)
 if (attackState !== undefined) {
@@ -81,10 +84,17 @@ if (attackState !== undefined) {
   accessLockExisted = existsSync(accessLockFile)
 }
 
+// Once, and only while the marker still says what this wrote: the supervisor may have written the folder's marker since
+// (a session's start, as when the setting stopped this command and its new session made the folder ready), and that
+// must not be put back to what it said before (the new session's command would wait on it until it gave up).
 function restoreMarker() {
   if (markerFile === '') return
-  if (markerBefore === undefined) rmSync(markerFile, { force: true })
-  else writeFileSync(markerFile, markerBefore)
+  const file = markerFile
+  markerFile = ''
+  const now = existsSync(file) ? readFileSync(file, 'utf8') : undefined
+  if (now !== markerWritten) return
+  if (markerBefore === undefined) rmSync(file, { force: true })
+  else writeFileSync(file, markerBefore)
 }
 
 function options(extra = {}) {
