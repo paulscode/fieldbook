@@ -17,7 +17,8 @@
 //   since carries. Where a command of the old generation still runs, its SID's entry is kept on the folder (held:
 //   ProjectRecord.held, recorded before that write) so that the command keeps working there, and taken off once no
 //   command of it runs (refreshProject's `release`, which looks for hard links first as any write that carries entries
-//   down); what was moved out stays writable by that command alone until then. At a new generation, each thing in the folder is
+//   down); until then what was moved out stays writable through that command (by it, and by later commands that change
+//   what it runs or reloads: project-access.ts says so in full). At a new generation, each thing in the folder is
 //   looked at too (settleObjects): what a command made that has entries of its own inherits only, and what another
 //   owner's own entries would pass a write in (as below) is rewritten as the folder is, and put back at Forget;
 // - READ_CONTROL alone for OWNER RIGHTS (S-1-3-4): what a sandbox account makes there belongs to it, and an owner may
@@ -1137,6 +1138,11 @@ export interface ProjectRecord {
   readonly held?: readonly HeldGeneration[] | undefined
   /** What in the folder Fieldbook rewrote as it does the folder (settleObjects), to put back at Forget. */
   readonly inner?: readonly InnerRecord[] | undefined
+  /**
+   * At its last new generation, more than MAX_INNER_RECORDS of others' things in it had entries of their own that pass
+   * a write in, and were left as they were (tooManyInnerMessage): doctor says so from here.
+   */
+  readonly tooManyInner?: true | undefined
   /** When it was granted, and last refreshed (ms). */
   readonly grantedAt: number
   readonly refreshedAt: number
@@ -1755,6 +1761,7 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
     earlierSids: earlier === undefined || earlier.ids.projectSid === ids.projectSid ? earlier?.earlierSids : unique([...(earlier.earlierSids ?? []), earlier.ids.projectSid, ...(earlier.pendingProjectSid === undefined || earlier.pendingProjectSid === ids.projectSid ? [] : [earlier.pendingProjectSid])]).slice(-EARLIER_SIDS_KEPT),
     held: holding.length === 0 ? undefined : holding,
     inner: settled?.inner ?? earlier?.inner,
+    tooManyInner: settled === undefined ? earlier?.tooManyInner : settled.failed.some(isTooManyInner) ? true : undefined,
     root: unique([...keptRoot, ...heldRoot, ...root.added, ...(regrouped ? earlierRoot.filter((text) => !keptRoot.includes(text) && !isHeld(text)) : [])]),
     label,
     protected: regrouped ? [] : (earlier?.protected ?? []),

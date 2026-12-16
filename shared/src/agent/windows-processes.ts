@@ -38,7 +38,6 @@ export interface WindowsProcessCalls {
 
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 const PROCESS_TERMINATE = 0x1
-const SYNCHRONIZE = 0x100000
 const ERROR_INVALID_PARAMETER = 87
 /** The exit code a stopped command's runner ends with (the runner's own for a failure: 127 is the command's). */
 const STOPPED_EXIT_CODE = 1
@@ -76,7 +75,6 @@ export function windowsProcessCalls(koffi: Koffi): WindowsProcessCalls {
   const CloseHandle = fn(kernel32, 'CloseHandle', 'int', [P])
   const GetProcessTimes = fn(kernel32, 'GetProcessTimes', 'int', [P, P, P, P, P])
   const TerminateProcess = fn(kernel32, 'TerminateProcess', 'int', [P, U])
-  const WaitForSingleObject = fn(kernel32, 'WaitForSingleObject', U, [P, U])
   const GetLastError = fn(kernel32, 'GetLastError', U, [])
   const NtQueryInformationProcess = fn(ntdll, 'NtQueryInformationProcess', U, [P, U, P, U, P])
   const NtQuerySystemInformation = fn(ntdll, 'NtQuerySystemInformation', U, [U, P, U, P])
@@ -106,13 +104,12 @@ export function windowsProcessCalls(koffi: Koffi): WindowsProcessCalls {
   return {
     terminate(pid, startTime) {
       if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffffffff || !/^\d+$/.test(startTime)) return 'refused'
-      const handle: unknown = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid)
+      const handle: unknown = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
       if (handle === null || handle === undefined) return (GetLastError() as number) === ERROR_INVALID_PARAMETER ? 'gone' : 'refused'
       try {
         if (createdOf(handle) !== startTime) return 'gone'
-        if ((TerminateProcess(handle, STOPPED_EXIT_CODE) as number) === 0) return 'refused'
-        WaitForSingleObject(handle, 5000)
-        return 'stopped'
+        // Never waited for here (the supervisor's one thread): the caller sees it go by its run file.
+        return (TerminateProcess(handle, STOPPED_EXIT_CODE) as number) === 0 ? 'refused' : 'stopped'
       } finally {
         CloseHandle(handle)
       }

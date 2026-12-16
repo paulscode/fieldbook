@@ -32,7 +32,8 @@ interface Named {
 /** A command's words, on one line and cut short (the panel shows hidden characters by name itself). */
 export function commandLabel(command: string | undefined, length = 80): string {
   if (command === undefined) return 'a command'
-  const line = command.replace(/[\r\n\t]+/g, ' ').trim()
+  // Every run of white space one space: nothing can hide past the label's end on another line, or far to the right.
+  const line = command.replace(/\s+/g, ' ').trim()
   return line.length > length ? `${line.slice(0, length - 1)}…` : line
 }
 
@@ -45,11 +46,13 @@ function named(commands: readonly Named[]): string {
 /**
  * The note while commands of an earlier generation of a folder's permissions still run (project-access.ts holds their
  * generation's entries on the folder for them): in the panel (with Stop) and in doctor (`doctor`: with how to stop
- * them from outside the panel too).
+ * them from outside the panel too). Such a command can write what was moved out of the folder (whenever it was moved,
+ * since its generation began), and so can any later command through it: one that changes what it runs or reloads.
  */
-export function windowsOlderCommandsMessage(folder: string, commands: readonly Named[], { doctor = false }: { readonly doctor?: boolean } = {}): string {
+export function windowsOlderCommandsMessage(folder: string, commands: readonly Named[], { doctor = false, generations }: { readonly doctor?: boolean; readonly generations?: number | undefined } = {}): string {
   const one = commands.length === 1
-  const head = `${one ? 'A command' : `${String(commands.length)} commands`} the agent started in ${folder} before Fieldbook last renewed that folder's permissions ${one ? 'is' : 'are'} still running (${named(commands)}). Until ${one ? 'it ends, it' : 'they end, they'} can still write files and folders you moved out of the folder after ${one ? 'it' : 'they'} started; commands started since cannot.`
+  const held = generations !== undefined && generations > 1 ? ` Fieldbook keeps ${String(generations)} earlier generations of the folder's permissions on it for them.` : ''
+  const head = `${one ? 'A command' : `${String(commands.length)} commands`} the agent started in ${folder} before Fieldbook last renewed that folder's permissions ${one ? 'is' : 'are'} still running (${named(commands)}). Until ${one ? 'it ends' : 'they end'}, files and folders moved out of the folder can still be written through ${one ? 'it' : 'them'}: by ${one ? 'it' : 'them'}, and by later commands that change what ${one ? 'it runs or reloads' : 'they run or reload'} (as a dev server or a watcher reloads what is in the project). Stopping ${one ? 'it' : 'them'} ends that.${held}`
   if (!doctor) return head
   const pids = commands.flatMap((each) => (each.pid === undefined ? [] : [String(each.pid)]))
   return `${head} To stop ${one ? 'it' : 'them'}: Stop in Fieldbook's panel, in a VS Code window of that folder${pids.length === 0 ? '' : `, or end process ${pids.slice(0, 5).join(', ')} (Fieldbook's runner for ${one ? 'it' : 'them'}) in Task Manager`}.`
@@ -58,7 +61,7 @@ export function windowsOlderCommandsMessage(folder: string, commands: readonly N
 /** What the panel says once the setting stopped a folder's commands of earlier generations as a new session began. */
 export function windowsStoppedCommandsMessage(folder: string, commands: readonly Named[]): string {
   const one = commands.length === 1
-  return `Stopped ${one ? '1 background command' : `${String(commands.length)} background commands`} from an earlier session in ${folder} (${named(commands)}): ${one ? 'it' : 'they'} could still write files you moved out of the folder. (The setting fieldbook.windows.stopOlderCommandsOnNewSession is on.)`
+  return `Stopped ${one ? '1 background command' : `${String(commands.length)} background commands`} from an earlier session in ${folder} (${named(commands)}): files moved out of the folder could still be written through ${one ? 'it' : 'them'}. (The setting fieldbook.windows.stopOlderCommandsOnNewSession is on.)`
 }
 
 type Kind = 'failed' | 'incomplete' | 'left'

@@ -6,6 +6,10 @@
 // (config.json, which the VS Code setting fieldbook.windows.stopOlderCommandsOnNewSession writes), a new session in the
 // folder stops them, and the panel says what it stopped.
 //
+// The setting is kept in a small file of its own in the state folder (WINDOWS_SETTINGS_NAME), written by the extension
+// and read by the supervisor as each session starts: not in config.json, which an agent from before it would refuse
+// whole (an unknown key) when the extension is updated before `fieldbook setup` is run again.
+//
 // The supervisor keeps both (WindowsCommandNotes); a window follows them with a long poll on the control socket, as it
 // follows the planted-`.git` notices (nested-git-client.ts):
 //
@@ -13,11 +17,48 @@
 //   windows-commands-stop    {folder}                     -> {stopped, failed}
 //   windows-commands-dismiss {noticeId}                   -> {outcome: dismissed | gone}
 import { randomUUID } from 'node:crypto'
-import { win32 } from 'node:path'
+import { readFile, rm } from 'node:fs/promises'
+import { join, win32 } from 'node:path'
+import { writeFileAtomic } from '../atomic.ts'
 import { askControl, ControlRefusal } from '../agent/control.ts'
 import type { ControlAnswer, ControlHandler } from '../agent/control.ts'
 import { locateAgent } from '../agent/where.ts'
 import type { FieldbookPaths } from '../paths.ts'
+
+/** The file, in the state folder, of Windows' settings that the extension writes and the supervisor reads. */
+export const WINDOWS_SETTINGS_NAME = 'windows-settings.json'
+
+/** Whether a new session in a folder stops its commands from before its permissions were last renewed (off: false). */
+export async function readStopOlderSetting(stateDir: string): Promise<boolean> {
+  try {
+    const value = JSON.parse(await readFile(join(stateDir, WINDOWS_SETTINGS_NAME), 'utf8')) as Record<string, unknown>
+    return value['v'] === 1 && value['stopOlderCommandsOnNewSession'] === true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Write the setting (the VS Code setting fieldbook.windows.stopOlderCommandsOnNewSession, which wins): its own key
+ * alone changes, others in the file are kept; with none left, the file goes.
+ */
+export async function writeStopOlderSetting(stateDir: string, on: boolean): Promise<void> {
+  const file = join(stateDir, WINDOWS_SETTINGS_NAME)
+  let value: Record<string, unknown> = {}
+  try {
+    const read = JSON.parse(await readFile(file, 'utf8')) as unknown
+    if (typeof read === 'object' && read !== null && !Array.isArray(read)) value = read as Record<string, unknown>
+  } catch {
+    // None yet, or not to be read: written anew.
+  }
+  const { v: _v, stopOlderCommandsOnNewSession: _was, ...others } = value
+  const next = on ? { ...others, stopOlderCommandsOnNewSession: true } : others
+  if (Object.keys(next).length === 0) {
+    await rm(file, { force: true })
+    return
+  }
+  await writeFileAtomic(file, `${JSON.stringify({ v: 1, ...next }, null, 1)}\n`, { mode: 0o600, dirMode: 0o700 })
+}
 
 /** How long each long poll waits for a change. */
 export const WINDOWS_COMMANDS_WAIT_MS = 25_000
@@ -46,6 +87,8 @@ export interface OlderCommand {
 export interface OlderCommandsNote {
   readonly folder: string
   readonly commands: readonly OlderCommand[]
+  /** How many earlier generations the folder holds for them (their entries on the folder). */
+  readonly generations?: number | undefined
 }
 
 /** What the setting stopped when a new session began in a folder. */
@@ -81,10 +124,10 @@ export class WindowsCommandNotes {
   }
 
   /** A folder's commands of earlier generations now (none: the note goes). */
-  setOlder(folder: string, commands: readonly OlderCommand[]): void {
+  setOlder(folder: string, commands: readonly OlderCommand[], generations?: number): void {
     const key = folderKey(folder)
     const others = this.#older.filter((note) => folderKey(note.folder) !== key)
-    const next = commands.length === 0 ? others : [...others, { folder, commands: [...commands] }]
+    const next = commands.length === 0 ? others : [...others, { folder, commands: [...commands], ...(generations === undefined || generations === 0 ? {} : { generations }) }]
     if (JSON.stringify(next) === JSON.stringify(this.#older)) return
     this.#older = next
     this.#changed()
@@ -136,7 +179,7 @@ export class WindowsCommandNotes {
    * The control socket's requests. `stop` ends a folder's commands of earlier generations (WindowsProjectAccess's
    * stopOlder); `undefined` where there is no Windows sandbox, or its record is not read yet.
    */
-  handlers(stop: () => ((folder: string) => Promise<StopOutcome>) | undefined): Record<string, ControlHandler> {
+  handlers(stop: () => ((folder: string, ids?: readonly string[]) => Promise<StopOutcome>) | undefined): Record<string, ControlHandler> {
     return {
       'windows-commands': async (request): Promise<ControlAnswer> => {
         const after = request['after']
@@ -148,12 +191,17 @@ export class WindowsCommandNotes {
       },
       'windows-commands-stop': async (request): Promise<ControlAnswer> => {
         const folder = request['folder']
-        if (typeof folder !== 'string' || folder.length === 0 || folder.length > 32_767 || !/^[A-Za-z]:\\/.test(folder) || !win32.isAbsolute(folder) || folder.includes('\0')) {
-          throw new ControlRefusal('bad-request', 'The folder is named by its full path, on a drive.')
+        // Any full path the supervisor names a project by: on a drive, a share (\\server\share), or \\?\.
+        if (typeof folder !== 'string' || folder.length === 0 || folder.length > 32_767 || !/^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(folder) || folder.includes('\0')) {
+          throw new ControlRefusal('bad-request', 'The folder is named by its full path.')
+        }
+        const ids = request['ids']
+        if (ids !== undefined && (!Array.isArray(ids) || ids.length > 1000 || !ids.every((id) => typeof id === 'string' && id.length > 0 && id.length <= 300))) {
+          throw new ControlRefusal('bad-request', 'The commands to stop are named by the ids the note gave.')
         }
         const stopping = stop()
         if (stopping === undefined) return { stopped: [], failed: [] }
-        const outcome = await stopping(folder)
+        const outcome = await stopping(folder, ids as string[] | undefined)
         return { stopped: outcome.stopped, failed: outcome.failed.slice(0, 20) }
       },
       'windows-commands-dismiss': (request): ControlAnswer => {
@@ -216,7 +264,8 @@ export async function windowsCommandNotes(paths: FieldbookPaths, after: { readon
     ? answer['older'].flatMap((note: unknown) => {
         const v = (typeof note === 'object' && note !== null ? note : {}) as Record<string, unknown>
         const commands = parseCommands(v['commands'])
-        return typeof v['folder'] === 'string' && v['folder'] !== '' && commands.length > 0 ? [{ folder: v['folder'], commands }] : []
+        const generations = typeof v['generations'] === 'number' && Number.isSafeInteger(v['generations']) && v['generations'] > 0 ? v['generations'] : undefined
+        return typeof v['folder'] === 'string' && v['folder'] !== '' && commands.length > 0 ? [{ folder: v['folder'], commands, ...(generations === undefined ? {} : { generations }) }] : []
       })
     : []
   const stopped = Array.isArray(answer['stopped'])
@@ -230,12 +279,12 @@ export async function windowsCommandNotes(paths: FieldbookPaths, after: { readon
 }
 
 /**
- * Stop a folder's commands of earlier generations (the panel's Stop).
+ * Stop a folder's commands of earlier generations (the panel's Stop): those `ids` name (the note's), or all.
  * @throws AgentUnreachableError when the supervisor cannot be asked.
  */
-export async function stopOlderWindowsCommands(paths: FieldbookPaths, folder: string): Promise<StopOutcome> {
+export async function stopOlderWindowsCommands(paths: FieldbookPaths, folder: string, ids?: readonly string[]): Promise<StopOutcome> {
   const files = await locateAgent(paths)
-  const answer = await askControl(files.socket, { type: 'windows-commands-stop', folder }, { timeoutMs: 60_000 })
+  const answer = await askControl(files.socket, { type: 'windows-commands-stop', folder, ...(ids === undefined ? {} : { ids }) }, { timeoutMs: 60_000 })
   if (answer['ok'] !== true) {
     const refusal = answer['error'] as { message?: unknown } | undefined
     throw new Error(typeof refusal?.message === 'string' ? refusal.message : 'The agent refused.')
