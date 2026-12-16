@@ -525,7 +525,7 @@
           "type": "boolean",
           "default": false,
           "scope": "machine",
-          "markdownDescription": "Windows only (no effect on Linux or macOS). When a new session starts in a folder, stop the agent's commands there that started before the folder's permissions were last renewed (a dev server or watcher left running by an earlier session): such a command can still write files you moved out of the folder. Commands of a session whose turn is running are never stopped. Off: they keep running, and the panel notes them, with Stop. Fieldbook writes this choice to its own configuration (`config.json`), where the agent reads it."
+          "markdownDescription": "Windows only (no effect on Linux or macOS). When a new session starts in a folder, stop the agent's commands there that started before the folder's permissions were last renewed (a dev server or watcher left running by an earlier session): files moved out of the folder can still be written through such a command, by it and by later commands that change what it runs or reloads. Commands of a session whose turn is running are never stopped, nor those whose session the agent did not name. Off: they keep running, and the panel notes them, with Stop. Fieldbook writes this choice to `windows-settings.json` in its state folder, where the agent reads it; this setting wins over an edit there."
         }
       }
     }

@@ -507,8 +507,8 @@ export class GatewayBackend implements AgentBackend {
 
   onWindowsCommands(listener: (state: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] }) => void): Disposable {
     this.#windowsCommandsListeners.add(listener)
-    // Followed from the first listener on (an agent with no Windows sandbox has none to say), as the `.git` notices.
-    this.#stopWindowsCommands ??= watchWindowsCommandNotes(this.#options.paths, {
+    // Followed from the first listener on, on Windows only (elsewhere there is nothing to say), as the `.git` notices.
+    if (process.platform === 'win32') this.#stopWindowsCommands ??= watchWindowsCommandNotes(this.#options.paths, {
       onChange: (state) => {
         this.#windowsCommands = state
         for (const each of [...this.#windowsCommandsListeners]) each(state)
@@ -527,8 +527,8 @@ export class GatewayBackend implements AgentBackend {
     }
   }
 
-  stopOlderCommands(folder: string): Promise<StopOutcome> {
-    return stopOlderWindowsCommands(this.#options.paths, folder)
+  stopOlderCommands(folder: string, ids?: readonly string[]): Promise<StopOutcome> {
+    return stopOlderWindowsCommands(this.#options.paths, folder, ids)
   }
 
   async dismissWindowsCommands(id: string): Promise<void> {

@@ -246,8 +246,8 @@ export interface AgentBackend {
    * those the setting stopped: all of them, each time they change.
    */
   onWindowsCommands(listener: (state: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] }) => void): Disposable
-  /** Windows: stop a folder's commands from before its permissions were last renewed. */
-  stopOlderCommands(folder: string): Promise<StopOutcome>
+  /** Windows: stop a folder's commands from before its permissions were last renewed: those `ids` name (the note's). */
+  stopOlderCommands(folder: string, ids?: readonly string[]): Promise<StopOutcome>
   /** Windows: the person has read what the setting stopped: it goes, in every window. */
   dismissWindowsCommands(id: string): Promise<void>
   /** Close this window's connection; the agent keeps running. */

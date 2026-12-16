@@ -2823,12 +2823,14 @@ describe("Windows: the agent's commands from before a folder's permissions were 
     const shown = h.state.notices.filter((each) => each.id.startsWith('older-commands:'))
     expect(shown).toHaveLength(1)
     expect(shown[0]?.tone).toBe('info')
-    expect(shown[0]?.text).toBe("A command the agent started in /home/you/project before Fieldbook last renewed that folder's permissions is still running (`npm run dev`). Until it ends, it can still write files and folders you moved out of the folder after it started; commands started since cannot.")
+    expect(shown[0]?.text).toBe("A command the agent started in /home/you/project before Fieldbook last renewed that folder's permissions is still running (`npm run dev`). Until it ends, files and folders moved out of the folder can still be written through it: by it, and by later commands that change what it runs or reloads (as a dev server or a watcher reloads what is in the project). Stopping it ends that.")
     expect(shown[0]?.actions).toEqual([{ id: 'stopOlderCommands', label: 'Stop it', target: '/home/you/project' }])
     expect(parseHostMessage(JSON.parse(JSON.stringify({ type: 'state', seq: 1, state: h.state })))).toBeDefined()
     // Stop: asked of the agent for that folder; the note goes once they have ended.
     await h.handle({ type: 'action', action: 'stopOlderCommands', target: '/home/you/project' })
     expect(backend.olderStopped).toEqual(['/home/you/project'])
+    // Only the commands the note showed (L1: one started since is not stopped unseen).
+    expect(backend.olderStoppedIds).toEqual([['run-1']])
     expect(h.state.notices.some((each) => each.id.startsWith('older-commands:'))).toBe(false)
     // One that could not be stopped: said.
     backend.stopAnswer = { stopped: [], failed: ['npm run dev: it could not be ended'] }
@@ -2844,14 +2846,14 @@ describe("Windows: the agent's commands from before a folder's permissions were 
     backend.setWindowsCommands({ older: [], stopped: [{ id: 'x1', folder: '/home/you/project', at: '2026-12-16T00:00:00.000Z', commands: [{ id: 'run-1', command: 'npm run dev' }] }] })
     const shown = h.state.notices.find((each) => each.id === 'stopped-commands:x1')
     expect(shown?.tone).toBe('info')
-    expect(shown?.text).toMatch(/^Stopped 1 background command from an earlier session in \/home\/you\/project \(`npm run dev`\): it could still write files you moved out of the folder\./)
+    expect(shown?.text).toMatch(/^Stopped 1 background command from an earlier session in \/home\/you\/project \(`npm run dev`\): files moved out of the folder could still be written through it\./)
     await h.handle({ type: 'action', action: 'dismissStoppedCommands', target: 'x1' })
     expect(backend.windowsCommandsDismissed).toEqual(['x1'])
     expect(h.state.notices.some((each) => each.id === 'stopped-commands:x1')).toBe(false)
     await h.dispose()
   })
 
-  it("writes the setting to the agent's configuration on Windows only, where it says otherwise", async () => {
+  it("writes the setting where the agent reads it, on Windows only, where it says otherwise, when it changes", async () => {
     const writes: boolean[] = []
     let kept = false
     const settings: AgentSettings = {
@@ -2868,17 +2870,26 @@ describe("Windows: the agent's commands from before a folder's permissions were 
     const made = environment(undefined, { stopOlderCommandsOnNewSession: true })
     const windows = host({ env: { ...made, env: { ...made.env, platform: 'win32' } }, agentSettings: settings })
     await windows.host.start()
-    windows.host.environmentChanged()
-    await until(() => writes.length > 0, 'the setting written')
+    // When the agent is ready.
+    await until(() => writes.length > 0, 'the setting written once the agent is ready')
+    expect(writes).toEqual([true])
+    // A hand edit is not written over at every change of the editor or the folder...
+    kept = false
     windows.host.environmentChanged()
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(writes).toEqual([true])
+    // ...but when the setting changes (the VS Code setting wins).
+    windows.host.windowsSettingsChanged()
+    await until(() => writes.length > 1, 'the setting written again')
+    windows.host.windowsSettingsChanged()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(writes).toEqual([true, true])
     await windows.host.dispose()
     const linux = host({ env: { ...made, env: { ...made.env, platform: 'linux' } }, agentSettings: { ...settings, stopOlderCommands: async () => false } })
     await linux.host.start()
-    linux.host.environmentChanged()
+    linux.host.windowsSettingsChanged()
     await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(writes).toEqual([true])
+    expect(writes).toEqual([true, true])
     await linux.host.dispose()
   })
 })

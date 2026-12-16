@@ -736,8 +736,9 @@ export class FakeBackend implements AgentBackend {
 
   readonly #windowsCommandsListeners = new Set<(state: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] }) => void>()
   windowsCommands: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] } = { older: [], stopped: [] }
-  /** The folders whose older commands Stop was asked for, and those dismissed. */
+  /** The folders whose older commands Stop was asked for (with the ids), and those dismissed. */
   readonly olderStopped: string[] = []
+  readonly olderStoppedIds: (readonly string[] | undefined)[] = []
   readonly windowsCommandsDismissed: string[] = []
   /** What the next Stop answers. */
   stopAnswer: StopOutcome | Error = { stopped: [], failed: [] }
@@ -754,8 +755,9 @@ export class FakeBackend implements AgentBackend {
     for (const listener of [...this.#windowsCommandsListeners]) listener(state)
   }
 
-  async stopOlderCommands(folder: string): Promise<StopOutcome> {
+  async stopOlderCommands(folder: string, ids?: readonly string[]): Promise<StopOutcome> {
     this.olderStopped.push(folder)
+    this.olderStoppedIds.push(ids)
     if (this.stopAnswer instanceof Error) throw this.stopAnswer
     this.setWindowsCommands({ ...this.windowsCommands, older: this.windowsCommands.older.filter((note) => note.folder !== folder) })
     return this.stopAnswer

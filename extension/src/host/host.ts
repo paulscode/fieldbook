@@ -4,7 +4,7 @@
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
-import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, noFollowMethod, noFollowMethodFor, presetIdFor, readToken, saveConfig, serverTrustOf, stopAgent, ForgetError, forgetWindowsFolder, accessRecordFile, readAccessRecord } from '@fieldbook/shared'
+import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, noFollowMethod, noFollowMethodFor, presetIdFor, readToken, saveConfig, serverTrustOf, stopAgent, ForgetError, forgetWindowsFolder, accessRecordFile, readAccessRecord, readStopOlderSetting, writeStopOlderSetting } from '@fieldbook/shared'
 import { commandLine, notInstalledComment, sayFirst, terminalShell } from './terminal-text.ts'
 import type { TerminalShell } from './terminal-text.ts'
 import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, ForgetOutcome, NestedGitNotice, NoFollowMethod, OlderCommandsNote, StoppedCommandsNotice, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
@@ -106,7 +106,8 @@ export interface HostSettings {
   readonly sessionBudgetTokens: number
   /**
    * Windows: a new session in a folder stops the agent's commands there from before the folder's permissions were last
-   * renewed (machine-scoped). Written to config.json, where the agent reads it (AgentSettings.setStopOlderCommands).
+   * renewed (machine-scoped). Written to the state folder's windows-settings.json, where the agent reads it
+   * (AgentSettings.setStopOlderCommands).
    */
   readonly stopOlderCommandsOnNewSession?: boolean
 }
@@ -273,7 +274,11 @@ export interface AgentSettings {
   setWebSearch(paths: FieldbookPaths, on: boolean): Promise<void>
   /** config.json's options.commandsNetwork, for what the web search dialog says; `undefined` when it cannot be read. */
   commandsNetwork(paths: FieldbookPaths): Promise<CommandsNetwork | undefined>
-  /** config.json's windows.stopOlderCommandsOnNewSession (Windows), which the setting of the same name writes. */
+  /**
+   * Windows: whether a new session stops older commands, as the agent reads it (the state folder's
+   * windows-settings.json, not config.json: an agent from before the setting would refuse a key it does not know), which
+   * the VS Code setting of the same name writes.
+   */
   stopOlderCommands?(paths: FieldbookPaths): Promise<boolean>
   setStopOlderCommands?(paths: FieldbookPaths, on: boolean): Promise<void>
   /**
@@ -294,14 +299,8 @@ export const FILE_AGENT_SETTINGS: AgentSettings = {
     const { webSearch: _was, ...options } = config.options
     await saveConfig(paths.configJson, { ...config, options: on ? { ...options, webSearch: true } : options })
   },
-  stopOlderCommands: async (paths) => (await loadConfig(paths.configJson))?.windows?.stopOlderCommandsOnNewSession === true,
-  setStopOlderCommands: async (paths, on) => {
-    const config = await loadConfig(paths.configJson)
-    if (config === undefined) return
-    // Off is left out of the file, as with web search: a configuration without it reads as one that never had it.
-    const { windows: _was, ...rest } = config
-    await saveConfig(paths.configJson, on ? { ...rest, windows: { stopOlderCommandsOnNewSession: true } } : rest)
-  },
+  stopOlderCommands: (paths) => readStopOlderSetting(paths.stateDir),
+  setStopOlderCommands: (paths, on) => writeStopOlderSetting(paths.stateDir, on),
   restart: async (paths) => {
     try {
       await stopAgent(paths, { force: false, timeoutMs: 1000 })
@@ -630,7 +629,6 @@ export class FieldbookHost {
    */
   environmentChanged(): void {
     void this.#leaveFullAccessEverywhere()
-    void this.#syncStopOlderCommands()
     const folder = this.#env.folder()
     const usedFolder = this.#controller === undefined ? undefined : this.#sessionFolder
     if (usedFolder !== undefined && (folder.kind !== 'ok' || folder.path !== usedFolder)) {
@@ -2008,9 +2006,15 @@ export class FieldbookHost {
     return this.#setup.agentSettings ?? FILE_AGENT_SETTINGS
   }
 
+  /** VS Code's `fieldbook.windows` settings changed: the agent's copy follows (#syncStopOlderCommands). */
+  windowsSettingsChanged(): void {
+    void this.#syncStopOlderCommands()
+  }
+
   /**
-   * Windows: the setting fieldbook.windows.stopOlderCommandsOnNewSession written to config.json where it says otherwise
-   * (the agent reads it there as each session starts). Nothing elsewhere: it has no effect on Linux or macOS.
+   * Windows: the setting fieldbook.windows.stopOlderCommandsOnNewSession written where the agent reads it (the state
+   * folder's windows-settings.json) where that says otherwise: when the setting changes, and when the agent is ready.
+   * The VS Code setting wins over a hand edit there. Nothing elsewhere: it has no effect on Linux or macOS.
    */
   async #syncStopOlderCommands(): Promise<void> {
     const paths = this.#paths
@@ -2358,7 +2362,9 @@ export class FieldbookHost {
       case 'stopOlderCommands':
         if (target === undefined) return
         try {
-          const outcome = await this.#backend?.stopOlderCommands(target)
+          // Only the commands the note showed: one that started since is not stopped unseen.
+          const shown = this.#windowsCommands.older.find((note) => note.folder === target)?.commands.map((command) => command.id) ?? []
+          const outcome = await this.#backend?.stopOlderCommands(target, shown)
           if (outcome !== undefined && outcome.failed.length > 0) this.#notices.set('failed:stopOlderCommands', words.failedAction('stopOlderCommands', `Fieldbook could not stop every command: ${outcome.failed.join('; ')}`))
           else this.#notices.delete('failed:stopOlderCommands')
         } catch (error) {

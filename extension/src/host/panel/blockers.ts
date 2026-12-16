@@ -240,7 +240,7 @@ export function nestedGitNotice(notice: NestedGitNotice): PanelNotice {
  * by an earlier session, say): quietly said, with Stop, for as long as they run.
  */
 export function olderCommandsNotice(note: OlderCommandsNote): PanelNotice {
-  const text = showControls(windowsOlderCommandsMessage(note.folder, note.commands))
+  const text = showControls(windowsOlderCommandsMessage(note.folder, note.commands, { generations: note.generations }))
   return { id: `older-commands:${note.folder.toLowerCase()}`, tone: 'info', text, actions: [{ id: 'stopOlderCommands', label: note.commands.length === 1 ? 'Stop it' : 'Stop them', target: note.folder }] }
 }
 

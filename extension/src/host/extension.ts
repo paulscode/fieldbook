@@ -313,6 +313,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('fieldbook') || event.affectsConfiguration('http.proxy')) changed()
+      if (event.affectsConfiguration('fieldbook.windows')) state.host.windowsSettingsChanged()
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(changed),
     vscode.workspace.onDidChangeWorkspaceFolders(changed),
