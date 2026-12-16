@@ -439,6 +439,12 @@ export interface HandleSecurityOps<H = bigint> {
   finalPath(handle: H): string | number | undefined
   readSecurity(handle: H): Promise<string>
   readOwner(handle: H): Promise<string>
+  /**
+   * The DACL and label (as readSecurity gives them) and the owner (as readOwner does), read in one call, on this
+   * thread: for a walk through every object in a project (settleObjects), where two calls on koffi's thread cost each
+   * object two thread hops. Where the backend has it.
+   */
+  readSecurityAndOwner?(handle: H): { readonly security: string; readonly owner: string }
   writeSecurity(handle: H, info: number, sddl: string): Promise<number>
   writeOwner(handle: H, sid: string): Promise<number>
   /**
@@ -638,6 +644,13 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
           open()
           return ops.readOwner(targetHandle)
         },
+        readWithOwner:
+          ops.readSecurityAndOwner === undefined
+            ? undefined
+            : async () => {
+                open()
+                return (ops.readSecurityAndOwner as NonNullable<HandleSecurityOps<H>['readSecurityAndOwner']>)(targetHandle)
+              },
         async setOwner(sid) {
           const handle = await reopenVerified(WRITE_OWNER | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
           if (typeof handle === 'number') throw new WindowsCallError(`NtCreateFile (${path})`, handle)
@@ -808,6 +821,28 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
         const textPointer = pointerAt(text)
         try {
           return withAccountSids(native, koffiFolder, native.koffi.decode.string16(textPointer))
+        } finally {
+          native.LocalFree(textPointer)
+        }
+      } finally {
+        native.LocalFree(pointer)
+      }
+    },
+    readSecurityAndOwner(handle) {
+      // One GetSecurityInfo for all three, on this thread (a quick call on an open handle: no thread hop); the text is
+      // made of the DACL and the label alone, as readSecurity's is, and the owner's SID read from the same descriptor.
+      const owner = Buffer.alloc(8)
+      const descriptor = Buffer.alloc(8)
+      const info = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION
+      const status = native.GetSecurityInfo(handle, SE_FILE_OBJECT, info | OWNER_SECURITY_INFORMATION, owner, null, null, null, descriptor) as number
+      if (status !== 0) throw new WindowsCallError('GetSecurityInfo', status)
+      const pointer = pointerAt(descriptor)
+      try {
+        const text = Buffer.alloc(8)
+        check(native, 'ConvertSecurityDescriptorToStringSecurityDescriptorW', native.ConvertSecurityDescriptorToStringSecurityDescriptorW(pointer, SDDL_REVISION_1, info, text, null))
+        const textPointer = pointerAt(text)
+        try {
+          return { security: withAccountSids(native, koffiFolder, native.koffi.decode.string16(textPointer)), owner: sidText(native, pointerAt(owner)) }
         } finally {
           native.LocalFree(textPointer)
         }

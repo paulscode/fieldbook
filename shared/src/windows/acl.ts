@@ -19,8 +19,9 @@
 //   command of it runs (refreshProject's `release`, which looks for hard links first as any write that carries entries
 //   down); until then what was moved out stays writable through that command (by it, and by later commands that change
 //   what it runs or reloads: project-access.ts says so in full). At a new generation, each thing in the folder is
-//   looked at too (settleObjects): what a command made that has entries of its own inherits only, and what another
-//   owner's own entries would pass a write in (as below) is rewritten as the folder is, and put back at Forget;
+//   looked at too (settleObjects: its owner, DACL and label in one read): what a command made that has entries of its
+//   own inherits only, and what another owner's own entries would pass a write in (as below) is rewritten as the
+//   folder is, and put back at Forget;
 // - READ_CONTROL alone for OWNER RIGHTS (S-1-3-4): what a sandbox account makes there belongs to it, and an owner may
 //   otherwise always change its file's permissions (measured in W1: it gave itself access back after its grant went);
 // - READ_CONTROL, WRITE_DAC and WRITE_OWNER for the person: what OWNER RIGHTS takes from every owner, the person
@@ -548,6 +549,9 @@ export interface InnerRecord {
   readonly written: string
 }
 
+/** How long settleObjects works on at most before it lets the event loop go (its reads are on this thread). */
+const SETTLE_YIELD_MS = 20
+
 /** The most things in one project whose own entries Fieldbook rewrites and records (above it, the folder waits). */
 export const MAX_INNER_RECORDS = 1000
 
@@ -603,18 +607,26 @@ export async function settleObjects(backend: AclBackend, real: string, objects: 
     else await body((path) => openIn(backend, path, real))
   }
   const passedOver = (path: string): boolean => skip.has(path.toLowerCase()) || insideAny(path, others)
+  // The native backend opens and reads each thing on this thread (one call for its owner, DACL and label): the event
+  // loop is let go about every SETTLE_YIELD_MS, so that a big project does not keep the supervisor from anything else.
+  let yielded = performance.now()
   if (objects.length > 0) {
     await each(async (open) => {
       for (const path of objects) {
         if (passedOver(path)) continue
+        if (performance.now() - yielded > SETTLE_YIELD_MS) {
+          await new Promise((resolve) => setImmediate(resolve))
+          yielded = performance.now()
+        }
         try {
           const target = await open(path)
           try {
             looked += 1
-            const text = await target.read()
+            const both = target.readWithOwner === undefined ? undefined : await target.readWithOwner()
+            const text = both?.security ?? (await target.read())
             const dacl = parseSddl(text).dacl
             if (dacl === null) continue
-            const owner = target.owner === undefined ? undefined : normalSid(await target.owner())
+            const owner = both !== undefined ? normalSid(both.owner) : target.owner === undefined ? undefined : normalSid(await target.owner())
             const own = dacl.aces.filter(isExplicit)
             if (owner !== undefined && accounts.has(owner)) {
               const kept = own.filter((entry) => groups.has(entry.sid))
@@ -1012,6 +1024,11 @@ export interface AclTarget {
   write(change: { readonly dacl?: string | undefined; readonly label?: string | undefined }): Promise<void>
   /** This opened object's owner's SID. */
   owner?(): Promise<string>
+  /**
+   * Its DACL and label (as `read` gives them) and its owner's SID (as `owner` does), read at once: one call where two
+   * would be (settleObjects reads both of every object in a project). Where the backend has it.
+   */
+  readWithOwner?(): Promise<{ readonly security: string; readonly owner: string }>
   /** Make a SID this opened object's owner, this object alone (nothing carried down). */
   setOwner?(sid: string): Promise<void>
   /**

@@ -4,14 +4,14 @@
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, posix, win32 } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments } from '../src/windows/acl-native.ts'
+import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments, watchRemovals } from '../src/windows/acl-native.ts'
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
   ace, aclText, addToPath, grantReads, removeReads, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectWayFolders, wayOpen, wayPlan, projectLabel,
   isTooManyInner, LINKED_LABEL, linkedFileAce, lookThrough, MAX_INNER_RECORDS, oneLook, passesIntoProject, relookLinked, restoreInner, settleObjects, plannedGrant, projectPlaces, rewrittenRoot, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
-import type { AclBackend, InnerRecord, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
+import type { AclBackend, AclTarget, InnerRecord, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
 import { accessRecordFile, linkedLookups, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { testFolder } from './test-folder.ts'
 
@@ -2116,6 +2116,168 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     // The control: the same entry written the way that works inheritance out puts the child's entry back.
     await addToPath(backend, folder, [ace('A', [], RIGHTS.folderOnTheWay, group)])
     expect(await backend.read(child)).toContain(other)
+  })
+
+  /** The native backend as it was before the one read of owner, DACL and label (two reads on koffi's thread). */
+  const withoutOneRead = (backend: AclBackend): AclBackend => ({
+    ...backend,
+    walk: (root, body) => (backend.walk as NonNullable<AclBackend['walk']>)(root, (open) => body(async (path) => ({ ...(await open(path)), readWithOwner: undefined }) satisfies AclTarget)),
+  })
+
+  /** A project tree: `folders` folders of `files` files, and the first `open` files given an Everyone write of their own. */
+  const makeTree = async (backend: AclBackend, root: string, folders: number, files: number, open: number): Promise<void> => {
+    for (let folder = 0; folder < folders; folder += 1) {
+      mkdirSync(join(root, `d${String(folder)}`, 'sub'), { recursive: true })
+      for (let file = 0; file < files; file += 1) writeFileSync(join(root, `d${String(folder)}`, file % 2 === 0 ? `f${String(file)}.txt` : join('sub', `f${String(file)}.txt`)), 'x')
+    }
+    for (let at = 0; at < open; at += 1) await addToPath(backend, join(root, `d${String(at)}`, 'f0.txt'), [ace('A', [], 0x1f01ff, 'S-1-1-0')])
+  }
+
+  it('settleObjects reads each owner, DACL and label in one call, and comes to exactly what it came to with two reads (said with its time, before and after)', async () => {
+    const koffi = KOFFI as string
+    const backend = nativeAclBackend(koffi)
+    const before = withoutOneRead(backend)
+    const personSid = currentUserSid(koffi)
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-settle-one-read-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    // Each read alike, object by object: the one call's text is the DACL and label as read() gives them, its owner
+    // owner()'s.
+    const same = join(base, 'same')
+    mkdirSync(same)
+    await makeTree(backend, same, 4, 6, 2)
+    const objects = (await lookThrough(same)).objects
+    expect(objects.length).toBeGreaterThan(30)
+    await (backend.walk as NonNullable<AclBackend['walk']>)(same, async (open) => {
+      for (const path of objects) {
+        const target = await open(path)
+        try {
+          const both = await (target.readWithOwner as NonNullable<AclTarget['readWithOwner']>)()
+          expect(both.security).toBe(await target.read())
+          expect(both.owner).toBe(await (target.owner as NonNullable<AclTarget['owner']>)())
+        } finally {
+          target.close()
+        }
+      }
+    })
+    // settleObjects through each, on two trees made alike, for others' entries rewritten (accountSids: none) and for
+    // what a sandbox account made set to inherit only (the person taken for one): the same outcome, the same DACLs.
+    for (const accountSids of [[], [personSid]]) {
+      const trees = await Promise.all(['two-reads', 'one-read'].map(async (name) => {
+        const root = join(base, `${name}-${String(accountSids.length)}`)
+        mkdirSync(root)
+        await makeTree(backend, root, 6, 10, 3)
+        return root
+      }))
+      const outcomes = []
+      for (const [at, root] of trees.entries()) {
+        const found = (await lookThrough(root)).objects
+        const outcome = await settleObjects(at === 0 ? before : backend, root, found, { accountSids, personSid, groupSids: ['S-1-5-21-999999999-888888888-777777777-5555'], skip: new Set() })
+        const relative = (path: string): string => path.slice(root.length)
+        const dacls = await Promise.all(found.map(async (path) => [relative(path), (await backend.read(path)).replace(new RegExp(root.replace(/\\/g, '\\\\'), 'gi'), '')]))
+        outcomes.push({ inner: outcome.inner.map((entry) => ({ ...entry, path: relative(entry.path), identity: undefined })), failed: outcome.failed, notes: outcome.notes.map((note) => note.replace(/ in \d+ ms/, '')), dacls })
+      }
+      expect(outcomes[1]).toEqual(outcomes[0])
+      expect(outcomes[0]?.notes.join(' ')).toMatch(accountSids.length === 0 ? /3 of others' rewritten, 3 written/ : /3 made by commands set to inherit only/)
+    }
+    // Its time, before and after, on one tree (nothing to rewrite: the walk and the reads alone), each way three times
+    // in turn: what the CI log says (shared/test/README or the run's log: "settleObjects timing").
+    const timed = join(base, 'timed')
+    mkdirSync(timed)
+    await makeTree(backend, timed, 100, 40, 0)
+    const all = (await lookThrough(timed)).objects
+    const times: Record<'two reads' | 'one read', number[]> = { 'two reads': [], 'one read': [] }
+    for (let round = 0; round < 3; round += 1) {
+      for (const [name, through] of [['two reads', before], ['one read', backend]] as const) {
+        const started = performance.now()
+        const outcome = await settleObjects(through, timed, all, { accountSids: [], personSid, groupSids: ['S-1-5-21-999999999-888888888-777777777-5555'], skip: new Set() })
+        times[name].push(performance.now() - started)
+        expect(outcome.failed).toEqual([])
+      }
+    }
+    const median = (values: number[]): number => [...values].sort((a, b) => a - b)[1] as number
+    const say = (name: 'two reads' | 'one read'): string => `${name} ${String(Math.round(median(times[name])))} ms (${String(Math.round((median(times[name]) * 1000) / all.length))} us per object; ${times[name].map((ms) => String(Math.round(ms))).join(', ')})`
+    console.log(`settleObjects timing: ${String(all.length)} objects: ${say('two reads')}; ${say('one read')}`)
+  }, 600_000)
+
+  it("watches a folder for names removed or renamed away in it, at any depth, and for nothing else (a file made, a write, a renewal's permissions carried down); closed, it tells nothing more and holds nothing", async () => {
+    const koffi = KOFFI as string
+    const backend = nativeAclBackend(koffi)
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-watch-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const parent = join(base, 'parent')
+    const project = join(parent, 'project')
+    const outside = join(base, 'outside')
+    mkdirSync(join(project, 'sub', 'deep'), { recursive: true })
+    mkdirSync(outside)
+    for (const name of ['gone.txt', 'moved.txt', join('sub', 'renamed.txt'), join('sub', 'deep', 'moved-deep.txt'), join('sub', 'deep', 'kept.txt')]) writeFileSync(join(project, name), 'x')
+    const removed: (string | undefined)[] = []
+    const failures: string[] = []
+    const watch = watchRemovals(koffi, project, { removed: (path) => void removed.push(path), failed: (why) => void failures.push(why) }, { pollMs: 50 })
+    const told = async (count: number): Promise<void> => {
+      for (let wait = 0; wait < 100 && removed.length < count; wait += 1) {
+        watch.check()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      watch.check()
+    }
+    // Nothing removed: a file made, one written, the folder's permissions carried down to all in it.
+    writeFileSync(join(project, 'made.txt'), 'x')
+    writeFileSync(join(project, 'sub', 'deep', 'kept.txt'), 'changed')
+    await addToPath(backend, project, [ace('A', ['OI', 'CI'], RIGHTS.readExecute, 'S-1-5-21-999999999-888888888-777777777-6666')])
+    await told(1)
+    expect(removed).toEqual([])
+    // Removed, renamed in it, moved out (a file, a folder, from deep down).
+    rmSync(join(project, 'gone.txt'))
+    renameSync(join(project, 'sub', 'renamed.txt'), join(project, 'sub', 'now.txt'))
+    renameSync(join(project, 'moved.txt'), join(outside, 'moved.txt'))
+    renameSync(join(project, 'sub', 'deep', 'moved-deep.txt'), join(outside, 'moved-deep.txt'))
+    renameSync(join(project, 'sub', 'deep'), join(outside, 'deep'))
+    await told(5)
+    expect(removed.map((path) => path?.toLowerCase())).toEqual(['gone.txt', 'sub\\renamed.txt', 'moved.txt', 'sub\\deep\\moved-deep.txt', 'sub\\deep'])
+    expect(failures).toEqual([])
+    // What a watched folder's handle keeps the person from (observed, said in the log): renaming the folder above it.
+    let renamedAbove = 'renamed'
+    try {
+      renameSync(parent, `${parent}-renamed`)
+      renameSync(`${parent}-renamed`, parent)
+    } catch (error) {
+      renamedAbove = `refused (${(error as NodeJS.ErrnoException).code ?? String(error)})`
+    }
+    console.log(`removal watch: the folder above a watched folder, renamed while it is watched: ${renamedAbove}`)
+    watch.close()
+    watch.close()
+    rmSync(join(project, 'made.txt'))
+    watch.check()
+    expect(removed).toHaveLength(5)
+    // Nothing held: the folder itself can be renamed and removed now.
+    renameSync(parent, `${parent}-after`)
+    rmSync(`${parent}-after`, { recursive: true })
+  })
+
+  it("tells a watch that fails when the folder it watches is removed (its watch then is no more)", async () => {
+    const koffi = KOFFI as string
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-watch-gone-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    mkdirSync(project)
+    const removed: (string | undefined)[] = []
+    const failures: string[] = []
+    const watch = watchRemovals(koffi, project, { removed: (path) => void removed.push(path), failed: (why) => void failures.push(why) }, { pollMs: 50 })
+    try {
+      rmSync(project, { recursive: true })
+    } catch (error) {
+      // Observed, not asserted: whether Windows lets a watched folder go (its handle shares deletion).
+      console.log(`removal watch: its folder could not be removed while watched: ${(error as NodeJS.ErrnoException).code ?? String(error)}`)
+      watch.close()
+      return
+    }
+    for (let wait = 0; wait < 100 && failures.length === 0; wait += 1) {
+      watch.check()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    console.log(`removal watch: its folder removed: told ${JSON.stringify(removed)}, failed ${JSON.stringify(failures)}`)
+    expect(failures.length + removed.length).toBeGreaterThan(0)
+    watch.close()
   })
 
   // Review 3 (F-R3-WAY-1, measured on Server 2019): the DACL's control flags, the owner, the label and what is in the
