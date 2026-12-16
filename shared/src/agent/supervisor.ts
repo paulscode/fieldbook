@@ -86,7 +86,7 @@ import { clearStoppedOnPurpose } from './stopped.ts'
 import { AgentCheckpoints } from '../checkpoints/agent.ts'
 import { throughProxy } from '../config.ts'
 import { isSeatbeltRunner } from '../seatbelt-runner.ts'
-import { currentUserSid, localAccountSid, localGroupSid, nativeAclBackend } from '../windows/acl-native.ts'
+import { currentUserSid, localAccountSid, localGroupSid, nativeAclBackend, watchRemovals } from '../windows/acl-native.ts'
 import { openUnderAccessLock, SHORTER_TIMERS_VARIABLE, shorterTimers, WINDOWS_FORGET_REQUEST, WindowsProjectAccess } from '../windows/project-access.ts'
 import { windowsForgetHandler } from '../windows/forget.ts'
 import { readStopOlderSetting, WindowsCommandNotes } from '../windows/older-commands.ts'
@@ -1027,6 +1027,9 @@ class Supervisor {
       // The person's choice (the state folder's windows-settings.json, which the VS Code setting writes), read as each
       // session starts.
       stopOlderOnNewSession: () => readStopOlderSetting(this.#options.paths.stateDir),
+      // An idle folder watched for what is removed or renamed in it (F-R5-ROTATE-1: renewed again, and before its
+      // next session's commands run).
+      watchRemovals: (real, events) => watchRemovals(koffi, real, events),
     })
     try {
       // Under the access lock: never while setup, update or uninstall is changing the permissions and the record.

@@ -117,6 +117,10 @@ interface Native {
   readonly FindNextFileNameW: KoffiFunction
   readonly FindClose: KoffiFunction
   readonly GetVolumePathNameW: KoffiFunction
+  readonly CreateFileW: KoffiFunction
+  readonly ReadDirectoryChangesW: KoffiFunction
+  readonly GetOverlappedResult: KoffiFunction
+  readonly CancelIoEx: KoffiFunction
   readonly dontReparse: number
 }
 
@@ -269,6 +273,10 @@ function bindings(koffiFolder: string): Native {
     FindNextFileNameW: fn(kernel32, 'FindNextFileNameW', I, ['uintptr_t', P, P]),
     FindClose: fn(kernel32, 'FindClose', I, ['uintptr_t']),
     GetVolumePathNameW: fn(kernel32, 'GetVolumePathNameW', I, [S, P, U]),
+    CreateFileW: fn(kernel32, 'CreateFileW', 'uintptr_t', [S, U, U, P, U, U, P]),
+    ReadDirectoryChangesW: fn(kernel32, 'ReadDirectoryChangesW', I, [P, P, U, I, U, P, P, P]),
+    GetOverlappedResult: fn(kernel32, 'GetOverlappedResult', I, [P, P, P, I]),
+    CancelIoEx: fn(kernel32, 'CancelIoEx', I, [P, P]),
   }
   // Probe whether this Windows supports OBJ_DONT_REPARSE (Win10 1709+ does); one name at a time with
   // FILE_OPEN_REPARSE_POINT and tag/path verification never follows links either way.
@@ -1017,6 +1025,131 @@ export function readOwnerAndDacl(koffiFolder: string, path: string): string {
     }
   } finally {
     native.NtClose(handle)
+  }
+}
+
+/** What a watch of a folder for removals tells (watchRemovals). */
+export interface RemovalEvents {
+  /**
+   * A name in the folder (at any depth, relative to it) was removed or renamed away (moved out of it, deleted, or
+   * renamed in it); `undefined` where more changed than the watch could say (Windows' buffer overflowed).
+   */
+  removed(path: string | undefined): void
+  /** The watch stopped working (the folder gone, a drive unplugged): nothing more is told; it is closed. */
+  failed(why: string): void
+}
+
+/** A watch of a folder for removals: `check` takes what Windows has told so far (at once); `close` ends it. */
+export interface RemovalWatch {
+  check(): void
+  close(): void
+}
+
+const FILE_LIST_DIRECTORY = 0x1
+const OPEN_EXISTING = 3
+const FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+const FILE_FLAG_OVERLAPPED = 0x40000000
+const FILE_NOTIFY_CHANGE_FILE_NAME = 0x1
+const FILE_NOTIFY_CHANGE_DIR_NAME = 0x2
+const FILE_ACTION_REMOVED = 2
+const FILE_ACTION_RENAMED_OLD_NAME = 4
+const STATUS_PENDING = 0x103
+const ERROR_IO_INCOMPLETE = 996
+const ERROR_NOTIFY_ENUM_DIR = 1022
+/** Room for Windows' notes between two looks (its most for a watch over the network is 64 KB). */
+const WATCH_BUFFER = 64 * 1024
+/** OVERLAPPED's size on 64-bit Windows, at the start of the watch's one buffer. */
+const OVERLAPPED_SIZE = 32
+/** How often a watch looks at what Windows has told it, by itself (check() looks at once). */
+const WATCH_POLL_MS = 2000
+
+/**
+ * Watch a folder and everything in it for names removed or renamed away (ReadDirectoryChangesW, recursive, for file
+ * and folder names only: a change of a file's content or permissions, Fieldbook's own renewal among them, tells
+ * nothing). Through koffi from Fieldbook's copy of dsh, without a thread of its own: the read is overlapped, its
+ * OVERLAPPED and its buffer in one buffer of Node's own (outside the JavaScript heap: never moved), looked at every
+ * WATCH_POLL_MS and at check(). The folder is opened for listing alone, sharing everything (so it may still be renamed
+ * or deleted: the watch then fails). Node's fs.watch is not used: it reports a removal and an addition alike, and
+ * changes of permissions too (a renewal of a big folder overflows it, which would have to be taken as a removal).
+ * @throws when the folder cannot be opened or watched.
+ */
+export function watchRemovals(koffiFolder: string, folder: string, events: RemovalEvents, { pollMs = WATCH_POLL_MS }: { pollMs?: number } = {}): RemovalWatch {
+  requireHandleLayout()
+  const native = bindings(koffiFolder)
+  const opened = BigInt(native.CreateFileW(win32.resolve(folder), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, OPEN_EXISTING, (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED) >>> 0, null) as bigint | number)
+  if (opened === 0xffffffffffffffffn || opened === 0n) throw new WindowsCallError(`CreateFileW (${folder})`, native.GetLastError() as number)
+  const handle = opened
+  // The OVERLAPPED first, the notes after it (DWORD-aligned); kept referenced until the read is cancelled and done.
+  const memory = Buffer.alloc(OVERLAPPED_SIZE + WATCH_BUFFER)
+  const base = native.koffi.address(memory)
+  let closed = false
+  let pending = false
+  const issue = (): boolean => {
+    memory.fill(0, 0, OVERLAPPED_SIZE)
+    if ((native.ReadDirectoryChangesW(handle, base + BigInt(OVERLAPPED_SIZE), WATCH_BUFFER, 1, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME, null, base, null) as number) === 0) return false
+    pending = true
+    return true
+  }
+  const end = (): void => {
+    if (closed) return
+    closed = true
+    clearInterval(timer)
+    if (pending) {
+      native.CancelIoEx(handle, base)
+      // Waited for (at once, once cancelled): Windows must be done with the buffer before it is let go.
+      native.GetOverlappedResult(handle, base, Buffer.alloc(4), 1)
+      pending = false
+    }
+    native.CloseHandle(handle)
+  }
+  const fail = (why: string): void => {
+    end()
+    events.failed(why)
+  }
+  const check = (): void => {
+    if (closed || !pending) return
+    // OVERLAPPED.Internal: STATUS_PENDING while Windows has told nothing.
+    if (memory.readUInt32LE(0) === STATUS_PENDING) return
+    const bytes = Buffer.alloc(4)
+    const done = (native.GetOverlappedResult(handle, base, bytes, 0) as number) !== 0
+    const error = done ? 0 : (native.GetLastError() as number)
+    if (!done && error === ERROR_IO_INCOMPLETE) return
+    pending = false
+    if (!done && error !== ERROR_NOTIFY_ENUM_DIR) {
+      fail(`Windows error ${String(error)}`)
+      return
+    }
+    const length = done ? bytes.readUInt32LE(0) : 0
+    // What was told is read before the next read is begun (it writes into the same buffer).
+    const removed: (string | undefined)[] = []
+    if (length === 0) removed.push(undefined)
+    for (let at = OVERLAPPED_SIZE; length > 0 && at + 12 <= OVERLAPPED_SIZE + Math.min(length, WATCH_BUFFER); ) {
+      const next = memory.readUInt32LE(at)
+      const action = memory.readUInt32LE(at + 4)
+      const size = memory.readUInt32LE(at + 8)
+      if (action === FILE_ACTION_REMOVED || action === FILE_ACTION_RENAMED_OLD_NAME) removed.push(memory.toString('utf16le', at + 12, Math.min(at + 12 + size, memory.length)))
+      if (next === 0) break
+      at += next
+    }
+    if (!issue()) {
+      for (const path of removed) events.removed(path)
+      fail(`ReadDirectoryChangesW: Windows error ${String(native.GetLastError() as number)}`)
+      return
+    }
+    for (const path of removed) events.removed(path)
+  }
+  const timer = setInterval(check, pollMs)
+  timer.unref()
+  if (!issue()) {
+    const error = native.GetLastError() as number
+    clearInterval(timer)
+    closed = true
+    native.CloseHandle(handle)
+    throw new WindowsCallError(`ReadDirectoryChangesW (${folder})`, error)
+  }
+  return {
+    check,
+    close: end,
   }
 }
 
