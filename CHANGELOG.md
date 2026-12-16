@@ -17,12 +17,17 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   `%LOCALAPPDATA%\Fieldbook`; the agent's commands run as a sandbox account of their own at Low integrity, kept off
   the network except through Fieldbook's proxy by Windows' filters, after one administrator (UAC) prompt; the folders you
   open are given to that account and taken back by **Forget this folder** or uninstall; a folder gets new
-  permissions (a new project SID) at the first moment it is idle with no command of it running that is at least ten
-  minutes after the last time (or at the first session after the agent starts), so a file or folder you move out of it
-  is not writable by its commands from then on (until then it still is, for as long as a session or a command of the
-  folder runs; doctor says when a command has held this up for over an hour); your own files and folders in it
+  permissions (a new project SID) at the first session after the agent starts, and when no session is open there at
+  most every ten minutes, so a file or folder you move out of it is not writable by its commands started from then on
+  (until then it still is, for as long as a session runs there); a command of the folder still running then (a dev
+  server left in the background) does not hold this up: it keeps its own permissions, so it goes on working, and only
+  it can still write what you moved out, until it ends (as on Linux and macOS a command that had a file open goes on
+  writing it); the panel notes such a command quietly, with **Stop**, and doctor too, and with the setting
+  `fieldbook.windows.stopOlderCommandsOnNewSession` (off by default) a new session in the folder stops them (never a
+  running turn's) and says what it stopped; your own files and folders in it
   whose permissions let CREATOR OWNER, OWNER RIGHTS or Everyone write them are rewritten at those times too and put back
-  by Forget and uninstall (a folder with more than 1,000 of them cannot be used until they are changed); a folder whose parent passes a write to the sandbox (CREATOR OWNER's or OWNER RIGHTS', as at the top of a
+  by Forget and uninstall (past 1,000 of them in a folder they are left as they are and doctor says so; the folder's
+  commands still run); a folder whose parent passes a write to the sandbox (CREATOR OWNER's or OWNER RIGHTS', as at the top of a
   drive, or Everyone's) is made to stop inheriting it, and is put back as it was by **Forget this folder** or
   uninstall; commands are
   PowerShell's; Undo and attaching go through Windows' handle-relative calls. A preview because the Windows sandbox
