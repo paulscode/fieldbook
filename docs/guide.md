@@ -198,21 +198,24 @@ What is different on Windows:
   aside at once (see [A new repository in the project](#a-new-repository-in-the-project)). A big folder takes a few
   seconds the first time, and again each time it gets new permissions (below); looking it through again takes less,
   but grows with the folder (it reads every file's link count). A file or folder you move out of a folder keeps the
-  folder's permissions (Windows moves them with it), so Fieldbook gives the folder new permissions from time to time,
-  after which what you moved out can no longer be written by the agent's commands started from then on (by its path,
-  or through a link back into the folder): at the first session after the agent starts, and once no session has been
-  working there for about two minutes. While no session works there, Fieldbook watches the folder for files and
-  folders removed or renamed in it (it cannot tell a move out from a delete), and gives it new permissions again two
-  minutes later, or before the next session's commands run if that comes first (that session then waits a moment: a
-  few seconds for a big folder). So **files and folders you move out of a folder stay writable by that folder's
-  commands until its permissions are next renewed**: that is, what you move out while a session is working there,
-  until that session has ended and the folder has been idle about two minutes (or the agent restarts); what you move
-  out while no session works there, never by a later session's commands. Fieldbook does not renew a folder while a
-  session works there: it goes through every file in the folder (about 40 seconds for 100,000 files on a small Windows
-  Server), which before each turn would keep a JavaScript project's commands waiting. While Fieldbook watches a
-  folder (while the agent runs, from when its last session ends until the next begins or you forget it), Windows
-  refuses to rename or move the folders that hold it (it says they are in use, as it does while VS Code has the
-  folder open); the folder itself can still be renamed. `fieldbook agent stop` lets them go. A command of the agent's that is still running then
+  folder's permissions (Windows moves them with it), so Fieldbook gives the folder new permissions when you do, after
+  which what you moved out can no longer be written by the agent's commands started from then on (by its path, or
+  through a link back into the folder). Fieldbook watches the folder, while the agent runs, for files and folders
+  that leave it, and looks each one up by its file ID: one that is still on the drive outside the folder was moved
+  out; one that is gone was deleted. Deleting files, renaming or moving them inside the folder, an editor saving a file
+  (it writes a new one and renames it over the old), and builds and installs that do the same, never cause a renewal.
+  So **files and folders you move out of a folder stay writable by that folder's commands until its permissions are
+  next renewed**: what you move out while a turn is working there, until that turn ends and Fieldbook has renewed the
+  folder (seconds; under a minute for 100,000 files on a small Windows Server); what you move out while no turn runs
+  there is renewed away before the next turn's commands run (that turn waits for it if it starts within a few seconds
+  of the move). Fieldbook does not renew a folder during a turn: it goes through every file in it, which would keep
+  the turn's commands waiting. Where Fieldbook cannot tell what left a folder (thousands of files removed at once, as
+  an install does), it renews the folder when the turn ends, as for a move. Where it cannot watch a folder at all (not
+  on NTFS: a network share, a FAT or ReFS drive), `fieldbook doctor` says so, and each turn there after a pause renews
+  the folder first. While Fieldbook watches a folder, Windows refuses to rename or move the folders that hold it (it
+  says they are in use, as it does while VS Code has the folder open); the folder itself can still be renamed. So
+  Fieldbook stops watching a folder once no turn has run there for an hour (the next turn there renews it first, then
+  watches it again), and when the agent stops (`fieldbook agent stop`) or you forget the folder. A command of the agent's that is still running then
   (a dev server or a watcher it left in the background, say) does not hold this up: it keeps its own permissions in
   the folder, so its work goes on. But until it ends, what was moved out of the folder can still be written through
   it: by it (as on Linux and macOS, where a command that had a file open before you moved it can go on writing it; on

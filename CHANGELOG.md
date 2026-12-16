@@ -17,13 +17,15 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   `%LOCALAPPDATA%\Fieldbook`; the agent's commands run as a sandbox account of their own at Low integrity, kept off
   the network except through Fieldbook's proxy by Windows' filters, after one administrator (UAC) prompt; the folders you
   open are given to that account and taken back by **Forget this folder** or uninstall; a folder gets new
-  permissions (a new project SID) at the first session after the agent starts, and once no session has worked there
-  for about two minutes, so a file or folder you move out of it is not writable by its commands started from then on:
-  files and folders moved out of a folder stay writable by that folder's commands until its permissions are next
-  renewed, that is, what you move out while a session works there, until that session has ended and the folder has
-  been idle about two minutes (or the agent restarts); while no session works there I watch the folder for what is
-  removed or renamed in it and renew it again (before the next session's commands run, if that comes first), so what
-  you move out then is never writable by a later session's commands; a command of the folder still running then (a dev
+  permissions (a new project SID) at the first session after the agent starts, and when you move a file or folder
+  out of it: I watch the folder for what leaves it and look each object up by its file ID, so a move out renews the
+  folder and a delete, a rename inside it, an editor's save or an install's churn does not; files and folders moved
+  out of a folder stay writable by that folder's commands until its permissions are next renewed: what you move out
+  while a turn works there, until that turn ends and I have renewed the folder (seconds; under a minute for a big
+  one), and what you move out while no turn runs there is renewed away before the next turn's commands run; where I
+  cannot tell what left (thousands of files at once) I renew when the turn ends, and where I cannot watch a folder (not
+  NTFS) doctor says so and each turn after a pause renews it first; the watch keeps the folders above a folder from
+  being renamed, so I stop watching a folder after an hour with no turn there (the next turn renews it first); a command of the folder still running then (a dev
   server left in the background) does not hold this up: it keeps its own permissions, so it goes on working, but until
   it ends what you moved out can still be written through it, by it and by later commands that change what it runs or
   reloads, and it can make files in a moved-out folder that any command can write later; the panel notes such a
