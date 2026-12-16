@@ -3,7 +3,7 @@
 // intents come back here. What only VS Code can do (open a file, a terminal, read the editor's selection) goes through
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access, lstat, readlink } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
 import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, noFollowMethod, noFollowMethodFor, presetIdFor, readToken, saveConfig, serverTrustOf, stopAgent, ForgetError, forgetWindowsFolder, accessRecordFile, readAccessRecord } from '@fieldbook/shared'
 import { commandLine, notInstalledComment, sayFirst, terminalShell } from './terminal-text.ts'
 import type { TerminalShell } from './terminal-text.ts'
@@ -311,6 +311,19 @@ export const FILE_AGENT_SETTINGS: AgentSettings = {
       throw error
     }
   },
+}
+
+/**
+ * Whether one folder holds the other, or is it: Windows' paths as Windows compares them (no case, either slash: VS Code
+ * gives the drive letter in lower case, the agent as Windows names it), the others by `/`.
+ */
+export function foldersRelated(one: string, other: string): boolean {
+  if (/^[A-Za-z]:[\\/]/.test(one) || /^[A-Za-z]:[\\/]/.test(other)) {
+    const normal = (path: string): string => win32.normalize(path).replace(/\\+$/, '').toLowerCase()
+    const [a, b] = [normal(one), normal(other)]
+    return a === b || a.startsWith(`${b}\\`) || b.startsWith(`${a}\\`)
+  }
+  return folderHolds(one, other) || folderHolds(other, one)
 }
 
 /** The modes the panel always offers, with the words it shows (PLAN §4.5). */
@@ -1083,7 +1096,7 @@ export class FieldbookHost {
   #folderHere(path: string): boolean {
     const folder = this.#env.folder()
     if (folder.kind !== 'ok') return false
-    return [folder.path, this.#folderReal].some((here) => here !== undefined && (folderHolds(here, path) || folderHolds(path, here)))
+    return [folder.path, this.#folderReal].some((here) => here !== undefined && foldersRelated(here, path))
   }
 
   /** A session's folder is this window's folder, or inside it (dsh names sessions' folders by their real paths). */

@@ -10,7 +10,7 @@ import { parseHostMessage } from '../../src/shared/bridge.ts'
 import type { ApprovalItem, ContextChip, PanelState } from '../../src/shared/model.ts'
 import { parseRules as parseRulesForTest } from '../../src/host/approvals/rules.ts'
 import { FolderRefusedError } from '../../src/host/backend/AgentBackend.ts'
-import { FieldbookHost, PREPARING_TEXT } from '../../src/host/host.ts'
+import { FieldbookHost, foldersRelated, PREPARING_TEXT } from '../../src/host/host.ts'
 import type { AgentSettings, HostEnvironment, ReviewFile, HostSettings, HostSetup } from '../../src/host/host.ts'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
 import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
@@ -2880,5 +2880,15 @@ describe("Windows: the agent's commands from before a folder's permissions were 
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(writes).toEqual([true])
     await linux.host.dispose()
+  })
+})
+
+describe('folders compared as their system compares them', () => {
+  it("takes Windows' names without case and with either slash, and the others by /", () => {
+    expect(foldersRelated('c:\\Users\\you\\proj', 'C:\\Users\\You\\Proj')).toBe(true)
+    expect(foldersRelated('C:\\Users\\you\\proj\\sub', 'C:/Users/you/proj/')).toBe(true)
+    expect(foldersRelated('C:\\Users\\you\\proj', 'C:\\Users\\you\\project')).toBe(false)
+    expect(foldersRelated('/home/you/project', '/home/you')).toBe(true)
+    expect(foldersRelated('/home/you/project', '/home/you/project-two')).toBe(false)
   })
 })
