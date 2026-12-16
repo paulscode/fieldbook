@@ -441,11 +441,13 @@ if ($Part -ne 'install-only') {
   $nestedRefused = @($nestedResults | Where-Object { $_ -like 'refused *' }).Count
   if ($nestedRefused -ne $nestedPaths.Count) { Fail "Nested T1: only $nestedRefused of $($nestedPaths.Count) moved paths were refused after child rotation ($($nestedResults -join '; '))" }
   Note "Nested T1: $nestedWindowWrites of $($nestedPaths.Count) writes in the accepted window; $nestedRefused refused after child rotation"
-  # The moved-file hard link is a controller-created test alias. Remove its name after all child-token checks so
-  # uninstall can restore the shared file's ACL without an alias in a separate granted project.
+  # The moved file and its hard-link alias are controller-created fixtures. Remove both names after all child-token
+  # checks so uninstall sees no shared file identity between the nested and parent projects.
   $nestedHardLink = Join-Path $nestedProject 'back-file-hardlink.txt'
-  if (Test-Path -LiteralPath $nestedHardLink) { Remove-Item -LiteralPath $nestedHardLink -Force -ErrorAction Stop }
-  if (Test-Path -LiteralPath $nestedHardLink) { Fail 'Nested T1: the controller could not remove its hard-link fixture before uninstall' }
+  foreach ($fixturePath in @($nestedHardLink, $nestedFile)) {
+    if (Test-Path -LiteralPath $fixturePath) { Remove-Item -LiteralPath $fixturePath -Force -ErrorAction Stop }
+    if (Test-Path -LiteralPath $fixturePath) { Fail "Nested T1: the controller could not remove its link fixture before uninstall ($fixturePath)" }
+  }
 
   # T2. Two projects in a folder made at the top of the system drive, which inherits CREATOR OWNER: Full from it (as
   # Windows gives every such folder): a command of one makes a file there; a command of the other writes it: refused.
