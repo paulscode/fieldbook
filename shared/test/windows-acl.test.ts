@@ -2160,8 +2160,10 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
       }
     })
     // settleObjects through each, on two trees made alike, for others' entries rewritten (accountSids: none) and for
-    // what a sandbox account made set to inherit only (the person taken for one): the same outcome, the same DACLs.
-    for (const accountSids of [[], [personSid]]) {
+    // what a sandbox account made set to inherit only (whoever owns what this process makes taken for one: the person,
+    // or the Administrators on a runner, whose token makes them the owner): the same outcome, the same DACLs.
+    const maker = await (backend.owner as NonNullable<AclBackend['owner']>)(join(same, 'd0', 'f0.txt'))
+    for (const accountSids of [[], [maker]]) {
       const trees = await Promise.all(['two-reads', 'one-read'].map(async (name) => {
         const root = join(base, `${name}-${String(accountSids.length)}`)
         mkdirSync(root)
@@ -2243,12 +2245,21 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     } catch (error) {
       renamedAbove = `refused (${(error as NodeJS.ErrnoException).code ?? String(error)})`
     }
-    console.log(`removal watch: the folder above a watched folder, renamed while it is watched: ${renamedAbove}`)
+    let renamedItself = 'renamed'
+    try {
+      renameSync(project, `${project}-renamed`)
+      renameSync(`${project}-renamed`, project)
+    } catch (error) {
+      renamedItself = `refused (${(error as NodeJS.ErrnoException).code ?? String(error)})`
+    }
+    console.log(`removal watch: the folder above a watched folder, renamed while it is watched: ${renamedAbove}; the watched folder itself: ${renamedItself}`)
+    watch.check()
+    const before = removed.length
     watch.close()
     watch.close()
     rmSync(join(project, 'made.txt'))
     watch.check()
-    expect(removed).toHaveLength(5)
+    expect(removed).toHaveLength(before)
     // Nothing held: the folder itself can be renamed and removed now.
     renameSync(parent, `${parent}-after`)
     rmSync(`${parent}-after`, { recursive: true })
