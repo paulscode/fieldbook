@@ -1,7 +1,7 @@
 // doctor on Windows: one command through the installed runner (shared's checkWindowsRunner), said as a check of its own.
 import { describe, expect, it } from 'vitest'
 import type { FieldbookPaths, InstallRecord, WindowsRunnerOptions } from '@fieldbook/shared'
-import { windowsOlderCommandsCheck, windowsRunnerRunCheck } from '../src/commands/doctor.ts'
+import { windowsOlderCommandsCheck, windowsRunnerRunCheck, windowsTooManyInnerCheck } from '../src/commands/doctor.ts'
 import type { Io } from '../src/context.ts'
 
 const PATHS = { configDir: 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\config' } as FieldbookPaths
@@ -33,7 +33,7 @@ describe("doctor's note of commands from before a folder's permissions were rene
     const io = { windowsRunningCommands: async () => [{ file: 'x', generation: earlier, pid: 4242, command: 'npm run dev' }, { file: 'y', generation, command: 'npm test' }] } as unknown as Io
     const found = await windowsOlderCommandsCheck(io, paths, record)
     expect(found).toMatchObject({ id: 'windows-older-commands', mark: 'info' })
-    expect(found?.headline).toMatch(/^A command the agent started in C:\\p before Fieldbook last renewed that folder's permissions is still running \(`npm run dev`\)\. Until it ends, it can still write files and folders you moved out of the folder after it started; commands started since cannot\. To stop it: Stop in Fieldbook's panel, .* end process 4242/)
+    expect(found?.headline).toMatch(/^A command the agent started in C:\\p before Fieldbook last renewed that folder's permissions is still running \(`npm run dev`\)\. Until it ends, files and folders moved out of the folder can still be written through it: by it, and by later commands that change what it runs or reloads .* To stop it: Stop in Fieldbook's panel, .* end process 4242/)
   })
 
   it('says nothing where only commands of the present generation run, or none, or they cannot be told', async () => {
@@ -41,5 +41,15 @@ describe("doctor's note of commands from before a folder's permissions were rene
       const io = { windowsRunningCommands: async () => running } as unknown as Io
       expect(await windowsOlderCommandsCheck(io, paths, record)).toBeUndefined()
     }
+  })
+})
+
+describe("doctor's warning of a folder with too many of the person's things to rewrite", () => {
+  it('says it from the record (no agent needed), naming the folder, and that commands still run', () => {
+    const project = { folder: 'C:\\p', real: 'C:\\p', ids: { groupSid: 'S-1-5-21-1', personSid: 'S-1-5-21-2', projectSid: 'S-1-4-1-1-2' }, root: [], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }
+    expect(windowsTooManyInnerCheck({ v: 1, reads: [], projects: [project] })).toBeUndefined()
+    const found = windowsTooManyInnerCheck({ v: 1, reads: [], projects: [{ ...project, tooManyInner: true }] })
+    expect(found).toMatchObject({ id: 'windows-access-inner', mark: 'warn' })
+    expect(found?.headline).toMatch(/^In C:\\p, more than 1000 of your files and folders .* The agent's commands still run there/)
   })
 })

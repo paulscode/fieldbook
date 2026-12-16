@@ -37,7 +37,9 @@ import {
   localAccountSid,
   localGroupSid,
   profileToolFolders,
+  MAX_INNER_RECORDS,
   readAccessRecord,
+  safeText,
   runningCommands,
   windowsOlderCommandsMessage,
   toolFoldersMessage,
@@ -635,6 +637,8 @@ async function windowsSandboxChecks(io: Io, paths: FieldbookPaths, install: Inst
   // Commands that started before their folder's permissions were last renewed, still running: a note.
   const older = await windowsOlderCommandsCheck(io, paths, record)
   if (older !== undefined) checks.push(older)
+  const overCap = windowsTooManyInnerCheck(record)
+  if (overCap !== undefined) checks.push(overCap)
   // D8: tools in the person's profile, which the accounts cannot read.
   const home = env['USERPROFILE']
   if (home !== undefined && /^[A-Za-z]:\\/.test(home)) {
@@ -647,7 +651,8 @@ async function windowsSandboxChecks(io: Io, paths: FieldbookPaths, install: Inst
 /**
  * Doctor's note (`info`: nothing wrong) of commands that started before their folder's permissions were last renewed
  * and still run (their generation held on the folder, project-access.ts): which folder, how many, what they are, that
- * they can still write what the person moved out of it since they started, and how to stop them. Read as the
+ * what was moved out of the folder can still be written through them (by them, and by later commands that change what
+ * they run or reload), and how to stop them. Read as the
  * supervisor reads them (a run file that cannot be deleted runs), so it is said with no agent running too.
  * @returns the check, or `undefined` where none runs.
  */
@@ -657,10 +662,21 @@ export async function windowsOlderCommandsCheck(io: Io, paths: FieldbookPaths, r
     const running = await (io.windowsRunningCommands ?? runningCommands)(accessMarkersDir(paths.stateDir), project.real)
     if (running === 'unknown') continue
     const earlier = running.filter((command) => command.generation !== undefined && command.generation !== project.generation)
-    if (earlier.length > 0) older.push(windowsOlderCommandsMessage(project.real, earlier, { doctor: true }))
+    if (earlier.length > 0) older.push(windowsOlderCommandsMessage(project.real, earlier, { doctor: true, generations: (project.held ?? []).length }))
   }
   if (older.length === 0) return undefined
   return older.length === 1 ? check('windows-older-commands', 'info', older[0] ?? '') : check('windows-older-commands', 'info', `In ${String(older.length)} folders, commands that started before the folder's permissions were last renewed are still running:`, ...older.slice(0, 5))
+}
+
+/**
+ * Doctor's warning where, at a folder's last new permissions, more than MAX_INNER_RECORDS of the person's own things
+ * had permissions of their own that let others' commands write them (left as they were): from the record, so said with
+ * no agent running too.
+ */
+export function windowsTooManyInnerCheck(record: AccessRecord): DoctorCheck | undefined {
+  const tooMany = record.projects.filter((project) => project.tooManyInner === true).map((project) => project.real)
+  if (tooMany.length === 0) return undefined
+  return check('windows-access-inner', 'warn', `In ${tooMany.length === 1 ? tooMany[0] ?? '' : `${String(tooMany.length)} folders`}, more than ${String(MAX_INNER_RECORDS)} of your files and folders have permissions of their own that let others' commands write them; Fieldbook left them as they are. The agent's commands still run there, and those files can be written by its commands of other folders. Change their permissions (let them inherit from their folder), and Fieldbook looks at them again at the folder's next new permissions.`, ...(tooMany.length === 1 ? [] : tooMany.slice(0, 5)))
 }
 
 /**
@@ -757,7 +773,8 @@ async function writeReport(paths: FieldbookPaths, io: Io, found: Found): Promise
     `System: ${systemName(platform, osRelease(), io.macosVersion)} on ${architectureName(process.arch)}${platform === 'darwin' || platform === 'win32' ? '' : `, glibc ${glibcVersion() ?? 'none'}`}; Node ${process.versions.node}`,
     `Folders: data ${paths.dataDir}, config ${paths.configDir}, state ${paths.stateDir}, cache ${paths.cacheDir}, run ${paths.runDir}`,
     '',
-    ...found.checks.flatMap((entry) => [`${entry.mark === 'ok' ? '✓' : entry.mark === 'warn' ? '!' : entry.mark === 'info' ? 'i' : '✗'} ${entry.headline}`, ...entry.lines.map((line) => `    ${line}`)]),
+    // Each line as the terminal shows it: no character a viewer would act on (a command's words come from the agent).
+    ...found.checks.flatMap((entry) => [`${entry.mark === 'ok' ? '✓' : entry.mark === 'warn' ? '!' : entry.mark === 'info' ? 'i' : '✗'} ${safeText(entry.headline)}`, ...entry.lines.map((line) => `    ${safeText(line)}`)]),
     '',
   ]
   const file = join(paths.stateDir, `doctor-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`)
