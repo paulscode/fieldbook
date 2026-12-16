@@ -68,9 +68,10 @@
 //
 // A session's start goes through the folder once for its hard-linked files and its protected paths both (oneLook);
 // at a new generation, Windows goes through it once more carrying the new entries down, and Fieldbook once more for
-// each thing's owner and DACL (settleObjects: 6 s for 26,855 files on Server 2019 with a read for each, as it was,
-// most of a renewal; now one read of both, on the supervisor's thread). The log says how long each took. Nothing walks
-// the folder at each turn of a session.
+// each thing's owner and DACL (settleObjects, the most of a renewal: 6 s for 26,855 files on Server 2019 with a read for
+// each, 0.23 ms a file; one read of both, on the supervisor's thread, takes 0.08-0.12 ms a file, measured on GitHub's
+// Windows runners against 0.23-0.25 ms with two: about 2.5 s for those 26,855). The log says how long each took.
+// Nothing walks the folder at each turn of a session.
 //
 // What is taken back, and when (DECISIONS-AUTONOMOUS, W3): nothing when a session ends (the grant stands); a folder's
 // all when the person forgets it (forget), and every folder's at uninstall (removeAllAccess, which `fieldbook
