@@ -20,11 +20,12 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   permissions (a new project SID) at the first session after the agent starts, and when no session is open there at
   most every ten minutes, so a file or folder you move out of it is not writable by its commands started from then on
   (until then it still is, for as long as a session runs there); a command of the folder still running then (a dev
-  server left in the background) does not hold this up: it keeps its own permissions, so it goes on working, and only
-  it can still write what you moved out, until it ends (as on Linux and macOS a command that had a file open goes on
-  writing it); the panel notes such a command quietly, with **Stop**, and doctor too, and with the setting
-  `fieldbook.windows.stopOlderCommandsOnNewSession` (off by default) a new session in the folder stops them (never a
-  running turn's) and says what it stopped; your own files and folders in it
+  server left in the background) does not hold this up: it keeps its own permissions, so it goes on working, but until
+  it ends what you moved out can still be written through it, by it and by later commands that change what it runs or
+  reloads, and it can make files in a moved-out folder that any command can write later; the panel notes such a
+  command quietly, with **Stop**, and doctor too, and with the setting `fieldbook.windows.stopOlderCommandsOnNewSession`
+  (off by default, kept in the state folder's `windows-settings.json`) a new session in the folder stops them (never a
+  running turn's, nor one whose session the agent did not name) and says what it stopped; your own files and folders in it
   whose permissions let CREATOR OWNER, OWNER RIGHTS or Everyone write them are rewritten at those times too and put back
   by Forget and uninstall (past 1,000 of them in a folder they are left as they are and doctor says so; the folder's
   commands still run); a folder whose parent passes a write to the sandbox (CREATOR OWNER's or OWNER RIGHTS', as at the top of a
