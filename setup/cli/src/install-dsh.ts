@@ -151,13 +151,25 @@ export async function installDsh(options: InstallDshOptions): Promise<string> {
   try {
     await copyFile(join(pinDir, 'package.json'), join(partial, 'package.json'))
     await copyFile(join(pinDir, 'package-lock.json'), join(partial, 'package-lock.json'))
+    // How long each part took, for the log (setup.log): where an install is slow, which part.
+    let since = Date.now()
+    const took = (what: string): void => {
+      const now = Date.now()
+      options.onOutput(`${what}: ${((now - since) / 1000).toFixed(1)} s`)
+      since = now
+    }
     await runNpm(options, partial)
+    took('npm ci')
     const problems = await checkDshVersions(partial, pinDir, version)
     if (problems.length > 0) throw new DshInstallError(`npm finished, but the install is not whole: ${problems.join(' ')}`)
     await restoreSpawnHelper(partial)
+    took("the installed packages' versions checked")
     // The list of what npm installed, for every later check (checkDshInstall).
-    await writeFileAtomic(join(partial, DSH_FILES), await filesList(partial, DSH_FILES), { mode: 0o600 })
+    const list = await filesList(partial, DSH_FILES)
+    await writeFileAtomic(join(partial, DSH_FILES), list, { mode: 0o600 })
+    took(`the list of its ${String(list.split('\n').filter((line) => line !== '').length)} files made`)
     await replace(target, partial)
+    took('moved into place')
     return target
   } finally {
     await rm(partial, { recursive: true, force: true })

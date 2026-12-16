@@ -62,8 +62,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function install(): ReturnType<typeof installDsh> {
-  const output: string[] = []
+function install(output: string[] = []): ReturnType<typeof installDsh> {
   return installDsh({ paths, pinDir, version: '0.2.2-rc.5', nodePath, env: { PATH: process.env['PATH'] }, onOutput: (line) => output.push(line) })
 }
 
@@ -75,6 +74,14 @@ describe('installing the pinned dsh', () => {
     expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual([])
     // Nothing of the install is left beside it.
     expect(readdirSync(paths.dshFolder)).toEqual(['0.2.2-rc.5'])
+  })
+
+  it('says in its output how long each part took: npm, the check of the versions, the list of files, the move', async () => {
+    fakeNpm(NPM_THAT_INSTALLS)
+    const output: string[] = []
+    await install(output)
+    const times = output.filter((line) => / \d+\.\d s$/.test(line)).map((line) => line.replace(/\d+\.\d s$/, 'N s'))
+    expect(times).toEqual(['npm ci: N s', "the installed packages' versions checked: N s", expect.stringMatching(/^the list of its \d+ files made: N s$/), 'moved into place: N s'])
   })
 
   it('leaves nothing when npm fails, and says how it ended', async () => {
