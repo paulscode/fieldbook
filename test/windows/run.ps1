@@ -42,7 +42,9 @@
 # What the live checks wait for in real time is shortened unless -RealTimers: the supervisor's idle renewal of a folder
 # (ten minutes; 20 s here) and its look at held generations (30 s; 3 s here), through FIELDBOOK_WINDOWS_SHORTER_TIMERS,
 # which can only make them shorter (shared/src/windows/project-access.ts), set for the supervisors started at those
-# checks; the same code runs, sooner. -RealTimers waits the product's own ten minutes, as a person's computer would.
+# checks: rotateEveryMs for the one supervisor of the idle check, then heldCheckMs=3000 from idle-agent-start on, for
+# every supervisor started after it in that run (renewal, setup, all); the same code runs, sooner. -RealTimers waits
+# the product's own timers (ten minutes, 30 s), as a person's computer would; CI passes it in a release's run (all).
 #
 # It may be run again in the same folder: what an earlier run made there is removed first, links as links.
 #
@@ -59,7 +61,10 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 
-if (-not $IsWindows -and $PSVersionTable.PSVersion.Major -ge 6) { throw 'run.ps1: this is the Windows test; test/macos/run.sh and test/vm/run.sh are the others.' }
+# PowerShell 7 (pwsh) only: Windows PowerShell 5.1's Remove-Item -Recurse can follow a junction, and the removals here
+# are written for 7's link handling (RemoveLeftover never follows one either way).
+if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'run.ps1: run it with PowerShell 7 (pwsh -File test/windows/run.ps1 ...), not Windows PowerShell.' }
+if (-not $IsWindows) { throw 'run.ps1: this is the Windows test; test/macos/run.sh and test/vm/run.sh are the others.' }
 if (-not (Test-Path -LiteralPath (Join-Path $Setup 'setup.ps1'))) { throw "run.ps1: there is no setup.ps1 in $Setup." }
 if ($Part -ne 'install-only') {
   if (-not $Server) { throw 'run.ps1: give the server (-Server URL).' }
@@ -78,17 +83,43 @@ $logs = Join-Path $Dir 'logs'
 $project = Join-Path $Dir 'project'
 $outside = Join-Path $Dir 'outside.txt'
 
+# What of Fieldbook's is on this computer, from an administrator's side: accounts, group, record, network filters.
+function SandboxState {
+  $state = [ordered]@{}
+  foreach ($name in 'fieldbook-sandbox', 'fieldbook-sandboxnet') { $state[$name] = [bool](Get-LocalUser -Name $name -ErrorAction SilentlyContinue) }
+  $state['group'] = [bool](Get-LocalGroup -Name 'fieldbook-sandboxes' -ErrorAction SilentlyContinue)
+  $state['record'] = Test-Path 'HKLM:\SOFTWARE\Fieldbook\Sandbox'
+  $xml = Join-Path ([IO.Path]::GetTempPath()) "fieldbook-wfp-$([Guid]::NewGuid().ToString('N')).xml"
+  & netsh wfp show filters file=$xml | Out-Null
+  # Fieldbook's provider (sandbox-elevated.ps1) names each of its filters.
+  $state['filters'] = ([regex]::Matches((Get-Content -LiteralPath $xml -Raw), '(?i)<providerKey>\{c9108399-3a3e-4db7-967e-e3420f330527\}</providerKey>')).Count
+  Remove-Item -LiteralPath $xml -Force -ErrorAction SilentlyContinue
+  return $state
+}
+# 1. Before, first: with the sandbox on this computer nothing here can be told apart from what a sandboxed command made,
+# so nothing is removed or made (no sandbox account can then race the removals below).
+$before = SandboxState
+if ($before['fieldbook-sandbox'] -or $before['fieldbook-sandboxnet'] -or $before['group'] -or $before['record'] -or $before['filters'] -gt 0) {
+  throw "run.ps1: the sandbox is on this computer before setup ($(($before.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')): uninstall it first. Nothing was removed or made."
+}
+
 # What an earlier run left, removed before anything is made again (a junction made where one is fails, and a file
 # left from before would pass a check for this run's). A link (junction, symbolic link) is removed itself, never
 # followed: what it leads to (outside the folder, by design) is left alone; a folder's entries go first, the same way.
 function RemoveLeftover([string]$Path) {
-  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-  if ($null -eq $item) { return }
+  try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+  catch [System.Management.Automation.ItemNotFoundException] { return }
+  catch { throw "run.ps1: what an earlier run left at $Path cannot be looked at, so it is not removed: $($_.Exception.Message)" }
   if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
     if ($item.PSIsContainer) { [IO.Directory]::Delete($item.FullName, $false) } else { [IO.File]::Delete($item.FullName) }
     return
   }
-  if ($item.Attributes -band [IO.FileAttributes]::ReadOnly) { $item.Attributes = $item.Attributes -band -bnot [IO.FileAttributes]::ReadOnly }
+  if ($item.Attributes -band [IO.FileAttributes]::ReadOnly) {
+    # A file's attributes are the file's, not its name's: never cleared on one with another name (a hard link), which
+    # may be outside -Dir.
+    if (-not $item.PSIsContainer -and $item.LinkType -eq 'HardLink') { throw "run.ps1: $Path, left by an earlier run, is read-only and has another name (a hard link), so it is not changed: remove it yourself." }
+    $item.Attributes = $item.Attributes -band -bnot [IO.FileAttributes]::ReadOnly
+  }
   if ($item.PSIsContainer) {
     foreach ($child in @([IO.Directory]::EnumerateFileSystemEntries($item.FullName))) { RemoveLeftover $child }
     [IO.Directory]::Delete($item.FullName, $false)
@@ -98,7 +129,6 @@ function RemoveLeftover([string]$Path) {
 foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-dir-outside') {
   RemoveLeftover (Join-Path $Dir $name)
 }
-foreach ($leftover in @(Get-ChildItem -LiteralPath "$env:SystemDrive\" -Directory -Force -Filter 'fbw6-co-*' -ErrorAction SilentlyContinue)) { RemoveLeftover $leftover.FullName }
 New-Item -ItemType Directory -Force -Path $logs, $project | Out-Null
 
 $script:failed = New-Object System.Collections.Generic.List[string]
@@ -109,6 +139,20 @@ function Note([string]$Text) {
 }
 function Fail([string]$Text) { $script:failed.Add($Text); Note "FAILED: $Text" }
 Note "part $Part$(if ($RealTimers) { ', with the real timers' } else { '' }), in $Dir"
+# T2's folders from an earlier run, at the top of the system drive: only those owned by this account or by the
+# Administrators (made by this script), each first given an owner-only DACL that nothing below inherits past (so no
+# other account can put a junction in it while it is walked); the others are left, and said.
+$me = [Security.Principal.WindowsIdentity]::GetCurrent()
+foreach ($leftover in @(Get-ChildItem -LiteralPath "$env:SystemDrive\" -Directory -Force -Filter 'fbw6-co-*' -ErrorAction SilentlyContinue)) {
+  if ($leftover.Attributes -band [IO.FileAttributes]::ReparsePoint) { Note "left alone: $($leftover.FullName), a link"; continue }
+  $owner = try { (Get-Acl -LiteralPath $leftover.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { '' }
+  if ($owner -ne $me.User.Value -and $owner -ne 'S-1-5-32-544') { Note "left alone: $($leftover.FullName), owned by $owner, not by this account or the Administrators"; continue }
+  $acl = New-Object Security.AccessControl.DirectorySecurity
+  $acl.SetAccessRuleProtection($true, $false)
+  $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($me.User, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+  Set-Acl -LiteralPath $leftover.FullName -AclObject $acl
+  RemoveLeftover $leftover.FullName
+}
 # Seed protected paths before Fieldbook's first project scan. The W6 probe then tests writes to paths with their deny
 # entries already applied, rather than treating creation of a new protected name as a blocked write.
 New-Item -ItemType Directory -Force -Path (Join-Path $project '.git\hooks'), (Join-Path $project '.vscode') | Out-Null
@@ -165,27 +209,13 @@ function Step([string]$Label, [string]$File, [string[]]$Arguments, [string]$Work
 $script:times = ''
 function Log([string]$Label) { return Get-Content -LiteralPath (Join-Path $logs "$Label.txt") -Raw -ErrorAction SilentlyContinue }
 
-# What of Fieldbook's is on this computer, from an administrator's side: accounts, group, record, network filters.
-function SandboxState {
-  $state = [ordered]@{}
-  foreach ($name in 'fieldbook-sandbox', 'fieldbook-sandboxnet') { $state[$name] = [bool](Get-LocalUser -Name $name -ErrorAction SilentlyContinue) }
-  $state['group'] = [bool](Get-LocalGroup -Name 'fieldbook-sandboxes' -ErrorAction SilentlyContinue)
-  $state['record'] = Test-Path 'HKLM:\SOFTWARE\Fieldbook\Sandbox'
-  $xml = Join-Path $logs "wfp-$([Guid]::NewGuid().ToString('N')).xml"
-  & netsh wfp show filters file=$xml | Out-Null
-  # Fieldbook's provider (sandbox-elevated.ps1) names each of its filters.
-  $state['filters'] = ([regex]::Matches((Get-Content -LiteralPath $xml -Raw), '(?i)<providerKey>\{c9108399-3a3e-4db7-967e-e3420f330527\}</providerKey>')).Count
-  Remove-Item -LiteralPath $xml -Force -ErrorAction SilentlyContinue
-  return $state
-}
 function UserPath { return [string](Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
 # The project's owner and DACL, without the DACL's auto-inherited flag (AI), which taking the entries back leaves set:
 # it says how the entries came, not who may do what.
 function ProjectSecurity { return ((Get-Acl -LiteralPath $project).Sddl -replace 'D:(P?)AI', 'D:$1') }
 function StoreSecurity { return ((Get-Acl -LiteralPath $personStore).Sddl -replace 'D:(P?)AI', 'D:$1') }
 
-# 1. Before.
-$before = SandboxState
+# 1. Before (looked at first, above).
 Note "before: $(($before.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
 if ($before['fieldbook-sandbox'] -or $before['group'] -or $before['record'] -or $before['filters'] -gt 0) { Fail 'the sandbox is on this computer before setup' }
 if (Test-Path -LiteralPath $root) { Fail "$root is there before setup" }
@@ -634,9 +664,12 @@ if ($renewal) {
   if (-not $generationThree -or $generationThree -eq $generationTwo) { Fail 'the folder was given no new generation at the first session after the next restart' }
   Note "a command outliving its session: $ticks of 45 lines written across a restart, a session and the folder's new generation (its own held)"
 
-  # With no session or run file, an idle folder must get a new generation on the supervisor's timer, not before. The
-  # supervisor is kept up and the saved generation polled: the real timer of the running supervisor, ten minutes, or
-  # (unless -RealTimers) the shorter one it was started with, which its log must say it took.
+  # With no session or run file, an idle folder must get a new generation on the supervisor's timer: not before it, and
+  # not long after. The supervisor is kept up and the saved generation polled; how long the folder kept its generation
+  # is told by the supervisor's own clock: the time between the starts of the two grants under a new generation its log
+  # says (each line's time less the milliseconds it says the grant took), bg-after's and the idle one. The timer is the
+  # running supervisor's: ten minutes, or (unless -RealTimers) the shorter one it was started with, which its log must
+  # say it took.
   if (-not $RealTimers) {
     $timerSaid = "$shorterVariable`: rotateEveryMs $($rotateSeconds * 1000) ms"
     if ((Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue) -notlike "*$timerSaid*") { Fail "the supervisor's log does not say it took the shorter idle renewal ($timerSaid)" }
@@ -644,9 +677,16 @@ if ($renewal) {
   $idleGeneration = GenerationOf $bg
   while ($idleWatch.Elapsed.TotalSeconds -lt ($rotateSeconds + 120) -and (GenerationOf $bg) -eq $idleGeneration) { Start-Sleep -Milliseconds 500 }
   $generationIdle = GenerationOf $bg
+  $grants = @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue | ForEach-Object {
+      $m = [regex]::Match($_, '^(\S+) supervisor: windows access: (.*): granted under a new generation.* in (\d+) ms \(')
+      if ($m.Success -and (Split-Path -Leaf $m.Groups[2].Value) -eq (Split-Path -Leaf $bg)) { [DateTimeOffset]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture).AddMilliseconds(-[double]$m.Groups[3].Value) }
+    })
+  $kept = if ($grants.Count -ge 2) { ($grants[-1] - $grants[-2]).TotalSeconds } else { -1 }
   if (-not $generationIdle -or $generationIdle -eq $idleGeneration) { Fail "the idle folder did not get a new generation within $($rotateSeconds + 120) s (its timer: $rotateSeconds s)" }
-  elseif ($idleWatch.Elapsed.TotalSeconds -lt $rotateSeconds) { Fail "the idle folder rotated too soon ($([int]$idleWatch.Elapsed.TotalSeconds) s after the last generation; its timer: $rotateSeconds s)" }
-  else { Note "idle rotation: generation changed after $([int]$idleWatch.Elapsed.TotalSeconds) s with no session or run file (the supervisor's timer: $rotateSeconds s$(if ($RealTimers) { ', the real one' } else { ', shortened for the test' }))" }
+  elseif ($kept -lt 0) { Fail "the supervisor's log does not say the folder's last two grants under a new generation ($($grants.Count) found)" }
+  elseif ($kept -lt $rotateSeconds - 1) { Fail "the idle folder was renewed too soon: $([math]::Round($kept, 1)) s after its last generation (its timer: $rotateSeconds s)" }
+  elseif ($kept -gt $rotateSeconds + 15) { Fail "the idle folder was renewed too late: $([math]::Round($kept, 1)) s after its last generation (its timer: $rotateSeconds s)" }
+  else { Note "idle rotation: generation changed $([math]::Round($kept, 1)) s after the last one by the supervisor's clock ($([int]$idleWatch.Elapsed.TotalSeconds) s by this script's) with no session or run file (the supervisor's timer: $rotateSeconds s$(if ($RealTimers) { ', the real one' } else { ', shortened for the test' }))" }
   # The next supervisor without the shorter renewal (a folder renewed under the checks after would change what they
   # read), with the shorter look at held generations (unless -RealTimers), for every start from now on.
   $code = Step 'idle-agent-stop' $fieldbook @('agent', 'stop')
@@ -664,7 +704,7 @@ if ($renewal) {
   # notes the command; once it has ended, the old generation's entry must leave the folder and the record.
   SandboxSession 'bg-forever-grant' $bg 'Set-Content -LiteralPath bg-forever-file.txt -Value granted; $null = New-Item -ItemType Directory -Force -Path bg-forever-dir'
   $foreverDirOutside = Join-Path $Dir 'bg-forever-dir-outside'
-  if (Test-Path -LiteralPath $foreverDirOutside) { Remove-Item -LiteralPath $foreverDirOutside -Recurse -Force }
+  RemoveLeftover $foreverDirOutside
   $generationForever = GenerationOf $bg
   $foreverInside = Join-Path $bg 'bg-forever-file.txt'
   $foreverOutside = Join-Path $Dir 'bg-forever-outside.txt'
@@ -802,11 +842,14 @@ if ($renewal) {
   # running after 5000ms; moved to background job"), so its runner and run file stay until it ends; once it has
   # ended (fieldbook run waits for it), no run file may be left, or the folder would never get a new generation.
   $markers = Join-Path $root 'state\windows-access'
-  # It sleeps 15 s: well past its 5 s limit, so that dsh moves it to the background first.
-  SandboxSession 'bg-timeout' $bg 'Set-Content -LiteralPath bg-timeout.txt -Value started; Start-Sleep -Seconds 15' -TimeoutMs 5000 -AnyExit
+  # It sleeps 15 s, well past its 5 s limit, then says it is done: dsh must have moved it to the background (its answer
+  # says so) and let it run to its end.
+  SandboxSession 'bg-timeout' $bg 'Set-Content -LiteralPath bg-timeout.txt -Value started; Start-Sleep -Seconds 15; Add-Content -LiteralPath bg-timeout.txt -Value done' -TimeoutMs 5000 -AnyExit
+  if ((Log 'bg-timeout') -notmatch 'moved to background job') { Fail "dsh did not say it moved the command past its time limit to the background (logs\bg-timeout.txt)" }
   $leftRun = @()
   foreach ($i in 1..30) { $leftRun = @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue); if ($leftRun.Count -eq 0) { break }; Start-Sleep 1 }
-  if (-not (Test-Path -LiteralPath (Join-Path $bg 'bg-timeout.txt'))) { Note 'the command dsh was to time out did not start' }
+  foreach ($i in 1..30) { if ((Get-Content -LiteralPath (Join-Path $bg 'bg-timeout.txt') -ErrorAction SilentlyContinue) -contains 'done') { break }; Start-Sleep 1 }
+  if ((Get-Content -LiteralPath (Join-Path $bg 'bg-timeout.txt') -ErrorAction SilentlyContinue) -notcontains 'done') { Fail "the command past its time limit did not run to its end in the background (bg-timeout.txt holds: $((Get-Content -LiteralPath (Join-Path $bg 'bg-timeout.txt') -Raw -ErrorAction SilentlyContinue)))" }
   if ($leftRun.Count -gt 0) { Fail "a run file is left after a command past its time limit (moved to the background) ended: $($leftRun.Name -join ', ')" } else { Note 'a command past its time limit, moved to the background by dsh, left no run file once it ended' }
 
   # 4c. The supervisor ended hard. Windows ends what a process started with it, through the job Node puts its children
@@ -851,6 +894,12 @@ if ($renewal) {
     if ($null -ne $stand -and -not $stand.HasExited) { & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /T /F /PID $stand.Id | Out-Null }
   }
 
+
+  # As at 3b's end in the live part: no command the runner failed, in a note or in the supervisor's log.
+  $notes = @(Get-ChildItem -LiteralPath (Join-Path $root 'state\windows-access\runner-notes') -File -ErrorAction SilentlyContinue)
+  if ($notes.Count -gt 0) { Fail "the sandbox's runner failed $($notes.Count) command(s): $((Get-Content -LiteralPath $notes[0].FullName -Raw).Trim())" }
+  $logText = Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue
+  if ($logText -match 'windows runner: ') { Fail "the supervisor's log says the sandbox's runner failed a command: $(([regex]::Match($logText, 'windows runner: [^\r\n]*')).Value)" }
 }
 
 # Step 5 (live).
@@ -881,7 +930,7 @@ if ($connected) {
     $after = (Get-Acl -LiteralPath $folder).Sddl -replace 'D:(P?)AI', 'D:$1'
     if ($after -ne $securityBefore[$folder]) { Fail "the permissions of $folder are not as they were: before $($securityBefore[$folder]), after $after" }
   }
-  if ($coRoot) { Remove-Item -LiteralPath $coRoot -Recurse -Force -ErrorAction SilentlyContinue }
+  if ($coRoot) { try { RemoveLeftover $coRoot } catch { Note "T2's folder $coRoot could not be removed: $($_.Exception.Message)" } }
   $storeAfter = StoreSecurity
   if ($storeAfter -ne $storeBefore) { Fail "the permissions of the file outside the project that the person's hard link names are not as they were: before $storeBefore, after $storeAfter" }
   $left = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) })

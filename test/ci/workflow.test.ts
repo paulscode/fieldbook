@@ -184,9 +184,13 @@ describe("the macOS job", () => {
     // Every step on one runner in a release's run (inputs.required), steps 1 to 6 elsewhere, on two runners (live and
     // renewal, each with its own setup); each leg says it ran, by its part's own name (the legs' outputs are merged).
     const windowsJob = ci.jobs['windows'] as Job & { outputs?: Record<string, string>; strategy?: { 'fail-fast'?: boolean; matrix?: Record<string, string> } }
-    expect(windowsJob.strategy?.matrix?.['part']).toBe(`\${{ fromJSON(inputs.required && '["all"]' || '["live", "renewal"]') }}`)
+    // Only the live leg where the end-to-end tests do not run (no second runner for nothing).
+    expect(windowsJob.strategy?.matrix?.['part']).toBe(`\${{ fromJSON(inputs.required && '["all"]' || (needs.changes.outputs.e2e == 'true' && '["live", "renewal"]' || '["live"]')) }}`)
     expect(windowsJob.strategy?.['fail-fast']).toBe(false)
-    expect(e2eStep('windows')?.env).toEqual({ PART: '${{ matrix.part }}' })
+    // A release's run waits the supervisor's real timers (-RealTimers): the ten-minute idle renewal runs there.
+    expect(e2eStep('windows')?.env).toEqual({ PART: '${{ matrix.part }}', REAL_TIMERS: "${{ inputs.required && 'true' || '' }}" })
+    expect(e2eStep('windows')?.run).toContain(`if ($env:REAL_TIMERS -eq 'true') { $timers['RealTimers'] = $true }`)
+    expect(e2eStep('windows')?.run).toContain('./test/windows/run.ps1 -Part $env:PART @timers ')
     expect(e2eStep('windows')?.run).toContain(`if ($code -eq 0) { 'ran=true', "part=$env:PART", "$env:PART=true" | Add-Content -LiteralPath $env:GITHUB_OUTPUT }`)
     expect(windowsJob.outputs?.['part']).toBe('${{ steps.e2e.outputs.part }}')
     expect(windowsJob.outputs?.['live']).toBe('${{ steps.e2e.outputs.live }}')

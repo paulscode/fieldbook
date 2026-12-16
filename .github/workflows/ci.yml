@@ -709,7 +709,9 @@ jobs:
     # (outputs.e2e, and outputs.live or outputs.renewal), which the gate checks; step 7, the install alone, runs at
     # the same time in windows-install-only. A release's run (release.yml's call, inputs.required) runs every step on
     # one runner instead (-Part all), so that a release always installs again on the computer a full uninstall has
-    # just left, and windows-install-only does not run. The unit and native tests run in the live leg (and all).
+    # just left, and windows-install-only does not run; that run waits the supervisor's real ten-minute idle renewal
+    # (-RealTimers), the others a shortened one. Where the end-to-end tests do not run, only the live leg runs (the
+    # unit and native tests are in it, and in all).
 
     needs: changes
     if: >-
@@ -721,7 +723,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.required && '["all"]' || '["live", "renewal"]') }}
+        # The renewal leg only where the end-to-end tests run (its runner would do nothing else); live always (the unit
+        # and native tests are in it).
+        part: ${{ fromJSON(inputs.required && '["all"]' || (needs.changes.outputs.e2e == 'true' && '["live", "renewal"]' || '["live"]')) }}
     # Measured (run 49854766226, before the split): the install from nothing 1067 s (npm writing on C: 951 s), the
     # uninstall 147 s, the job 37.5 minutes, 10 of them the real idle renewal (now 20 s: FIELDBOOK_WINDOWS_SHORTER_TIMERS).
     timeout-minutes: ${{ inputs.required && 100 || 55 }}
@@ -805,6 +809,9 @@ jobs:
         shell: pwsh
         env:
           PART: ${{ matrix.part }}
+          # A release's run waits the supervisor's real timers (the ten-minute idle renewal); elsewhere they are
+          # shortened (FIELDBOOK_WINDOWS_SHORTER_TIMERS, which can only shorten them).
+          REAL_TIMERS: ${{ inputs.required && 'true' || '' }}
         run: |
           $token = Join-Path $env:RUNNER_TEMP 'outcrop-token'
           $fakeArgs = @{
@@ -816,7 +823,9 @@ jobs:
           $fake = Start-Process @fakeArgs -WindowStyle Hidden -PassThru
           foreach ($i in 1..30) { try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18088/health | Out-Null; break } catch { Start-Sleep 1 } }
           try {
-            ./test/windows/run.ps1 -Part $env:PART -Setup dist/setup-windows -Server http://127.0.0.1:18088 -Token $token -Dir (Join-Path $env:RUNNER_TEMP 'windows-setup')
+            $timers = @{}
+            if ($env:REAL_TIMERS -eq 'true') { $timers['RealTimers'] = $true }
+            ./test/windows/run.ps1 -Part $env:PART @timers -Setup dist/setup-windows -Server http://127.0.0.1:18088 -Token $token -Dir (Join-Path $env:RUNNER_TEMP 'windows-setup')
             $code = $LASTEXITCODE
           } finally { Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue }
           if ($code -eq 0) { 'ran=true', "part=$env:PART", "$env:PART=true" | Add-Content -LiteralPath $env:GITHUB_OUTPUT }
