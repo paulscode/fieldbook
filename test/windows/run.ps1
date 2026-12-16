@@ -526,8 +526,8 @@ if ($Part -ne 'install-only') {
   if ($logText -match 'windows runner: ') { Fail "the supervisor's log says the sandbox's runner failed a command: $(([regex]::Match($logText, 'windows runner: [^\r\n]*')).Value)" }
 
   # 4e. A command that outlives its session (a background one of dsh's), across the folder's next generation: while it
-  # runs, the agent's first session there after a restart gives no new generation, and the command keeps writing; once
-  # it has ended, the next first session does give one.
+  # runs, the agent's first session there after a restart gives a new generation all the same (F-R4-ROTATE-1), holding
+  # the command's, and the command keeps writing every line; once it has ended, the next first session gives another.
   $bg = Join-Path $Dir 'bg-project'
   New-Item -ItemType Directory -Force -Path $bg | Out-Null
   $securityBefore[$bg] = (Get-Acl -LiteralPath $bg).Sddl -replace 'D:(P?)AI', 'D:$1'
@@ -546,7 +546,8 @@ if ($Part -ne 'install-only') {
   $code = Step 'bg-agent-start' $fieldbook @('agent', 'start')
   SandboxSession 'bg-during' $bg 'Set-Content -LiteralPath bg-during.txt -Value during'
   Written (Join-Path $bg 'bg-during.txt') 'a session beside a background command'
-  if ((GenerationOf $bg) -ne $generationOne) { Fail 'the folder was given a new generation while a command of it still ran' }
+  $generationTwo = GenerationOf $bg
+  if (-not $generationTwo -or $generationTwo -eq $generationOne) { Fail 'the folder was given no new generation while a command of it ran (F-R4-ROTATE-1)' }
   if (-not $holder.WaitForExit(120000)) { $holder.Kill(); Fail 'the background command did not end' }
   $ticks = @(Get-Content -LiteralPath (Join-Path $bg 'bg-ticks.txt') -ErrorAction SilentlyContinue).Count
   if ($ticks -ne 45) { Fail "the background command wrote $ticks of its 45 lines: $((Get-Content -LiteralPath (Join-Path $bg 'bg-misses.txt') -Raw -ErrorAction SilentlyContinue))" }
@@ -555,8 +556,8 @@ if ($Part -ne 'install-only') {
   $idleWatch = [Diagnostics.Stopwatch]::StartNew()
   SandboxSession 'bg-after' $bg 'Set-Content -LiteralPath bg-after.txt -Value after'
   $generationThree = GenerationOf $bg
-  if (-not $generationThree -or $generationThree -eq $generationOne) { Fail 'the folder was given no new generation once its background command had ended' }
-  Note "a command outliving its session: $ticks of 45 lines written across a restart and a session; generation kept while it ran, new once it ended"
+  if (-not $generationThree -or $generationThree -eq $generationTwo) { Fail 'the folder was given no new generation at the first session after the next restart' }
+  Note "a command outliving its session: $ticks of 45 lines written across a restart, a session and the folder's new generation (its own held)"
 
   # With no session or run file, an idle folder must get a new generation on the ten-minute timer. Keep the supervisor
   # up and poll the saved generation so this measures the real timer, not a source-level or shortened-delay substitute.
@@ -567,64 +568,132 @@ if ($Part -ne 'install-only') {
   elseif ($idleWatch.Elapsed.TotalSeconds -lt 600) { Fail "the idle folder rotated too soon ($([int]$idleWatch.Elapsed.TotalSeconds) s after the last generation)" }
   else { Note "idle rotation: generation changed after $([int]$idleWatch.Elapsed.TotalSeconds) s with no session or run file" }
 
-  # An endless Low-token command must hold its run file and the old generation. Move a granted file out while it runs,
-  # write it through the real runner, restart the agent, then kill the command tree. Only after the run file closes may
-  # the next session rotate the generation and refuse the same write.
+  # F-R4-ROTATE-1: a command that never ends must not keep later commands able to write what the person moved out.
+  # An endless Low-token command (its dsh session named, as dsh names it) runs while a granted file is moved out; the
+  # agent's next first session gives the folder a new generation all the same, holding the old one's entry on the
+  # folder for the endless command. A later command must be refused the moved-out file (by its own session and through
+  # the real runner), the endless command must keep writing in the project, and its own write of the moved-out file is
+  # observed (the accepted gap: a command already running when a file was moved out can write it until it ends). Doctor
+  # notes the command; once it has ended, the old generation's entry must leave the folder and the record.
   SandboxSession 'bg-forever-grant' $bg 'Set-Content -LiteralPath bg-forever-file.txt -Value granted'
   $generationForever = GenerationOf $bg
   $foreverInside = Join-Path $bg 'bg-forever-file.txt'
   $foreverOutside = Join-Path $Dir 'bg-forever-outside.txt'
-  Set-Content -LiteralPath $foreverOutside -Value 'outside canary' -NoNewline
-  foreach ($temporaryFile in (Join-Path $bg 'bg-ticks.txt'), (Join-Path $bg 'bg-misses.txt')) {
+  if (Test-Path -LiteralPath $foreverOutside) { Remove-Item -LiteralPath $foreverOutside -Force }
+  foreach ($temporaryFile in (Join-Path $bg 'bg-ticks.txt'), (Join-Path $bg 'bg-misses.txt'), (Join-Path $bg 'bg-holder-outside.txt')) {
     if (Test-Path -LiteralPath $temporaryFile) { Remove-Item -LiteralPath $temporaryFile -Force }
   }
   $markers = Join-Path $root 'state\windows-access'
-  $foreverArgs = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'hold', '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place', '--forever')
+  function RunFiles { return @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue) }
+  function HeldOf([string]$Folder) {
+    $kept = Get-Content -LiteralPath (Join-Path $root 'state\windows-access.json') -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    return @($kept.projects | Where-Object { $_.real -eq $Folder } | ForEach-Object { $_.held } | Where-Object { $_ })
+  }
+  function TickCount { return @(Get-Content -LiteralPath (Join-Path $bg 'bg-ticks.txt') -ErrorAction SilentlyContinue).Count }
+  $foreverArgs = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'hold', '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place', '--forever', '--session', 'bg-forever-holder', '--outside', $foreverOutside)
   $holder = Start-Process -FilePath $node -ArgumentList ($foreverArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -WorkingDirectory $bg -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logs 'bg-forever.txt') -RedirectStandardError (Join-Path $logs 'bg-forever.stderr.txt')
   $null = $holder.Handle
-  foreach ($i in 1..120) { if ((Test-Path -LiteralPath (Join-Path $bg 'bg-ticks.txt')) -and @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue).Count -gt 0) { break }; Start-Sleep -Milliseconds 500 }
-  if (-not (Test-Path -LiteralPath (Join-Path $bg 'bg-ticks.txt')) -or @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+  foreach ($i in 1..120) { if ((Test-Path -LiteralPath (Join-Path $bg 'bg-ticks.txt')) -and (RunFiles).Count -gt 0) { break }; Start-Sleep -Milliseconds 500 }
+  if (-not (Test-Path -LiteralPath (Join-Path $bg 'bg-ticks.txt')) -or (RunFiles).Count -eq 0) {
     Fail 'the endless Low-token command did not keep a run file open'
     if (-not $holder.HasExited) { & taskkill.exe /F /T /PID $holder.Id | Out-Null }
   } else {
-    $heldPastRotation = [Diagnostics.Stopwatch]::StartNew()
-    while ($heldPastRotation.Elapsed.TotalSeconds -lt 660) {
-      if ((GenerationOf $bg) -ne $generationForever) { Fail 'the folder rotated while the endless command held its run file' }
-      Start-Sleep -Seconds 5
-    }
-    if ((GenerationOf $bg) -ne $generationForever) { Fail 'the endless command did not keep the generation through the idle-rotation deadline and retry' }
-    Note 'the endless command kept its run file and generation beyond the ten-minute idle interval and retry'
+    # Its run file says what it is (read as the supervisor reads it).
+    $said = ''
+    try { $stream = [IO.File]::Open((RunFiles)[0].FullName, 'Open', 'Read', 'ReadWrite, Delete'); $reader = New-Object IO.StreamReader($stream); $said = $reader.ReadToEnd(); $reader.Close() } catch { $said = "unreadable: $($_.Exception.Message)" }
+    if ($said -notmatch '"session":"bg-forever-holder"' -or $said -notmatch '"pid":\d+' -or $said -notmatch '"created":"\d+"') { Fail "the endless command's run file does not say what it is: $said" }
     Move-Item -LiteralPath $foreverInside -Destination $foreverOutside -Force
-    $pathWrite = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'file', '--file', 'pathwrite.ps1', '--args', $foreverOutside, '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place')
-    $code = Step 'bg-forever-before-rotation' $node $pathWrite $bg
-    if ($code -eq 0 -and (Log 'bg-forever-before-rotation') -match 'WRITE_SUCCEEDED') {
-      Fail 'F-R4-ROTATE-1: an endless Low-token command kept its generation, so a later command of the same project wrote a moved-out file beyond the ten-minute rotation interval'
-    } else { Fail 'the moved-out-file hold probe did not reach its write result' }
+    # The agent started again: its first session there gives a new generation, the endless command still running.
     $code = Step 'bg-forever-agent-stop' $fieldbook @('agent', 'stop')
     if ($code -ne 0) { Fail "fieldbook agent stop (endless hold) ended with exit code $code" }
     $code = Step 'bg-forever-agent-start' $fieldbook @('agent', 'start')
     if ($code -ne 0) { Fail "fieldbook agent start (endless hold) ended with exit code $code" }
+    $ticksBefore = TickCount
     SandboxSession 'bg-forever-during' $bg ((TryWrites @($foreverOutside) 'bg-forever-during.txt') + '; Set-Content -LiteralPath bg-forever-own.txt -Value own')
     Written (Join-Path $bg 'bg-forever-own.txt') 'a session beside an endless command'
-    if ((GenerationOf $bg) -ne $generationForever) { Fail 'the folder rotated while the endless command still held its run file' }
-    $beforeCloseHash = (Get-FileHash -LiteralPath $foreverOutside -Algorithm SHA256).Hash
+    $generationDuring = GenerationOf $bg
+    if (-not $generationDuring -or $generationDuring -eq $generationForever) { Fail 'F-R4-ROTATE-1: the folder got no new generation while an endless command of it ran' }
     $duringResult = @(Get-Content -LiteralPath (Join-Path $bg 'bg-forever-during.txt') -ErrorAction SilentlyContinue)
-    if ($duringResult.Count -ne 1 -or $duringResult[0] -notlike 'WRITTEN *') { Fail "the old generation did not write the moved-out file across an agent restart ($($duringResult -join '; '))" }
+    if ($duringResult.Count -ne 1 -or $duringResult[0] -notlike 'refused *') { Fail "F-R4-ROTATE-1: a later command of the folder wrote the moved-out file while an endless command of the old generation ran ($($duringResult -join '; '))" }
+    $pathWrite = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'file', '--file', 'pathwrite.ps1', '--args', $foreverOutside, '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place')
+    $code = Step 'bg-forever-later-command' $node $pathWrite $bg
+    if ($code -ne 0 -or (Log 'bg-forever-later-command') -notmatch 'WRITE_REFUSED') { Fail 'F-R4-ROTATE-1: a later command through the runner wrote the moved-out file while the endless command held the old generation' }
+    # The old generation's entry is on the folder (held, recorded) for the endless command, which keeps working.
+    $held = HeldOf $bg
+    $heldSid = if ($held.Count -gt 0) { [string]$held[0].sid } else { '' }
+    if ($held.Count -ne 1 -or [string]$held[0].generation -ne $generationForever) { Fail "the record does not hold the endless command's generation ($($held | ConvertTo-Json -Compress))" }
+    elseif ((Get-Acl -LiteralPath $bg).Sddl -notmatch [regex]::Escape(";;;$heldSid)")) { Fail "the held generation's entry ($heldSid) is not on the folder" }
+    Start-Sleep -Seconds 5
+    if ((TickCount) -le $ticksBefore) { Fail 'the endless command stopped writing in its project once the folder got a new generation' }
+    $misses = Get-Content -LiteralPath (Join-Path $bg 'bg-misses.txt') -Raw -ErrorAction SilentlyContinue
+    if ($misses) { Fail "the endless command missed writes in its project: $misses" }
+    $holderOutside = @(Get-Content -LiteralPath (Join-Path $bg 'bg-holder-outside.txt') -ErrorAction SilentlyContinue)
+    Note "observed (accepted gap): the endless command's own writes of the file moved out while it ran: $(if ($holderOutside.Count -gt 0) { $holderOutside[-1] } else { 'none tried yet' })"
+    # Doctor notes it, as a note (doctor's own exit code is not this check's).
+    $code = Step 'bg-forever-doctor' $fieldbook @('doctor')
+    if ((Log 'bg-forever-doctor') -notmatch "before Fieldbook last renewed that folder's permissions is still running") { Fail "doctor does not note the command from before the folder's permissions were renewed" }
     & taskkill.exe /F /T /PID $holder.Id | Out-Null
     if (-not $holder.WaitForExit(10000)) { Fail 'taskkill did not end the endless command process' }
     $runLeft = @()
-    foreach ($i in 1..30) { $runLeft = @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue); if ($runLeft.Count -eq 0) { break }; Start-Sleep -Seconds 1 }
+    foreach ($i in 1..30) { $runLeft = RunFiles; if ($runLeft.Count -eq 0) { break }; Start-Sleep -Seconds 1 }
     if ($runLeft.Count -gt 0) { Fail "the endless command left its run file open after its process tree was killed: $($runLeft.Name -join ', ')" }
-    $code = Step 'bg-forever-agent-stop-after' $fieldbook @('agent', 'stop')
-    $code = Step 'bg-forever-agent-start-after' $fieldbook @('agent', 'start')
-    if ($code -ne 0) { Fail "fieldbook agent start after the endless command ended with exit code $code" }
-    SandboxSession 'bg-forever-after' $bg 'Set-Content -LiteralPath bg-forever-after.txt -Value after'
-    if ((GenerationOf $bg) -eq $generationForever) { Fail 'the folder kept its old generation after the endless command and run file ended' }
-    $code = Step 'bg-forever-after-rotation' $node $pathWrite $bg
-    if ($code -ne 0 -or (Log 'bg-forever-after-rotation') -notmatch 'WRITE_REFUSED') { Fail 'the moved-out file remained writable after the generation rotated' }
-    if ((Get-FileHash -LiteralPath $foreverOutside -Algorithm SHA256).Hash -ne $beforeCloseHash) { Fail 'the post-rotation write changed the outside canary' }
-    Note 'an endless command held the generation beyond the idle-rotation deadline and wrote the moved-out file across an agent restart; after its tree ended, rotation refused the same write'
+    # Ended, with no session there: its generation's entry goes from the folder and the record on the idle timer.
+    $released = $false
+    foreach ($i in 1..36) { if ((HeldOf $bg).Count -eq 0 -and (Get-Acl -LiteralPath $bg).Sddl -notmatch [regex]::Escape(";;;$heldSid)")) { $released = $true; break }; Start-Sleep -Seconds 5 }
+    if (-not $released) { Fail "the held generation's entry ($heldSid) stayed on the folder or in the record after its command ended" }
+    $code = Step 'bg-forever-after' $node $pathWrite $bg
+    if ($code -ne 0 -or (Log 'bg-forever-after') -notmatch 'WRITE_REFUSED') { Fail 'the moved-out file was writable after the endless command ended' }
+    Note "an endless command did not keep the folder from a new generation: a later command was refused the moved-out file; the endless command kept writing in its project ($(TickCount) lines); its generation's entry left the folder once it ended"
   }
+
+  # The setting windows.stopOlderCommandsOnNewSession (config.json, which the VS Code setting writes): on, a session new
+  # to the folder stops a command an earlier session left running (renewing the folder first) and says so; off, it keeps
+  # running.
+  $configFile = Join-Path $root 'config\config.json'
+  function SetStopOlder([bool]$On) {
+    $config = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json
+    if ($config.PSObject.Properties['windows']) { $config.PSObject.Properties.Remove('windows') }
+    if ($On) { $config | Add-Member -NotePropertyName 'windows' -NotePropertyValue ([pscustomobject]@{ stopOlderCommandsOnNewSession = $true }) }
+    [IO.File]::WriteAllText($configFile, ($config | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
+  }
+  function StartHolder([string]$Session) {
+    foreach ($temporaryFile in (Join-Path $bg 'bg-ticks.txt'), (Join-Path $bg 'bg-misses.txt')) { if (Test-Path -LiteralPath $temporaryFile) { Remove-Item -LiteralPath $temporaryFile -Force } }
+    $holdArgs = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'hold', '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place', '--forever', '--session', $Session)
+    $started = Start-Process -FilePath $node -ArgumentList ($holdArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -WorkingDirectory $bg -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logs "$Session.txt") -RedirectStandardError (Join-Path $logs "$Session.stderr.txt")
+    $null = $started.Handle
+    foreach ($i in 1..120) { if ((Test-Path -LiteralPath (Join-Path $bg 'bg-ticks.txt')) -and (RunFiles).Count -gt 0) { break }; Start-Sleep -Milliseconds 500 }
+    if ((RunFiles).Count -eq 0) { Fail "the command of $Session did not start" }
+    return $started
+  }
+  SetStopOlder $false
+  $holderOff = StartHolder 'bg-setting-off-session'
+  SandboxSession 'bg-setting-off-new' $bg 'Set-Content -LiteralPath bg-setting-off.txt -Value new'
+  Start-Sleep -Seconds 3
+  if ($holderOff.HasExited) { Fail 'with the setting off, a new session stopped a command an earlier session left running' } else { Note 'setting off: a new session left the earlier command running' }
+  $ticksOff = TickCount
+  Start-Sleep -Seconds 3
+  if ((TickCount) -le $ticksOff) { Fail 'with the setting off, the earlier command stopped writing in its project' }
+  & taskkill.exe /F /T /PID $holderOff.Id | Out-Null
+  $null = $holderOff.WaitForExit(10000)
+  foreach ($i in 1..30) { if ((RunFiles).Count -eq 0) { break }; Start-Sleep -Seconds 1 }
+  SetStopOlder $true
+  $holderOn = StartHolder 'bg-setting-on-session'
+  SandboxSession 'bg-setting-on-new' $bg 'Set-Content -LiteralPath bg-setting-on.txt -Value new'
+  Written (Join-Path $bg 'bg-setting-on.txt') 'a new session with the setting on'
+  if (-not $holderOn.WaitForExit(30000)) {
+    Fail 'with the setting on, a new session did not stop a command an earlier session left running'
+    & taskkill.exe /F /T /PID $holderOn.Id | Out-Null
+  } else {
+    $ticksOn = TickCount
+    Start-Sleep -Seconds 3
+    if ((TickCount) -ne $ticksOn) { Fail 'the stopped command (or something it started) went on writing in its project' }
+    $logText = Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue
+    if ($logText -notmatch "a new session began, so 1 command from before the folder's permissions were renewed stopped") { Fail "the agent's log does not say what the setting stopped" }
+    Note 'setting on: a new session stopped the command an earlier session left running, and its writes stopped'
+  }
+  foreach ($i in 1..30) { if ((RunFiles).Count -eq 0) { break }; Start-Sleep -Seconds 1 }
+  if ((RunFiles).Count -gt 0) { Fail "a stopped command left its run file: $((RunFiles).Name -join ', ')" }
+  SetStopOlder $false
 
   # A tool call past its time limit: dsh moves it to a background job rather than ending it (measured on CI: "still
   # running after 5000ms; moved to background job"), so its runner and run file stay until it ends; once it has

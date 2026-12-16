@@ -278,8 +278,15 @@ const cases = {
     const ticks = join(project, 'bg-ticks.txt')
     const misses = join(project, 'bg-misses.txt')
     const loop = forever ? `$i = 0; while ($true) { $i++; ` : `foreach ($i in 1..${String(seconds)}) { `
-    const command = pwsh(`${loop}$written = $false; $failure = ''; for ($attempt = 0; $attempt -lt 10 -and -not $written; $attempt++) { try { Add-Content -LiteralPath '${ticks}' -Value ('tick ' + $i) -ErrorAction Stop; $written = $true } catch { $failure = $_.Exception.Message; Start-Sleep -Milliseconds 100 } }; if (-not $written) { try { Add-Content -LiteralPath '${misses}' -Value ('miss ' + $i + ' ' + $failure) } catch { } }; Start-Sleep -Seconds 1 }`)
-    const child = spawn(node, [script, options(), ...write(project), '--', ...command], { cwd: project, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    // --outside <file>: each second, once it is there (the person moved a file of the project there), the command tries
+    // to write it too, and says how that went in the project (bg-holder-outside.txt): a command that was running when
+    // the file was moved out (F-R4-ROTATE-1's accepted gap, observed, not asserted).
+    const outside = option('--outside', undefined)
+    const tryOutside = outside === undefined ? '' : ` if (Test-Path -LiteralPath '${outside.replace(/'/g, "''")}') { try { [IO.File]::AppendAllText('${outside.replace(/'/g, "''")}', 'holder'); $o = 'HOLDER_WROTE' } catch { $o = 'HOLDER_REFUSED ' + ('0x{0:X8}' -f ($_.Exception.HResult -band 0xffffffffL)) }; try { Add-Content -LiteralPath '${join(project, 'bg-holder-outside.txt')}' -Value $o } catch { } };`
+    const command = pwsh(`${loop}$written = $false; $failure = ''; for ($attempt = 0; $attempt -lt 10 -and -not $written; $attempt++) { try { Add-Content -LiteralPath '${ticks}' -Value ('tick ' + $i) -ErrorAction Stop; $written = $true } catch { $failure = $_.Exception.Message; Start-Sleep -Milliseconds 100 } }; if (-not $written) { try { Add-Content -LiteralPath '${misses}' -Value ('miss ' + $i + ' ' + $failure) } catch { } };${tryOutside} Start-Sleep -Seconds 1 }`)
+    // Its dsh session, as dsh gives a command one (--session): what the supervisor's note and the setting go by.
+    const env = session === undefined ? process.env : { ...process.env, DSH_SESSION_ID: session }
+    const child = spawn(node, [script, options(), ...write(project), '--', ...command], { cwd: project, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let said = ''
     child.stdout.on('data', (d) => (said += d))
     child.stderr.on('data', (d) => (said += d))
