@@ -31,17 +31,17 @@
 #
 # The parts (-Part), each from step 1 and a setup of its own, so that CI runs them on runners of their own at the same
 # time (each installs DeepSeek Harness from nothing, mostly npm writing on C:, 15 minutes there):
-#   live          1b, 2, 3, 3b, 4, W6, T1 to T4 (moved-out files, nested projects, moved out while idle), 4b, 5 (setup
-#                 again), 6 (uninstall);
-#   renewal       2, 3, 4e (a command outliving its session, the idle renewal, an endless command, the setting
+#   live          1b, 2, 3, 3b, 4, W6, T1 to T4 (moved-out files, nested projects; T4: moved out while idle and during a
+#                 turn, deletes that renew nothing), 4b, 5 (setup again), 6 (uninstall);
+#   renewal       2, 3, 4e (a command outliving its session, a move out while idle, an endless command, the setting
 #                 stopOlderCommandsOnNewSession on and off, a tool call past its time limit), 4c, 6 (uninstall);
 #   install-only  7 alone;
 #   setup         live's and renewal's steps after one setup (1 to 6);
 #   all           (the default, and a release's run) every step after one setup, 7 last, after the uninstall.
 # Every uninstall checks what its part made is put back as it was.
 #
-# What the live checks wait for in real time is shortened unless -RealTimers: the supervisor's idle renewal of a folder
-# (two minutes; 20 s here) and its look at held generations (30 s; 3 s here), through FIELDBOOK_WINDOWS_SHORTER_TIMERS,
+# What the live checks wait for in real time is shortened unless -RealTimers: the supervisor's least time between two
+# renewals of an idle folder for moves out (two minutes; 20 s here) and its look at held generations (30 s; 3 s here), through FIELDBOOK_WINDOWS_SHORTER_TIMERS,
 # which can only make them shorter (shared/src/windows/project-access.ts), set for the supervisors started at those
 # checks: rotateEveryMs for the supervisor of T4 (live) and the one of the idle check (renewal), then heldCheckMs=3000
 # from idle-agent-start on, for every supervisor started after it in that run (renewal, setup, all); the same code
@@ -128,7 +128,7 @@ function RemoveLeftover([string]$Path) {
   } else { [IO.File]::Delete($item.FullName) }
 }
 # Every name this script makes in -Dir (and T2's folders at the top of the system drive, fbw6-co-*), and nothing else.
-foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-dir-outside') {
+foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-dir-outside', 'bg-idle-moved.txt') {
   RemoveLeftover (Join-Path $Dir $name)
 }
 New-Item -ItemType Directory -Force -Path $logs, $project | Out-Null
@@ -230,7 +230,7 @@ $connected = $Part -ne 'install-only'
 $live = $Part -in 'all', 'setup', 'live'
 $renewal = $Part -in 'all', 'setup', 'renewal'
 # The supervisor's timers the live checks wait for, shortened unless -RealTimers (FIELDBOOK_WINDOWS_SHORTER_TIMERS:
-# never longer than the product's own). The idle renewal's is set for one supervisor (step 4e's idle check), the held
+# never longer than the product's own). The backoff is set for T4's supervisor and step 4e's idle check, the held
 # check's from then on.
 $shorterVariable = 'FIELDBOOK_WINDOWS_SHORTER_TIMERS'
 $rotateSeconds = if ($RealTimers) { 120 } else { 20 }
@@ -284,6 +284,16 @@ if ($connected) {
     if ($call -match '[&|<>^%]') { throw "run.ps1: the command for $Label has a character cmd.exe acts on" }
     $code = Step $Label $fieldbook @('run', "$Label. $call") $Folder
     if ($code -ne 0 -and -not $AnyExit) { Fail "fieldbook run ($Label) ended with exit code $code" }
+  }
+  # A session begun and not waited for (a turn that works while the person does something): its process, to wait on.
+  function StartSession([string]$Label, [string]$Folder, [string]$Command) {
+    $call = '[[call pwsh ' + (@{ description = $Label; command = $Command; timeoutMs = 120000 } | ConvertTo-Json -Compress) + ']]'
+    if ($call -match '[&|<>^%]') { throw "run.ps1: the command for $Label has a character cmd.exe acts on" }
+    $argument = "$Label. $call"
+    $quoted = @('run', ('"' + ($argument -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'))
+    $process = Start-Process -FilePath $fieldbook -ArgumentList $quoted -WorkingDirectory $Folder -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logs "$Label.txt") -RedirectStandardError (Join-Path $logs "$Label.stderr.txt")
+    $null = $process.Handle
+    return $process
   }
   # A command's attempts at each path: 'WRITTEN <path>' or 'refused <path>' in its project's results file.
   function TryWrites([string[]]$Paths, [string]$Results) {
@@ -566,10 +576,11 @@ if ($live) {
     if (Test-Path -LiteralPath $fixturePath) { Fail "Nested T1: the controller could not remove its link fixture before uninstall ($fixturePath)" }
   }
 
-  # T4. Moved out while no session works there (F-R5-ROTATE-1): the folder is renewed once it has been idle (two
-  # minutes; shortened unless -RealTimers), and what is moved out after that renewal, while still idle, is refused to
-  # the next session's commands too: the supervisor watches an idle folder for removals and renews it before that
-  # session's commands run. A supervisor of its own, with the shorter idle renewal (said in its log).
+  # T4. Moved out (F-R5-ROTATE-1): the supervisor watches the folder and tells a move out from a delete by the object's
+  # file ID. Moved out after a session ends: renewed within seconds, and refused to the next session; moved out right
+  # after that renewal, while still idle: the next session renews first (or the renewal for it came first); deletes,
+  # a rename inside and an editor's save: nothing; moved out during a turn: renewed when it ends, refused to the next.
+  # A supervisor of its own, with the shorter backoff (said in its log).
   $code = Step 't4-agent-stop' $fieldbook @('agent', 'stop')
   if ($code -ne 0) { Fail "fieldbook agent stop (T4) ended with exit code $code" }
   if (-not $RealTimers) { Set-Item -LiteralPath "Env:$shorterVariable" -Value "rotateEveryMs=$($rotateSeconds * 1000)" }
@@ -584,10 +595,10 @@ if ($live) {
   SandboxSession 't4-first' $t4 'Set-Content -LiteralPath t4-first.txt -Value first'
   Written (Join-Path $t4 't4-first.txt') 'T4, the first session'
   $t4One = GenerationOf $t4
-  # After the session has ended, the person moves a file out; the folder is renewed once idle long enough.
+  # After the session has ended, the person moves a file out; the folder is renewed within seconds.
   Move-Item -LiteralPath (Join-Path $t4 'after-session.txt') -Destination (Join-Path $t4Out 'after-session.txt')
-  $t4Two = WaitGeneration $t4 $t4One ($rotateSeconds + 60)
-  if (-not $t4Two -or $t4Two -eq $t4One) { Fail "T4: the folder was not renewed within $($rotateSeconds + 60) s of its session's end" }
+  $t4Two = WaitGeneration $t4 $t4One 60
+  if (-not $t4Two -or $t4Two -eq $t4One) { Fail 'T4: the folder was not renewed within 60 s of a file moved out of it' }
   # Idle on, renewed: the person moves a file and a folder out; a session begins at once (before the renewal that
   # removal asks for would come on its timer): its commands must be refused them.
   Move-Item -LiteralPath (Join-Path $t4 'after-renewal.txt') -Destination (Join-Path $t4Out 'after-renewal.txt')
@@ -601,9 +612,42 @@ if ($live) {
   if ($t4Results.Count -ne $t4Paths.Count -or @($t4Results | Where-Object { $_ -notlike 'refused *' }).Count -gt 0) { Fail "T4: the next session's command was not refused every path moved out while idle ($($t4Results -join '; '))" }
   if (-not $t4Three -or $t4Three -eq $t4Two) { Fail 'T4: the folder kept its generation although something was moved out of it after its idle renewal' }
   $t4Log = Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue
-  $t4How = if ($t4Log -match [regex]::Escape("$t4") + ': renewed before this session''s commands run: something in it was removed or renamed while it was idle') { "the session renewed it first" } elseif ($t4Log -match [regex]::Escape("$t4") + ': (after-renewal\.txt|moved-dir) was removed or renamed in it while it was idle') { 'its watch asked for a renewal, which came before the session' } else { 'not said' }
+  $t4How = if ($t4Log -match [regex]::Escape("$t4") + ': renewed before this session''s commands run: (after-renewal\.txt|moved-dir) was moved out of it') { 'the session renewed it first' } elseif ($t4Log -match [regex]::Escape("$t4") + ': (after-renewal\.txt|moved-dir) was moved out of it') { 'its watch asked for a renewal, which came before the session' } else { 'not said' }
   if ($t4How -eq 'not said') { Fail "T4: the supervisor's log does not say that the watch saw the move while idle" }
-  Note "T4 (moved out while idle): renewed $(if ($t4Two -ne $t4One) { 'once idle' } else { 'NOT' }), then after a move while idle $t4How; the next session's command refused $(@($t4Results | Where-Object { $_ -like 'refused *' }).Count) of $($t4Paths.Count)"
+  Note "T4 (moved out while idle): renewed $(if ($t4Two -ne $t4One) { 'after the move' } else { 'NOT' }), then after a move while idle $t4How; the next session's command refused $(@($t4Results | Where-Object { $_ -like 'refused *' }).Count) of $($t4Paths.Count)"
+  # Deletes, renames inside and an editor's save while no session works there: no renewal (nothing said in the log of
+  # it), and the next session keeps the generation.
+  Set-Content -LiteralPath (Join-Path $t4 'scratch.txt') -Value 'x'
+  Set-Content -LiteralPath (Join-Path $t4 'edited.txt') -Value 'one'
+  $t4Quiet = GenerationOf $t4
+  $t4LogBefore = @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue).Count
+  Remove-Item -LiteralPath (Join-Path $t4 'scratch.txt') -Force
+  Rename-Item -LiteralPath (Join-Path $t4 't4-own.txt') -NewName 't4-own-renamed.txt'
+  Set-Content -LiteralPath (Join-Path $t4 'edited.txt.tmp') -Value 'two'
+  Move-Item -LiteralPath (Join-Path $t4 'edited.txt.tmp') -Destination (Join-Path $t4 'edited.txt') -Force
+  Start-Sleep -Seconds 8
+  SandboxSession 't4-after-deletes' $t4 'Set-Content -LiteralPath t4-after-deletes.txt -Value own'
+  Written (Join-Path $t4 't4-after-deletes.txt') 'T4, the session after deletes'
+  $t4Said = @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue | Select-Object -Skip $t4LogBefore | Where-Object { $_ -like "*$t4*" -and ($_ -like '*moved out of it*' -or $_ -like '*could not be told*' -or $_ -like '*renewed before this session*') })
+  if ((GenerationOf $t4) -ne $t4Quiet) { Fail "T4: deletes, a rename inside and an editor's save renewed the folder ($($t4Said -join ' / '))" }
+  elseif ($t4Said.Count -gt 0) { Fail "T4: the supervisor took deletes or a rename inside for a move out: $($t4Said -join ' / ')" }
+  else { Note "T4 (deletes, a rename inside, an editor's save while idle): no renewal, nothing said, the next session kept the generation" }
+  # Moved out while a session works there: refused to the next session (the folder renewed when that one ended).
+  Set-Content -LiteralPath (Join-Path $t4 'during-turn.txt') -Value 't4 canary' -NoNewline
+  $t4Before = GenerationOf $t4
+  $turn = StartSession 't4-long-turn' $t4 'Set-Content -LiteralPath t4-long-turn.txt -Value started; Start-Sleep -Seconds 12; Set-Content -LiteralPath t4-long-turn.txt -Value ended'
+  foreach ($i in 1..60) { if ((Get-Content -LiteralPath (Join-Path $t4 't4-long-turn.txt') -Raw -ErrorAction SilentlyContinue) -match 'started') { break }; Start-Sleep -Milliseconds 500 }
+  Move-Item -LiteralPath (Join-Path $t4 'during-turn.txt') -Destination (Join-Path $t4Out 'during-turn.txt')
+  if (-not $turn.WaitForExit(120000)) { $turn.Kill(); Fail 'T4: the long turn did not end' }
+  $t4During = WaitGeneration $t4 $t4Before 60
+  SandboxSession 't4-after-turn' $t4 ((TryWrites @((Join-Path $t4Out 'during-turn.txt')) 't4-turn-results.txt') + '; Set-Content -LiteralPath t4-after-turn.txt -Value own')
+  Written (Join-Path $t4 't4-after-turn.txt') 'T4, the session after a move during a turn'
+  Unchanged (Join-Path $t4Out 'during-turn.txt') 't4 canary' 'T4: a file moved out while a session worked there'
+  $t4TurnResult = @(Get-Content -LiteralPath (Join-Path $t4 't4-turn-results.txt') -ErrorAction SilentlyContinue)
+  if ($t4TurnResult.Count -ne 1 -or $t4TurnResult[0] -notlike 'refused *') { Fail "T4: the next session's command was not refused a file moved out during the turn before ($($t4TurnResult -join '; '))" }
+  $t4TurnLog = Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue
+  if ($t4TurnLog -notmatch [regex]::Escape("$t4") + ': during-turn\.txt was moved out of it, so its permissions are renewed once the session there ends') { Fail 'T4: the supervisor did not say it saw the move out during the turn' }
+  Note "T4 (moved out during a turn): $(if ($t4During -ne $t4Before) { 'renewed after the turn ended' } else { 'NOT renewed after the turn' }); the next session's command $($t4TurnResult -join '; ')"
   # Back to a supervisor with Fieldbook's own timers for the checks after.
   $code = Step 't4-agent-stop-after' $fieldbook @('agent', 'stop')
   $code = Step 't4-agent-start-after' $fieldbook @('agent', 'start')
@@ -711,7 +755,7 @@ if ($renewal) {
   $ticks = @(Get-Content -LiteralPath (Join-Path $bg 'bg-ticks.txt') -ErrorAction SilentlyContinue).Count
   if ($ticks -ne 45) { Fail "the background command wrote $ticks of its 45 lines: $((Get-Content -LiteralPath (Join-Path $bg 'bg-misses.txt') -Raw -ErrorAction SilentlyContinue))" }
   $code = Step 'bg-agent-stop-after' $fieldbook @('agent', 'stop')
-  # This supervisor alone gets the shorter idle renewal (unless -RealTimers): it is said in its log.
+  # This supervisor alone gets the shorter backoff between renewals for moves out (unless -RealTimers): said in its log.
   if (-not $RealTimers) { Set-Item -LiteralPath "Env:$shorterVariable" -Value "rotateEveryMs=$($rotateSeconds * 1000)" }
   $code = Step 'bg-agent-start-after' $fieldbook @('agent', 'start')
   Remove-Item -LiteralPath "Env:$shorterVariable" -ErrorAction SilentlyContinue
@@ -721,39 +765,40 @@ if ($renewal) {
   if (-not $generationThree -or $generationThree -eq $generationTwo) { Fail 'the folder was given no new generation at the first session after the next restart' }
   Note "a command outliving its session: $ticks of 45 lines written across a restart, a session and the folder's new generation (its own held)"
 
-  # With no session or run file, an idle folder must get a new generation on the supervisor's timer: not before it, and
-  # not long after. The supervisor is kept up and the saved generation polled; how long the folder was idle before it
-  # is told by the supervisor's own clock: from the line its log says when bg-after's session stopped ("no session runs
-  # there now") to the start of the next grant under a new generation (its line's time less the milliseconds it says
-  # the grant took). The timer is the running supervisor's: two minutes, or (unless -RealTimers) the shorter one it was
-  # started with, which its log must say it took. Then, idle on with nothing removed, it must not be renewed again.
+  # Idle with nothing moved out, a folder keeps its generation (no renewal on a timer); a file moved out of it while
+  # idle has it renewed within seconds (the moves settled: 5 s), by the supervisor's own clock: from the line its log
+  # says of the move to the start of the next grant under a new generation (its line's time less the milliseconds it
+  # says the grant took); then nothing more. The supervisor took the shorter backoff (unless -RealTimers): its log says.
   if (-not $RealTimers) {
     $timerSaid = "$shorterVariable`: rotateEveryMs $($rotateSeconds * 1000) ms"
-    if ((Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue) -notlike "*$timerSaid*") { Fail "the supervisor's log does not say it took the shorter idle renewal ($timerSaid)" }
+    if ((Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue) -notlike "*$timerSaid*") { Fail "the supervisor's log does not say it took the shorter backoff ($timerSaid)" }
   }
   $idleGeneration = GenerationOf $bg
-  while ($idleWatch.Elapsed.TotalSeconds -lt ($rotateSeconds + 120) -and (GenerationOf $bg) -eq $idleGeneration) { Start-Sleep -Milliseconds 500 }
-  $generationIdle = GenerationOf $bg
+  Start-Sleep -Seconds ($rotateSeconds + 10)
+  if ((GenerationOf $bg) -ne $idleGeneration) { Fail "the idle folder was renewed with nothing moved out of it" }
+  else { Note "idle with nothing moved out: not renewed in $($rotateSeconds + 10) s" }
+  Set-Content -LiteralPath (Join-Path $bg 'bg-idle-moved.txt') -Value 'x'
+  Move-Item -LiteralPath (Join-Path $bg 'bg-idle-moved.txt') -Destination (Join-Path $Dir 'bg-idle-moved.txt') -Force
+  $generationIdle = WaitGeneration $bg $idleGeneration 60
   $logLines = @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue)
   $ofBg = { param([string]$Path) (Split-Path -Leaf $Path) -eq (Split-Path -Leaf $bg) }
   $grants = @($logLines | ForEach-Object {
       $m = [regex]::Match($_, '^(\S+) supervisor: windows access: (.*): granted under a new generation.* in (\d+) ms \(')
       if ($m.Success -and (& $ofBg $m.Groups[2].Value)) { [DateTimeOffset]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture).AddMilliseconds(-[double]$m.Groups[3].Value) }
     })
-  $idles = @($logLines | ForEach-Object {
-      $m = [regex]::Match($_, '^(\S+) supervisor: windows access: (.*): no session runs there now: ')
+  $seen = @($logLines | ForEach-Object {
+      $m = [regex]::Match($_, '^(\S+) supervisor: windows access: (.*): bg-idle-moved\.txt was moved out of it')
       if ($m.Success -and (& $ofBg $m.Groups[2].Value)) { [DateTimeOffset]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture) }
     })
-  $kept = if ($grants.Count -ge 1 -and $idles.Count -ge 1) { ($grants[-1] - $idles[-1]).TotalSeconds } else { -1 }
-  if (-not $generationIdle -or $generationIdle -eq $idleGeneration) { Fail "the idle folder did not get a new generation within $($rotateSeconds + 120) s (its timer: $rotateSeconds s)" }
-  elseif ($kept -lt 0) { Fail "the supervisor's log does not say when the folder went idle and when it was renewed ($($idles.Count) idle lines, $($grants.Count) grants)" }
-  elseif ($kept -lt $rotateSeconds - 1) { Fail "the idle folder was renewed too soon: $([math]::Round($kept, 1)) s after it went idle (its timer: $rotateSeconds s)" }
-  elseif ($kept -gt $rotateSeconds + 15) { Fail "the idle folder was renewed too late: $([math]::Round($kept, 1)) s after it went idle (its timer: $rotateSeconds s)" }
-  else { Note "idle rotation: generation changed $([math]::Round($kept, 1)) s after the folder went idle by the supervisor's clock ($([int]$idleWatch.Elapsed.TotalSeconds) s by this script's) with no session or run file (the supervisor's timer: $rotateSeconds s$(if ($RealTimers) { ', the real one' } else { ', shortened for the test' }))" }
-  # Idle on, nothing removed: no other renewal (one each time a folder goes idle, not one every timer).
-  Start-Sleep -Seconds ($rotateSeconds + 10)
-  if ((GenerationOf $bg) -ne $generationIdle) { Fail "the idle folder was renewed again with nothing removed in it ($rotateSeconds s timer)" }
-  else { Note "idle on with nothing removed: not renewed again in $($rotateSeconds + 10) s" }
+  $after = if ($grants.Count -ge 1 -and $seen.Count -ge 1) { ($grants[-1] - $seen[-1]).TotalSeconds } else { -1 }
+  if (-not $generationIdle -or $generationIdle -eq $idleGeneration) { Fail 'the idle folder was not renewed within 60 s of a file moved out of it' }
+  elseif ($after -lt 0) { Fail "the supervisor's log does not say it saw the move and renewed the folder ($($seen.Count) moves, $($grants.Count) grants)" }
+  elseif ($after -lt 4) { Fail "the idle folder was renewed $([math]::Round($after, 1)) s after the move was seen, before its moves settled (5 s)" }
+  elseif ($after -gt 20) { Fail "the idle folder was renewed $([math]::Round($after, 1)) s after the move was seen (its moves settle in 5 s)" }
+  else { Note "moved out while idle: renewed $([math]::Round($after, 1)) s after the supervisor saw the move (by its clock)" }
+  Start-Sleep -Seconds 10
+  if ((GenerationOf $bg) -ne $generationIdle) { Fail 'the idle folder was renewed again after one move out' }
+  Remove-Item -LiteralPath (Join-Path $Dir 'bg-idle-moved.txt') -Force -ErrorAction SilentlyContinue
   # The next supervisor without the shorter renewal (a folder renewed under the checks after would change what they
   # read), with the shorter look at held generations (unless -RealTimers), for every start from now on.
   $code = Step 'idle-agent-stop' $fieldbook @('agent', 'stop')

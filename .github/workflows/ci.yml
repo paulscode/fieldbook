@@ -704,13 +704,13 @@ jobs:
     # With the light jobs; a push needs it. See the comment at the top. Its end-to-end part (steps 1 to 6 of
     # test/windows/run.ps1) runs where the changes job says (e2e), on two runners at the same time, each with a setup
     # of its own (matrix.part): live (the commands through the sandbox, the escapes, files moved out of a project,
-    # setup again, uninstall) and renewal (a folder's generations over time, the idle renewal, an endless command,
+    # setup again, uninstall) and renewal (a folder's generations over time, a move out while idle, an endless command,
     # the setting, a command past its time limit, the supervisor ended hard, uninstall). Each leg's step says it ran
     # (outputs.e2e, and outputs.live or outputs.renewal), which the gate checks; step 7, the install alone, runs at
     # the same time in windows-install-only. A release's run (release.yml's call, inputs.required) runs every step on
     # one runner instead (-Part all), so that a release always installs again on the computer a full uninstall has
-    # just left, and windows-install-only does not run; that run waits the supervisor's real two-minute idle renewal
-    # (-RealTimers), the others a shortened one. Where the end-to-end tests do not run, only the live leg runs (the
+    # just left, and windows-install-only does not run; that run waits the supervisor's real timers (-RealTimers: two
+    # minutes between renewals for moves out), the others shortened ones. Where the end-to-end tests do not run, only the live leg runs (the
     # unit and native tests are in it, and in all).
 
     needs: changes
@@ -809,8 +809,8 @@ jobs:
         shell: pwsh
         env:
           PART: ${{ matrix.part }}
-          # A release's run waits the supervisor's real timers (the two-minute idle renewal); elsewhere they are
-          # shortened (FIELDBOOK_WINDOWS_SHORTER_TIMERS, which can only shorten them).
+          # A release's run waits the supervisor's real timers (two minutes between renewals for moves out); elsewhere
+          # they are shortened (FIELDBOOK_WINDOWS_SHORTER_TIMERS, which can only shorten them).
           REAL_TIMERS: ${{ inputs.required && 'true' || '' }}
         run: |
           $token = Join-Path $env:RUNNER_TEMP 'outcrop-token'
