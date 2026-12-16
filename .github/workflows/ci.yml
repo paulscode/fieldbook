@@ -900,49 +900,6 @@ jobs:
             if (Test-Path $file) { "=== $file"; Get-Content $file -Tail 150 }
           }
 
-  # TEMPORARY (windows-ci-speed): where the time of npm writing on C: goes. Not in the gate; removed before merge.
-  windows-disk-probe:
-    if: github.event_name == 'push'
-    runs-on: windows-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        how: [as-is, no-8dot3, no-8dot3-no-lastaccess, c-root]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/pinned-node
-      - uses: ./.github/actions/windows-runner
-      - name: "The disks, and npm ci of pin/ on C: (${{ matrix.how }})"
-        shell: pwsh
-        env:
-          HOW: ${{ matrix.how }}
-        run: |
-          Get-Volume | Format-Table -AutoSize | Out-String -Width 200
-          Get-PhysicalDisk | Format-Table -AutoSize | Out-String -Width 200
-          fsutil 8dot3name query C:
-          fsutil 8dot3name query D:
-          fsutil behavior query disablelastaccess
-          if ($env:HOW -like 'no-8dot3*') { fsutil 8dot3name set C: 1; fsutil 8dot3name query C: }
-          if ($env:HOW -eq 'no-8dot3-no-lastaccess') { fsutil behavior set disablelastaccess 1; fsutil behavior query disablelastaccess }
-          $base = if ($env:HOW -eq 'c-root') { 'C:\fbprobe' } else { Join-Path $env:LOCALAPPDATA 'fbprobe' }
-          $target = Join-Path $base 'dsh'
-          New-Item -ItemType Directory -Force -Path $target | Out-Null
-          Copy-Item pin/package.json, pin/package-lock.json $target
-          $npm = Join-Path (Split-Path (Get-Command node).Source) 'node_modules\npm\bin\npm-cli.js'
-          $watch = [Diagnostics.Stopwatch]::StartNew()
-          Push-Location $target
-          & node $npm ci --ignore-scripts --no-audit --no-fund --prefer-offline --cache (Join-Path $base 'cache') --loglevel warn
-          Pop-Location
-          $install = [int]$watch.Elapsed.TotalSeconds
-          $files = @(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count
-          $watch.Restart()
-          & node -e "require('node:fs').rmSync(process.argv[1], { recursive: true, force: true })" $target
-          $remove = [int]$watch.Elapsed.TotalSeconds
-          "PROBE $env:HOW in ${base}: npm ci $install s ($files files), removed in $remove s" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
-
   vscode-windows:
     # The extension's suites in VS Code on Windows (W5b): with the light jobs, as windows, and needed by a push, by
     # the release, and by Run workflow with windows and vscode both ticked. Besides the suites as on Linux (their Windows forms where they differ: PowerShell in the terminal, setup.ps1), koffi is loaded
@@ -991,7 +948,7 @@ jobs:
     # again by main's push, which needs them all. A pull request needs none by name, since which of its jobs run depends on its label and fork; where none of its
     # jobs ran (a label other than heavy-ci, a branch of this repository), the gate does not run either.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}
-    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, changes, macos, windows, windows-install-only, vscode-windows, windows-disk-probe]
+    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, changes, macos, windows, windows-install-only, vscode-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
