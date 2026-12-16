@@ -209,7 +209,10 @@ What is different on Windows:
   until that session has ended and the folder has been idle about two minutes (or the agent restarts); what you move
   out while no session works there, never by a later session's commands. Fieldbook does not renew a folder while a
   session works there: it goes through every file in the folder (about 40 seconds for 100,000 files on a small Windows
-  Server), which before each turn would keep a JavaScript project's commands waiting. A command of the agent's that is still running then
+  Server), which before each turn would keep a JavaScript project's commands waiting. While Fieldbook watches a
+  folder (while the agent runs, from when its last session ends until the next begins or you forget it), Windows
+  refuses to rename or move the folders that hold it (it says they are in use, as it does while VS Code has the
+  folder open); the folder itself can still be renamed. `fieldbook agent stop` lets them go. A command of the agent's that is still running then
   (a dev server or a watcher it left in the background, say) does not hold this up: it keeps its own permissions in
   the folder, so its work goes on. But until it ends, what was moved out of the folder can still be written through
   it: by it (as on Linux and macOS, where a command that had a file open before you moved it can go on writing it; on

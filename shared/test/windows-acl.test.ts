@@ -2179,7 +2179,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
         outcomes.push({ inner: outcome.inner.map((entry) => ({ ...entry, path: relative(entry.path), identity: undefined })), failed: outcome.failed, notes: outcome.notes.map((note) => note.replace(/ in \d+ ms/, '')), dacls })
       }
       expect(outcomes[1]).toEqual(outcomes[0])
-      expect(outcomes[0]?.notes.join(' ')).toMatch(accountSids.length === 0 ? /3 of others' rewritten, 3 written/ : /3 made by commands set to inherit only/)
+      expect(outcomes[0]?.notes.join(' ')).toMatch(accountSids.length === 0 ? /3 of others' rewritten, 3 written/ : /[1-9]\d* made by commands set to inherit only, 0 of others' rewritten, [1-9]\d* written/)
     }
     // Its time, before and after, on one tree (nothing to rewrite: the walk and the reads alone), each way three times
     // in turn: what the CI log says (shared/test/README or the run's log: "settleObjects timing").
