@@ -11,7 +11,8 @@
 //   folder. A file or folder moved out of the project keeps the entries it inherited there, this one's and the Low
 //   label's (measured on Server 2019: a command of the folder's then wrote it by its path, and through a hard link, a
 //   junction or a symbolic link back into the project, F-R3-SEC3-1). So the folder gets a new generation, a new SID,
-//   from time to time (project-access.ts says when, and how long what was moved out stays writable meanwhile), the
+//   when it has been idle two minutes, and again for what is moved out while it is idle (project-access.ts says when,
+//   and how long what was moved out stays writable meanwhile), the
 //   old SID's entry taken off in the same write as the new one's is added (grantProject, writeRoot): Windows works out
 //   again what everything in the folder inherits, and what was moved out keeps only an SID that no command started
 //   since carries. Where a command of the old generation still runs, its SID's entry is kept on the folder (held:
@@ -73,8 +74,12 @@
 // command can neither change nor delete it, by any name). What it was is recorded (LinkedRecord: with its identity
 // and its other names); at Forget, once the folder's own entries are taken back, it is put back through another of its
 // names where it still has one (what it inherits is then worked out from its own folder, as before), unless another
-// granted project still links it. Links are looked for before every write that carries entries down: a first grant,
-// a grant again, a refresh that writes the folder's entries or a folder's in it (a new .git), and Forget. And between
+// granted project still links it. Where no other name can be told to be that file still (a build or an install
+// replaced them: seen on Server 2019 after a reinstall of node_modules broke three of its hard-link pairs) and its name
+// here cannot be written safely, it is left as protected (readable by commands, not changeable), said, and recorded
+// (restoreLinked: 'kept'); the guide says how to put it back. Links are looked for before every write that carries
+// entries down: a first grant, a grant again, a refresh that writes the folder's entries or a folder's in it (a new
+// .git), and Forget. And between
 // that look and the folder's own write, and just after it, the folders changed since (by their modification times)
 // are looked at again (relookLinked), so that a link made meanwhile (the person's own pnpm install) is kept from
 // commands too. Not seen that way: a hard link the person makes from outside the project to a file already in it

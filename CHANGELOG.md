@@ -17,17 +17,23 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   `%LOCALAPPDATA%\Fieldbook`; the agent's commands run as a sandbox account of their own at Low integrity, kept off
   the network except through Fieldbook's proxy by Windows' filters, after one administrator (UAC) prompt; the folders you
   open are given to that account and taken back by **Forget this folder** or uninstall; a folder gets new
-  permissions (a new project SID) at the first session after the agent starts, and when no session is open there at
-  most every ten minutes, so a file or folder you move out of it is not writable by its commands started from then on
-  (until then it still is, for as long as a session runs there); a command of the folder still running then (a dev
+  permissions (a new project SID) at the first session after the agent starts, and once no session has worked there
+  for about two minutes, so a file or folder you move out of it is not writable by its commands started from then on:
+  files and folders moved out of a folder stay writable by that folder's commands until its permissions are next
+  renewed, that is, what you move out while a session works there, until that session has ended and the folder has
+  been idle about two minutes (or the agent restarts); while no session works there I watch the folder for what is
+  removed or renamed in it and renew it again (before the next session's commands run, if that comes first), so what
+  you move out then is never writable by a later session's commands; a command of the folder still running then (a dev
   server left in the background) does not hold this up: it keeps its own permissions, so it goes on working, but until
   it ends what you moved out can still be written through it, by it and by later commands that change what it runs or
   reloads, and it can make files in a moved-out folder that any command can write later; the panel notes such a
   command quietly, with **Stop**, and doctor too, and with the setting `fieldbook.windows.stopOlderCommandsOnNewSession`
   (off by default, kept in the state folder's `windows-settings.json`) a new session in the folder stops them (never a
   running turn's, nor one whose session the agent did not name) and says what it stopped; your own files and folders in it
-  whose permissions let CREATOR OWNER, OWNER RIGHTS or Everyone write them are rewritten at those times too and put back
-  by Forget and uninstall (past 1,000 of them in a folder they are left as they are and doctor says so; the folder's
+  whose permissions let CREATOR OWNER, OWNER RIGHTS or Everyone write them are rewritten at those times too (each
+  file's owner and permissions read in one call) and put back
+  by Forget and uninstall; Forget leaves a hard-linked file as it protected it (readable, not changeable, by commands)
+  where it cannot tell that the file's other name is still that file (a reinstall replaced it), and says so in the log (past 1,000 of them in a folder they are left as they are and doctor says so; the folder's
   commands still run); a folder whose parent passes a write to the sandbox (CREATOR OWNER's or OWNER RIGHTS', as at the top of a
   drive, or Everyone's) is made to stop inheriting it, and is put back as it was by **Forget this folder** or
   uninstall; commands are

@@ -197,19 +197,26 @@ What is different on Windows:
   each time the agent starts working there after a pause; while the agent works there, a new repository is moved
   aside at once (see [A new repository in the project](#a-new-repository-in-the-project)). A big folder takes a few
   seconds the first time, and again each time it gets new permissions (below); looking it through again takes less,
-  but grows with the folder (it reads every file's link count). From time to time Fieldbook gives the folder new
-  permissions, so that a file or folder you move out of it can no longer be written by the agent's commands started
-  from then on (by its path, or through a link back into the folder): at the first session after the agent starts,
-  and when no session is open there, at most every ten minutes. A command of the agent's that is still running then
+  but grows with the folder (it reads every file's link count). A file or folder you move out of a folder keeps the
+  folder's permissions (Windows moves them with it), so Fieldbook gives the folder new permissions from time to time,
+  after which what you moved out can no longer be written by the agent's commands started from then on (by its path,
+  or through a link back into the folder): at the first session after the agent starts, and once no session has been
+  working there for about two minutes. While no session works there, Fieldbook watches the folder for files and
+  folders removed or renamed in it (it cannot tell a move out from a delete), and gives it new permissions again two
+  minutes later, or before the next session's commands run if that comes first (that session then waits a moment: a
+  few seconds for a big folder). So **files and folders you move out of a folder stay writable by that folder's
+  commands until its permissions are next renewed**: that is, what you move out while a session is working there,
+  until that session has ended and the folder has been idle about two minutes (or the agent restarts); what you move
+  out while no session works there, never by a later session's commands. Fieldbook does not renew a folder while a
+  session works there: it goes through every file in the folder (about 40 seconds for 100,000 files on a small Windows
+  Server), which before each turn would keep a JavaScript project's commands waiting. A command of the agent's that is still running then
   (a dev server or a watcher it left in the background, say) does not hold this up: it keeps its own permissions in
   the folder, so its work goes on. But until it ends, what was moved out of the folder can still be written through
   it: by it (as on Linux and macOS, where a command that had a file open before you moved it can go on writing it; on
   Windows it can also open the file again by its new name), and by any later command that changes what it runs or
   reloads (a dev server or a watcher reloading the project's code, a test runner in watch mode). Such a command can
   also make new files in a folder you moved out with permissions of their own that let any command write them, and
-  those stay so after it ends. Stopping it ends all of that. Until the folder's next new permissions (for as long as a
-  session runs there, even for hours), the agent's commands in that folder can still write what you moved out of it.
-  While a command from before the folder's last new permissions still runs, the panel notes it quietly in that
+  those stay so after it ends. Stopping it ends all of that. While a command from before the folder's last new permissions still runs, the panel notes it quietly in that
   folder's windows (which command, and that what was moved out can still be written through it), with **Stop**, and
   `fieldbook doctor` says so too (with the process to end in Task Manager); the note goes when the command ends. To
   have such commands stopped for you, turn on `fieldbook.windows.stopOlderCommandsOnNewSession`
@@ -228,7 +235,12 @@ What is different on Windows:
   their folder). Fieldbook takes all of that back when you uninstall it.
 - **Forgetting a folder.** **Forget this folder**, in the [Privacy panel](#the-privacy-panel), takes all of that back
   for the folder open in VS Code, now (not while a session runs there). The next session in that folder gives it
-  again.
+  again. A file in the folder that was a hard link when Fieldbook protected it is put back through one of its other
+  names; where Fieldbook cannot tell that a name is still that same file (a build or an install replaced one of the
+  names since: seen after a reinstall of `node_modules` broke three of its hard-link pairs), it leaves that file as it
+  protected it (the agent's commands can read it but not change it, and your own access is as before), and Forget says
+  which: to put it back yourself, let it inherit its folder's permissions again (Properties → Security →
+  Advanced → Enable inheritance).
 - **Commands run in PowerShell**, not bash: PowerShell 7 where it is installed for everyone, Windows PowerShell 5.1
   otherwise. The panel's command cards and approvals show them as PowerShell, and the commands Fieldbook types into a
   terminal for you (setup, doctor, update) are PowerShell's, in a Windows PowerShell terminal. Tools installed in your profile (Python from the Microsoft Store, scoop, nvm, cargo) cannot be read by the
