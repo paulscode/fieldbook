@@ -95,6 +95,54 @@ export const HELD_CHECK_MS = 30_000
 /** The most a save waits for the access lock: under the runner's ACCESS_WAIT_MS (5 minutes) for a folder. */
 export const LOCK_WAIT_MS = 4 * 60_000
 
+/**
+ * The variable through which Fieldbook's own live tests (test/windows/run.ps1) make the timers above shorter, so that
+ * what they wait for comes in seconds rather than minutes: `rotateEveryMs=20000,heldCheckMs=2000,retryMs=5000`, any of
+ * them. A value can only make a timer shorter than Fieldbook's own, never longer (a longer one counts as the default),
+ * and never shorter than its floor (SHORTER_TIMER_FLOORS), so the same code runs as with the defaults, only sooner. A
+ * shorter timer is never less safe for the person: an idle folder gets its new generation sooner, a held generation is
+ * looked at sooner. Only the supervisor reads it, from its own environment, which only the person's side sets (a
+ * client keeps it for the supervisor it starts, launch.ts; dsh, and so every command, never gets a FIELDBOOK_
+ * variable); the supervisor says in its log when it uses it.
+ */
+export const SHORTER_TIMERS_VARIABLE = 'FIELDBOOK_WINDOWS_SHORTER_TIMERS'
+
+/** Fieldbook's own value of each timer SHORTER_TIMERS_VARIABLE may shorten: the most it may be. */
+export const TIMER_DEFAULTS = { rotateEveryMs: ROTATE_EVERY_MS, retryMs: ROTATE_RETRY_MS, heldCheckMs: HELD_CHECK_MS } as const
+
+/** The least each timer may be made, so that what runs on it still has time to (a new generation takes seconds). */
+export const SHORTER_TIMER_FLOORS = { rotateEveryMs: 10_000, retryMs: 2_000, heldCheckMs: 1_000 } as const
+
+export type ShorterTimers = Partial<Record<keyof typeof TIMER_DEFAULTS, number>>
+
+/**
+ * The timers SHORTER_TIMERS_VARIABLE's value asks for, each clamped to [its floor, Fieldbook's own value], and what to
+ * say in the log of each (one used, or one passed over and why). Nothing for no value.
+ */
+export function shorterTimers(value: string | undefined): { readonly timers: ShorterTimers; readonly notes: readonly string[] } {
+  const timers: ShorterTimers = {}
+  const notes: string[] = []
+  if (value === undefined || value.trim() === '') return { timers, notes }
+  for (const entry of value.split(',')) {
+    const text = entry.trim()
+    if (text === '') continue
+    const match = /^([A-Za-z]+)=(\d{1,9})$/.exec(text)
+    const name = match?.[1]
+    if (match === null || name === undefined || !Object.hasOwn(TIMER_DEFAULTS, name)) {
+      notes.push(`${SHORTER_TIMERS_VARIABLE}: "${text.slice(0, 40)}" passed over (it takes rotateEveryMs, retryMs and heldCheckMs, each as name=milliseconds)`)
+      continue
+    }
+    const key = name as keyof typeof TIMER_DEFAULTS
+    const asked = Number(match[2])
+    const most = TIMER_DEFAULTS[key]
+    const least = SHORTER_TIMER_FLOORS[key]
+    const used = Math.min(most, Math.max(least, asked))
+    timers[key] = used
+    notes.push(`${SHORTER_TIMERS_VARIABLE}: ${key} ${String(used)} ms (Fieldbook's own: ${String(most)} ms${asked > most ? '; it is never made longer' : asked < least ? `; never shorter than ${String(least)} ms` : ''})`)
+  }
+  return { timers, notes }
+}
+
 /** The most of a run file the supervisor reads (the runner writes one line of JSON). */
 const RUN_FILE_READ = 4096
 

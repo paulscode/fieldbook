@@ -8,7 +8,7 @@ import { aclText, parseSddl } from '../src/windows/acl.ts'
 import type { RunningCommand, WindowsProjectAccessOptions } from '../src/windows/project-access.ts'
 import { WindowsCommandNotes } from '../src/windows/older-commands.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
-import { accessLockFile, accessMarkersDir, commandsRunning, MAX_HELD, ROTATE_EVERY_MS, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
+import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
 import { LockTimeoutError } from '../src/agent/lock.ts'
 import { readAccess, runFileText } from '../windows/fieldbook-sandbox.mjs'
@@ -305,6 +305,51 @@ describe('WindowsProjectAccess', () => {
     expect(backend.state.get(`${PROJECT}\\.git`)).toBe(BEFORE)
     expect(marker(PROJECT)).toBeUndefined()
     expect(access.record.projects).toEqual([])
+  })
+})
+
+describe("the live tests' shorter timers (FIELDBOOK_WINDOWS_SHORTER_TIMERS)", () => {
+  it('takes each timer shorter, down to its floor, and never longer than Fieldbook\'s own', () => {
+    expect(SHORTER_TIMERS_VARIABLE).toBe('FIELDBOOK_WINDOWS_SHORTER_TIMERS')
+    expect(shorterTimers('rotateEveryMs=20000,heldCheckMs=2000,retryMs=5000').timers).toEqual({ rotateEveryMs: 20_000, heldCheckMs: 2_000, retryMs: 5_000 })
+    // Longer than Fieldbook's own: its own.
+    const longer = shorterTimers(`rotateEveryMs=${String(ROTATE_EVERY_MS + 1)}, heldCheckMs=999999999 ,retryMs=${String(ROTATE_RETRY_MS * 10)}`)
+    expect(longer.timers).toEqual({ rotateEveryMs: ROTATE_EVERY_MS, heldCheckMs: HELD_CHECK_MS, retryMs: ROTATE_RETRY_MS })
+    expect(longer.notes.join('\n')).toMatch(/rotateEveryMs 600000 ms \(Fieldbook's own: 600000 ms; it is never made longer\)/)
+    // Under the floor (0 included): the floor.
+    const shorter = shorterTimers('rotateEveryMs=0,heldCheckMs=1,retryMs=1999')
+    expect(shorter.timers).toEqual({ rotateEveryMs: SHORTER_TIMER_FLOORS.rotateEveryMs, heldCheckMs: SHORTER_TIMER_FLOORS.heldCheckMs, retryMs: SHORTER_TIMER_FLOORS.retryMs })
+    expect(shorter.notes.join('\n')).toMatch(/rotateEveryMs 10000 ms \(Fieldbook's own: 600000 ms; never shorter than 10000 ms\)/)
+    // Each floor is under, and each value at most, Fieldbook's own.
+    for (const [key, floor] of Object.entries(SHORTER_TIMER_FLOORS)) expect(floor).toBeLessThan({ rotateEveryMs: ROTATE_EVERY_MS, heldCheckMs: HELD_CHECK_MS, retryMs: ROTATE_RETRY_MS }[key] ?? 0)
+  })
+
+  it('passes over what it does not take, and says so; nothing for no value', () => {
+    expect(shorterTimers(undefined)).toEqual({ timers: {}, notes: [] })
+    expect(shorterTimers('  ')).toEqual({ timers: {}, notes: [] })
+    const odd = shorterTimers('rotateEveryMs=-5,lockWaitMs=1,heldCheckMs=1e3,toString=1,__proto__=1,constructor=5,retryMs=2.5,rotateEveryMs=1000000000000,=,rotateEveryMs')
+    expect(odd.timers).toEqual({})
+    expect(odd.notes).toHaveLength(10)
+    for (const note of odd.notes) expect(note).toMatch(/passed over/)
+    // A later entry for the same timer is the one used, within the same bounds.
+    expect(shorterTimers('rotateEveryMs=30000,rotateEveryMs=900000').timers).toEqual({ rotateEveryMs: ROTATE_EVERY_MS })
+  })
+
+  it('makes an idle folder get its next generation on the shorter timer', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let clock = 1_000_000
+    const { access } = keeper(backend, { ...shorterTimers('rotateEveryMs=20000').timers, now: () => clock, runningCommands: async () => [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.stopped(PROJECT, 's1')
+    const one = access.record.projects[0]?.generation
+    clock += 19_999
+    await access.rotateIdle()
+    expect(access.record.projects[0]?.generation).toBe(one)
+    clock += 1
+    await access.rotateIdle()
+    expect(access.record.projects[0]?.generation).not.toBe(one)
+    access.close()
   })
 })
 

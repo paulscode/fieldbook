@@ -61,6 +61,7 @@ describe("dsh's environment", () => {
     FIELDBOOK_HOME: '/home/you/fieldbook',
     FIELDBOOK_DSH_ROOT: '/opt/dsh',
     FIELDBOOK_NODE: '/opt/node/bin/node',
+    FIELDBOOK_WINDOWS_SHORTER_TIMERS: 'rotateEveryMs=20000',
   }
 
   it("is the person's own, less every DSH_, DEEPSEEK_, NODE_, CORDIS_, NARB_, OPENAI_ and FIELDBOOK_ variable, LOG_TOKENS, LOG_STREAM and the token's name, in any letter case", () => {
@@ -120,6 +121,7 @@ describe("dsh's environment", () => {
       'FIELDBOOK_HOME',
       'FIELDBOOK_DSH_ROOT',
       'FIELDBOOK_NODE',
+      'FIELDBOOK_WINDOWS_SHORTER_TIMERS',
     ])
     // An empty one is no proxy.
     expect(proxies).toEqual(['HTTPS_PROXY', 'http_proxy'])
@@ -175,6 +177,7 @@ describe("the supervisor's environment, when a client starts it", () => {
         FIELDBOOK_HOME: '/home/you/fieldbook',
         FIELDBOOK_DSH_ROOT: '/opt/dsh',
         FIELDBOOK_NODE: '/opt/node/bin/node',
+        FIELDBOOK_WINDOWS_SHORTER_TIMERS: 'rotateEveryMs=20000',
         FIELDBOOK_TEST_TOKEN_FILE: '/home/you/token',
         // Not the name Fieldbook reads.
         fieldbook_home: '/home/you/elsewhere',
@@ -188,6 +191,7 @@ describe("the supervisor's environment, when a client starts it", () => {
       FIELDBOOK_HOME: '/home/you/fieldbook',
       FIELDBOOK_DSH_ROOT: '/opt/dsh',
       FIELDBOOK_NODE: '/opt/node/bin/node',
+      FIELDBOOK_WINDOWS_SHORTER_TIMERS: 'rotateEveryMs=20000',
       FIELDBOOK_AGENT_LEFT_OUT: 'NODE_OPTIONS,DSH_PERMISSION_MODE,DEEPSEEK_API_KEY,OUTCROP_API_KEY,LOG_TOKENS,OPENAI_ORG_ID,NARB_BACKEND,FIELDBOOK_TEST_TOKEN_FILE,fieldbook_home',
       FIELDBOOK_AGENT_STARTED_BY: 'vscode',
       WS_NO_BUFFER_UTIL: '1',

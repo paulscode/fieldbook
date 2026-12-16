@@ -87,7 +87,7 @@ import { AgentCheckpoints } from '../checkpoints/agent.ts'
 import { throughProxy } from '../config.ts'
 import { isSeatbeltRunner } from '../seatbelt-runner.ts'
 import { currentUserSid, localAccountSid, localGroupSid, nativeAclBackend } from '../windows/acl-native.ts'
-import { openUnderAccessLock, WINDOWS_FORGET_REQUEST, WindowsProjectAccess } from '../windows/project-access.ts'
+import { openUnderAccessLock, SHORTER_TIMERS_VARIABLE, shorterTimers, WINDOWS_FORGET_REQUEST, WindowsProjectAccess } from '../windows/project-access.ts'
 import { windowsForgetHandler } from '../windows/forget.ts'
 import { readStopOlderSetting, WindowsCommandNotes } from '../windows/older-commands.ts'
 import { readWindowsProxyPort } from '../windows/proxy-port.ts'
@@ -1008,7 +1008,11 @@ class Supervisor {
     const sandbox = prepared.sandbox
     if (this.#windowsAccess !== undefined || sandbox === undefined || !isWindowsRunner(sandbox)) return
     const koffi = sandbox.koffiFolder
+    // Shorter timers, where Fieldbook's own live tests ask for them (project-access.ts: never longer than its own).
+    const shorter = shorterTimers(process.env[SHORTER_TIMERS_VARIABLE])
+    for (const note of shorter.notes) this.#log.note(`windows access: ${note}`)
     const access = new WindowsProjectAccess({
+      ...shorter.timers,
       backend: nativeAclBackend(koffi),
       ids: async () => ({
         groupSid: localGroupSid(koffi, sandbox.group ?? WINDOWS_SANDBOX_GROUP),

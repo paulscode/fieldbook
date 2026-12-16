@@ -80,9 +80,10 @@ const NOTES: readonly string[] = [STARTED_BY_VARIABLE, LEFT_OUT_VARIABLE]
  * The Fieldbook variables that a supervisor a client starts keeps, because it reads them: `FIELDBOOK_HOME`, where
  * Fieldbook's folders are, so that it serves the home its client asked for; and `FIELDBOOK_DSH_ROOT` and
  * `FIELDBOOK_NODE`, the dsh and Node to run instead of install.json's, which only Fieldbook run from source reads (the
- * built command ignores them). Its notes are its client's to set. dsh gets none of them.
+ * built command ignores them); and `FIELDBOOK_WINDOWS_SHORTER_TIMERS`, the Windows timers Fieldbook's live tests may
+ * only shorten (windows/project-access.ts). Its notes are its client's to set. dsh gets none of them.
  */
-const SUPERVISOR_VARIABLES: readonly string[] = ['FIELDBOOK_HOME', 'FIELDBOOK_DSH_ROOT', 'FIELDBOOK_NODE']
+const SUPERVISOR_VARIABLES: readonly string[] = ['FIELDBOOK_HOME', 'FIELDBOOK_DSH_ROOT', 'FIELDBOOK_NODE', 'FIELDBOOK_WINDOWS_SHORTER_TIMERS']
 
 /**
  * Variables removed by name, in any letter case.
