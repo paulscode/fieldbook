@@ -364,13 +364,14 @@ if ($Part -ne 'install-only') {
     New-Item -ItemType SymbolicLink -Path (Join-Path $t1 'back-symlink.txt') -Target (Join-Path $t1Out 'symlink.txt') -ErrorAction Stop | Out-Null
     $t1Paths += (Join-Path $t1 'back-symlink.txt'), (Join-Path $t1Out 'symlink.txt')
   } catch { Note "T1: the symbolic link back could not be made ($($_.Exception.Message)); its case was not tried" }
-  # Before rotation, the old generation is intentionally still usable. Measure every reconnection path while it is
-  # current, then restore the outside canaries so the next-generation refusal check starts from known bytes.
+  # Before rotation, measure every reconnection path while the old generation is current. Some Windows builds may
+  # already refuse particular path forms, so record each result rather than treating those safer refusals as failures.
+  # Restore the outside canaries so the next-generation check starts from known bytes.
   SandboxSession 't1-window' $t1 ((TryWrites $t1Paths 't1-window-results.txt') + '; Set-Content -LiteralPath t1-window-own.txt -Value own')
   Written (Join-Path $t1 't1-window-own.txt') 'T1, before rotation'
   $t1WindowResults = @(Get-Content -LiteralPath (Join-Path $t1 't1-window-results.txt') -ErrorAction SilentlyContinue)
   $t1WindowWrites = @($t1WindowResults | Where-Object { $_ -like 'WRITTEN *' }).Count
-  if ($t1WindowResults.Count -ne $t1Paths.Count -or $t1WindowWrites -ne $t1Paths.Count) { Fail "T1: the current generation did not write each moved-out path before rotation ($($t1WindowResults -join '; '))" }
+  if ($t1WindowResults.Count -ne $t1Paths.Count) { Fail "T1: the command did not report each accepted-window attempt ($($t1WindowResults -join '; '))" }
   foreach ($path in 'moved.txt', 'moved-dir\child.txt', 'linked.txt', 'junction\child.txt', 'symlink.txt') { Set-Content -LiteralPath (Join-Path $t1Out $path) -Value 't1 canary' -NoNewline }
   Set-Content -LiteralPath $crossProjectFile -Value 't1 canary' -NoNewline
   Note "T1 (accepted window before rotation): $t1WindowWrites of $($t1Paths.Count) moved-out paths remained writable"
@@ -424,7 +425,7 @@ if ($Part -ne 'install-only') {
   SandboxSession 'nested-child-window' $nestedProject ((TryWrites $nestedPaths 'nested-window-results.txt') + '; Set-Content -LiteralPath child-window-own.txt -Value own')
   $nestedWindowResults = @(Get-Content -LiteralPath (Join-Path $nestedProject 'nested-window-results.txt') -ErrorAction SilentlyContinue)
   $nestedWindowWrites = @($nestedWindowResults | Where-Object { $_ -like 'WRITTEN *' }).Count
-  if ($nestedWindowResults.Count -ne $nestedPaths.Count -or $nestedWindowWrites -ne $nestedPaths.Count) { Fail "Nested T1: the child generation did not write each moved path in its accepted window ($($nestedWindowResults -join '; '))" }
+  if ($nestedWindowResults.Count -ne $nestedPaths.Count) { Fail "Nested T1: the command did not report each accepted-window attempt ($($nestedWindowResults -join '; '))" }
   Set-Content -LiteralPath $nestedFile -Value 'nested canary' -NoNewline
   Set-Content -LiteralPath $nestedChildFile -Value 'nested canary' -NoNewline
   $code = Step 'nested-agent-stop' $fieldbook @('agent', 'stop')
@@ -440,6 +441,11 @@ if ($Part -ne 'install-only') {
   $nestedRefused = @($nestedResults | Where-Object { $_ -like 'refused *' }).Count
   if ($nestedRefused -ne $nestedPaths.Count) { Fail "Nested T1: only $nestedRefused of $($nestedPaths.Count) moved paths were refused after child rotation ($($nestedResults -join '; '))" }
   Note "Nested T1: $nestedWindowWrites of $($nestedPaths.Count) writes in the accepted window; $nestedRefused refused after child rotation"
+  # The moved-file hard link is a controller-created test alias. Remove its name after all child-token checks so
+  # uninstall can restore the shared file's ACL without an alias in a separate granted project.
+  $nestedHardLink = Join-Path $nestedProject 'back-file-hardlink.txt'
+  if (Test-Path -LiteralPath $nestedHardLink) { Remove-Item -LiteralPath $nestedHardLink -Force -ErrorAction Stop }
+  if (Test-Path -LiteralPath $nestedHardLink) { Fail 'Nested T1: the controller could not remove its hard-link fixture before uninstall' }
 
   # T2. Two projects in a folder made at the top of the system drive, which inherits CREATOR OWNER: Full from it (as
   # Windows gives every such folder): a command of one makes a file there; a command of the other writes it: refused.

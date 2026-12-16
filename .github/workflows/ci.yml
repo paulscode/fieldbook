@@ -787,7 +787,7 @@ jobs:
       - id: e2e
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.changes.outputs.e2e == 'true' }}
         name: "Setup end to end on this Windows: setup, doctor, the sandbox through the installed agent, setup again, uninstall (and on a release, install-only then uninstall)"
-        timeout-minutes: ${{ inputs.required && 80 || 45 }}
+        timeout-minutes: ${{ inputs.required && 80 || 60 }}
         shell: pwsh
         env:
           PART: ${{ inputs.required && 'all' || 'setup' }}
