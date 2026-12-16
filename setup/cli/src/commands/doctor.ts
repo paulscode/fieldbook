@@ -38,6 +38,8 @@ import {
   localGroupSid,
   profileToolFolders,
   readAccessRecord,
+  runningCommands,
+  windowsOlderCommandsMessage,
   toolFoldersMessage,
   WINDOWS_RUNNER_SOURCE,
   checkWindowsRunner,
@@ -58,7 +60,7 @@ import {
   writeSocketsFile,
   throughProxy,
 } from '@fieldbook/shared'
-import type { AgentStatus, CommandsNetwork, FieldbookConfig, FieldbookPaths, FileSystemKind, InstallRecord, OutcropHealth, OutcropStatus, ServerCa, ServerTrust, SeatbeltRecord, StartPlan } from '@fieldbook/shared'
+import type { AccessRecord, AgentStatus, CommandsNetwork, FieldbookConfig, FieldbookPaths, FileSystemKind, InstallRecord, OutcropHealth, OutcropStatus, ServerCa, ServerTrust, SeatbeltRecord, StartPlan } from '@fieldbook/shared'
 import { parseArgs } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
@@ -630,6 +632,9 @@ async function windowsSandboxChecks(io: Io, paths: FieldbookPaths, install: Inst
   }
   if (failed.length > 0) checks.push(check('windows-access', 'warn', `The sandbox's permissions on ${failed.length === 1 ? 'a folder' : `${failed.length} folders`} could not be set, so commands do not run there:`, ...failed.slice(0, 5)))
   else if (record.projects.length > 0) checks.push(check('windows-access', 'ok', `The sandbox's permissions are set on ${record.projects.length === 1 ? 'the folder' : `the ${record.projects.length} folders`} sessions ran in`))
+  // Commands that started before their folder's permissions were last renewed, still running: a note.
+  const older = await windowsOlderCommandsCheck(io, paths, record)
+  if (older !== undefined) checks.push(older)
   // D8: tools in the person's profile, which the accounts cannot read.
   const home = env['USERPROFILE']
   if (home !== undefined && /^[A-Za-z]:\\/.test(home)) {
@@ -637,6 +642,25 @@ async function windowsSandboxChecks(io: Io, paths: FieldbookPaths, install: Inst
     if (folders.length > 0) checks.push(check('tool-folders', 'warn', toolFoldersMessage(folders)))
   }
   return checks
+}
+
+/**
+ * Doctor's note (`info`: nothing wrong) of commands that started before their folder's permissions were last renewed
+ * and still run (their generation held on the folder, project-access.ts): which folder, how many, what they are, that
+ * they can still write what the person moved out of it since they started, and how to stop them. Read as the
+ * supervisor reads them (a run file that cannot be deleted runs), so it is said with no agent running too.
+ * @returns the check, or `undefined` where none runs.
+ */
+export async function windowsOlderCommandsCheck(io: Io, paths: FieldbookPaths, record: AccessRecord): Promise<DoctorCheck | undefined> {
+  const older: string[] = []
+  for (const project of record.projects) {
+    const running = await (io.windowsRunningCommands ?? runningCommands)(accessMarkersDir(paths.stateDir), project.real)
+    if (running === 'unknown') continue
+    const earlier = running.filter((command) => command.generation !== undefined && command.generation !== project.generation)
+    if (earlier.length > 0) older.push(windowsOlderCommandsMessage(project.real, earlier, { doctor: true }))
+  }
+  if (older.length === 0) return undefined
+  return older.length === 1 ? check('windows-older-commands', 'info', older[0] ?? '') : check('windows-older-commands', 'info', `In ${String(older.length)} folders, commands that started before the folder's permissions were last renewed are still running:`, ...older.slice(0, 5))
 }
 
 /**
@@ -733,7 +757,7 @@ async function writeReport(paths: FieldbookPaths, io: Io, found: Found): Promise
     `System: ${systemName(platform, osRelease(), io.macosVersion)} on ${architectureName(process.arch)}${platform === 'darwin' || platform === 'win32' ? '' : `, glibc ${glibcVersion() ?? 'none'}`}; Node ${process.versions.node}`,
     `Folders: data ${paths.dataDir}, config ${paths.configDir}, state ${paths.stateDir}, cache ${paths.cacheDir}, run ${paths.runDir}`,
     '',
-    ...found.checks.flatMap((entry) => [`${entry.mark === 'ok' ? '✓' : entry.mark === 'warn' ? '!' : '✗'} ${entry.headline}`, ...entry.lines.map((line) => `    ${line}`)]),
+    ...found.checks.flatMap((entry) => [`${entry.mark === 'ok' ? '✓' : entry.mark === 'warn' ? '!' : entry.mark === 'info' ? 'i' : '✗'} ${entry.headline}`, ...entry.lines.map((line) => `    ${line}`)]),
     '',
   ]
   const file = join(paths.stateDir, `doctor-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`)

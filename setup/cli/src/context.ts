@@ -1,6 +1,6 @@
 // What every command needs: where Fieldbook's files are, how to start the agent's supervisor, and what to write to.
 import { AgentError, fieldbookPaths, STARTED_BY_VARIABLE } from '@fieldbook/shared'
-import type { FieldbookPaths, RunnerCheck, SupervisorCommand, WindowsRunnerOptions } from '@fieldbook/shared'
+import type { FieldbookPaths, RunnerCheck, RunningCommand, SupervisorCommand, WindowsRunnerOptions } from '@fieldbook/shared'
 import type { Asker } from './ask.ts'
 import type { Signals } from './signals.ts'
 import type { RunProgram, WindowsNative } from './windows-setup.ts'
@@ -80,6 +80,8 @@ export interface Io {
    * left out; tests give their own).
    */
   readonly windowsRunnerCheck?: (options: Omit<WindowsRunnerOptions, 'network'>) => Promise<RunnerCheck>
+  /** Doctor (Windows): the commands of a folder that run now, by their run files (shared's runningCommands unless given). */
+  readonly windowsRunningCommands?: (markersDir: string, real: string) => Promise<readonly RunningCommand[] | 'unknown'>
   /** On Windows, the calls through koffi (in the DeepSeek Harness at `koffi`) that update gives permissions with: koffi's when left out. */
   readonly windowsNative?: (koffi: string) => WindowsNative
   /** On Windows, how long setup and update wait for the access lock (withAccessLock): 30 s when left out (tests give less). */

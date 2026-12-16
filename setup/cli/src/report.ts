@@ -7,12 +7,13 @@ import type { Io } from './context.ts'
 import { NO_EVENTS } from './events.ts'
 import type { EventSink } from './events.ts'
 
-export type Mark = 'ok' | 'warn' | 'fail'
+/** Done, to look at, failed; or `info`: worth knowing, nothing wrong (doctor's note of what still runs, say). */
+export type Mark = 'ok' | 'warn' | 'fail' | 'info'
 
-const SYMBOLS: Readonly<Record<Mark, string>> = { ok: '✓', warn: '!', fail: '✗' }
+const SYMBOLS: Readonly<Record<Mark, string>> = { ok: '✓', warn: '!', fail: '✗', info: 'i' }
 
-/** ANSI colours for the marks: green, yellow, red. */
-const COLOURS: Readonly<Record<Mark, string>> = { ok: '\u001b[32m', warn: '\u001b[33m', fail: '\u001b[31m' }
+/** ANSI colours for the marks: green, yellow, red, cyan. */
+const COLOURS: Readonly<Record<Mark, string>> = { ok: '\u001b[32m', warn: '\u001b[33m', fail: '\u001b[31m', info: '\u001b[36m' }
 const RESET = '\u001b[0m'
 
 /** A place that keeps a copy of what is printed: setup.log. */
@@ -82,7 +83,7 @@ export class Report {
     const [first = '', ...rest] = safeText(text, { newlines: true }).split('\n')
     this.#io.out(`   ${symbol} ${first}\n`)
     this.#log?.line(`   ${SYMBOLS[mark]} ${first}`)
-    this.#events({ type: 'line', mark, text: first })
+    this.#events({ type: 'line', mark: mark === 'info' ? 'note' : mark, text: first })
     this.more(...rest, ...more)
   }
 

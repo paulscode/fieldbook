@@ -1,7 +1,7 @@
 // doctor on Windows: one command through the installed runner (shared's checkWindowsRunner), said as a check of its own.
 import { describe, expect, it } from 'vitest'
 import type { FieldbookPaths, InstallRecord, WindowsRunnerOptions } from '@fieldbook/shared'
-import { windowsRunnerRunCheck } from '../src/commands/doctor.ts'
+import { windowsOlderCommandsCheck, windowsRunnerRunCheck } from '../src/commands/doctor.ts'
 import type { Io } from '../src/context.ts'
 
 const PATHS = { configDir: 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\config' } as FieldbookPaths
@@ -20,5 +20,26 @@ describe("doctor's command through the Windows sandbox", () => {
     const io = { windowsRunnerCheck: async () => ({ ok: false as const, message: 'fieldbook-sandbox: the second stage ended (0xC0000142)' }) } as unknown as Io
     const result = await windowsRunnerRunCheck(io, PATHS, INSTALL, SANDBOX)
     expect(result).toMatchObject({ id: 'sandbox-run', mark: 'fail', headline: "A command could not run through Fieldbook's sandbox: fieldbook-sandbox: the second stage ended (0xC0000142)" })
+  })
+})
+
+describe("doctor's note of commands from before a folder's permissions were renewed", () => {
+  const generation = 'a'.repeat(32)
+  const earlier = 'b'.repeat(32)
+  const record = { v: 1 as const, reads: [], projects: [{ folder: 'C:\\p', real: 'C:\\p', generation, ids: { groupSid: 'S-1-5-21-1', personSid: 'S-1-5-21-2', projectSid: 'S-1-4-1-1-2' }, root: [], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }] }
+  const paths = { stateDir: 'C:\\state' } as FieldbookPaths
+
+  it('says, as a note (never a failure), which folder, how many, what they are, that they can write what was moved out, and how to stop them', async () => {
+    const io = { windowsRunningCommands: async () => [{ file: 'x', generation: earlier, pid: 4242, command: 'npm run dev' }, { file: 'y', generation, command: 'npm test' }] } as unknown as Io
+    const found = await windowsOlderCommandsCheck(io, paths, record)
+    expect(found).toMatchObject({ id: 'windows-older-commands', mark: 'info' })
+    expect(found?.headline).toMatch(/^A command the agent started in C:\\p before Fieldbook last renewed that folder's permissions is still running \(`npm run dev`\)\. Until it ends, it can still write files and folders you moved out of the folder after it started; commands started since cannot\. To stop it: Stop in Fieldbook's panel, .* end process 4242/)
+  })
+
+  it('says nothing where only commands of the present generation run, or none, or they cannot be told', async () => {
+    for (const running of [[{ file: 'y', generation }], [], 'unknown' as const]) {
+      const io = { windowsRunningCommands: async () => running } as unknown as Io
+      expect(await windowsOlderCommandsCheck(io, paths, record)).toBeUndefined()
+    }
   })
 })
