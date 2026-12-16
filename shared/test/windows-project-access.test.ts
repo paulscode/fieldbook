@@ -1,6 +1,7 @@
 // The supervisor's keeper of the Windows sandbox's project permissions (src/windows/project-access.ts), with the
 // permissions in memory: the markers the runner waits on, the record, taking back. Windows' own side: test/windows/acl/.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { aclText, parseSddl } from '../src/windows/acl.ts'
@@ -64,6 +65,33 @@ function keeper(backend: AclBackend, { scan, groupSid = GROUP, lockStepMs, stopp
     return existsSync(file) ? readFileSync(file, 'utf8') : undefined
   }
   return { access, stateDir, marker, logs }
+}
+
+/**
+ * Make a file undeletable, as a runner's run file is while it runs: on Windows, held open by a child process with
+ * FileShare.ReadWrite but not Delete (Node's own opens share deletion); elsewhere, its folder made read-only.
+ * @returns what lets it go.
+ */
+async function holdUndeletable(file: string, folder: string): Promise<() => Promise<void>> {
+  if (process.platform !== 'win32') {
+    chmodSync(folder, 0o500)
+    return async () => chmodSync(folder, 0o700)
+  }
+  const escaped = file.replace(/'/g, "''")
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `$f = [IO.File]::Open('${escaped}', 'Open', 'ReadWrite', 'ReadWrite'); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); [void][Console]::In.ReadLine(); $f.Close()`], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true })
+  await new Promise<void>((resolve, reject) => {
+    let said = ''
+    child.stdout.on('data', (chunk: Buffer) => {
+      said += chunk.toString()
+      if (said.includes('held')) resolve()
+    })
+    child.once('exit', (code) => reject(new Error(`the holder ended (${String(code)}) before it held the file`)))
+  })
+  return async () => {
+    const ended = new Promise((resolve) => child.once('exit', resolve))
+    child.stdin.end('\n')
+    await ended
+  }
 }
 
 describe('WindowsProjectAccess', () => {
@@ -865,22 +893,27 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
 
   it('reads what each run file says of its command, and takes one that can be deleted for left over', async () => {
     const dir = mkdtempSync(join(testFolder(), 'run-says-'))
+    const held = join(dir, 'held')
     cleanup.push(() => {
-      chmodSync(join(dir, 'held'), 0o700)
+      if (process.platform !== 'win32') chmodSync(held, 0o700)
       rmSync(dir, { recursive: true, force: true })
     })
-    const held = join(dir, 'held')
     mkdirSync(held)
     const generation = 'c'.repeat(32)
     const name = `${projectMarkerName(PROJECT)}.run-${generation}-abc`
     writeFileSync(join(held, name), runFileText({ pid: 77, created: '133', session: 's-1', command: ['C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile', '-Command', 'npm run dev'], at: 5 }))
-    // Not to be deleted (on Windows, the runner holds it; here, its folder is read-only).
-    chmodSync(held, 0o500)
-    expect(await runningCommands(held, PROJECT)).toEqual([{ file: name, generation, pid: 77, created: '133', session: 's-1', command: 'npm run dev', at: 5 }])
-    chmodSync(held, 0o700)
+    // Not to be deleted: on Windows, held open by another process that shares no deletion (as the runner holds it);
+    // elsewhere, its folder read-only.
+    const release = await holdUndeletable(join(held, name), held)
+    try {
+      expect(await runningCommands(held, PROJECT)).toEqual([{ file: name, generation, pid: 77, created: '133', session: 's-1', command: 'npm run dev', at: 5 }])
+    } finally {
+      await release()
+    }
     expect(await runningCommands(held, PROJECT)).toEqual([])
     expect(readdirSync(held)).toEqual([])
   })
+
   it('records what a folder under one that passes writes in was before its first write, so that a grant cut short puts it back (T2)', async () => {
     const under = `D:AI(A;OICIIOID;GA;;;CO)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`
     const backend = memoryBackend({ [PROJECT]: under, [`${PROJECT}\\.git`]: BEFORE }, { failOn: PROJECT })
