@@ -580,7 +580,8 @@ function sameDacl(a: string, b: string): boolean {
  *   as rewrittenRoot says (CREATOR OWNER's or OWNER RIGHTS' carried down, Everyone's, a sandbox account's) has those
  *   entries rewritten the same way. What each was is recorded (InnerRecord, through `record`, kept before anything is
  *   written: a pass cut short leaves nothing of the person's changed and unrecorded) to put back at Forget; above
- *   MAX_INNER_RECORDS in all, nothing is written and the folder waits, saying why.
+ *   MAX_INNER_RECORDS in all, none of those is rewritten (it is said: tooManyInnerMessage), and the folder's commands
+ *   still run: keeping them from running would not keep other folders' commands from writing those things.
  * Two passes: one reads every owner and DACL, then (once what will be rewritten is recorded) one writes, each thing
  * only while it is still as read. Hard-linked files (`skip`, protected by Fieldbook) and every other recorded project
  * (`otherRoots`, nested in this one: its own new generation looks after what is in it) are passed over. Each pass opens
@@ -641,17 +642,18 @@ export async function settleObjects(backend: AclBackend, real: string, objects: 
       }
     })
   }
-  if (inner.size > MAX_INNER_RECORDS) {
-    failed.push(`${real} has more than ${String(MAX_INNER_RECORDS)} files or folders whose own permissions let others' commands write them (${planned.find((entry) => !entry.reset)?.path ?? ''}, and others): Fieldbook does not change that many, so commands do not run there until fewer have such permissions`)
-    return { inner: [...earlier], failed, notes: [] }
-  }
+  // Too many of others' things to record: none of them is rewritten (what was recorded before stays recorded), and it
+  // is said; what commands made is still set to inherit only (nothing of it is recorded), and commands still run.
+  const tooMany = inner.size > MAX_INNER_RECORDS
+  if (tooMany) failed.push(tooManyInnerMessage(real, planned.find((entry) => !entry.reset)?.path ?? ''))
   // Recorded before any of it is written.
-  const rewrites = planned.filter((entry) => !entry.reset)
+  const rewrites = tooMany ? [] : planned.filter((entry) => !entry.reset)
+  const writes = tooMany ? planned.filter((entry) => entry.reset) : planned
   if (rewrites.length > 0) await record?.([...inner.values()])
   let written = 0
-  if (planned.length > 0) {
+  if (writes.length > 0) {
     await each(async (open) => {
-      for (const entry of planned) {
+      for (const entry of writes) {
         try {
           const target = await open(entry.path)
           try {
@@ -671,7 +673,20 @@ export async function settleObjects(backend: AclBackend, real: string, objects: 
   }
   const reset = planned.filter((entry) => entry.reset).length
   const notes = [`looked at the owner and permissions of ${String(looked)} files and folders in ${String(now() - started)} ms (${String(reset)} made by commands set to inherit only, ${String(rewrites.length)} of others' rewritten, ${String(written)} written)`]
-  return { inner: [...inner.values()], failed, notes }
+  return { inner: tooMany ? [...earlier] : [...inner.values()], failed, notes }
+}
+
+/**
+ * What settleObjects says where a project has more than MAX_INNER_RECORDS things of others' whose own entries pass a
+ * write in: they are left as they are (Fieldbook does not record that many), and the folder's commands still run.
+ */
+export function tooManyInnerMessage(real: string, example: string): string {
+  return `${real} has more than ${String(MAX_INNER_RECORDS)} files or folders whose own permissions let others' commands write them (${example}, and others). Fieldbook does not change that many, so they stay as they are: the agent's commands of other folders can write them, and this folder's commands can write those of them moved out of it. The agent's commands still run here. Change those files' permissions (let them inherit from their folder), and Fieldbook looks at them again at the folder's next generation`
+}
+
+/** Whether a problem a grant said is tooManyInnerMessage's (which keeps no command from running). */
+export function isTooManyInner(line: string): boolean {
+  return line.includes(`more than ${String(MAX_INNER_RECORDS)} files or folders whose own permissions let others' commands write them`)
 }
 
 /** Put back what settleObjects rewrote, where each is the same object and still as written. @returns notes. */

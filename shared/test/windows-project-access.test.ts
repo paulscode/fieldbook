@@ -620,6 +620,22 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
     again.access.close()
   })
 
+  it("over 1,000 of others' things to rewrite at a new generation: said (commands still run), the folder ready, and still said at the next sessions", async () => {
+    const objects = Array.from({ length: 1001 }, (_, at) => `${PROJECT}\\f${String(at)}`)
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, ...Object.fromEntries(objects.map((path) => [path, 'D:AI(A;OICI;FA;;;WD)'])) })
+    const { access, marker } = keeper(backend, { objects: async () => objects, linked: async () => ({ files: [], count: 0, partial: false, unreadable: [] }), runningCommands: async () => [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    expect(marker(PROJECT)).toMatch(/^ready /)
+    expect(access.findings()).toMatchObject([{ code: 'windows-access-incomplete', warning: true }])
+    expect(access.findings()[0]?.message).toMatch(/more than 1000 files or folders .* The agent's commands still run here/)
+    await access.stopped(PROJECT, 's1')
+    await access.started(PROJECT, 's2')
+    expect(marker(PROJECT)).toMatch(/^ready /)
+    expect(access.findings()).toMatchObject([{ code: 'windows-access-incomplete' }])
+    access.close()
+  })
+
   it('reads what each run file says of its command, and takes one that can be deleted for left over', async () => {
     const dir = mkdtempSync(join(testFolder(), 'run-says-'))
     cleanup.push(() => {

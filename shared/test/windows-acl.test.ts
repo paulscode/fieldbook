@@ -8,7 +8,7 @@ import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
   ace, aclText, addToPath, grantReads, removeReads, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectWayFolders, wayOpen, wayPlan, projectLabel,
-  LINKED_LABEL, linkedFileAce, lookThrough, MAX_INNER_RECORDS, oneLook, passesIntoProject, relookLinked, restoreInner, settleObjects, plannedGrant, projectPlaces, rewrittenRoot, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
+  isTooManyInner, LINKED_LABEL, linkedFileAce, lookThrough, MAX_INNER_RECORDS, oneLook, passesIntoProject, relookLinked, restoreInner, settleObjects, plannedGrant, projectPlaces, rewrittenRoot, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
 import type { AclBackend, InnerRecord, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
@@ -1126,11 +1126,20 @@ describe('review 4 of generations and rewrites', () => {
     state[unpacked] = { sddl: 'D:AI(A;OICI;FA;;;S-1-5-11)(A;OICIID;FA;;;SY)', owner: PERSON }
     expect((await restoreInner(backend, real, outcome.inner)).notes).toEqual([])
     expect(state[unpacked]?.sddl).toBe('D:AI(A;OICI;FA;;;WD)')
-    // Above the most it records: none more written, and the folder waits, saying why.
+    // Above the most it records: none of others' rewritten (nor recorded), said, and what a command made still set to
+    // inherit only; the words say the folder's commands still run (they do: nothing keeps them).
     const many = Array.from({ length: MAX_INNER_RECORDS }, (_, at) => ({ path: `${real}\\x${String(at)}`, before: 'D:', written: 'D:' }))
-    const over = await settleObjects(backend, real, [unpacked], { accountSids: [ACCOUNT], personSid: PERSON, groupSids: [GROUP], skip: new Set(), earlier: many })
-    expect(over.failed[0]).toMatch(/more than 1000 files or folders whose own permissions let others' commands write them/)
+    state[made] = { sddl: `D:PAI(A;;FA;;;WD)(A;;FA;;;${ACCOUNT})`, owner: ACCOUNT }
+    const recorded: unknown[] = []
+    const over = await settleObjects(backend, real, [unpacked, made], { accountSids: [ACCOUNT], personSid: PERSON, groupSids: [GROUP], skip: new Set(), earlier: many, record: async (inner) => void recorded.push(inner) })
+    expect(over.failed).toHaveLength(1)
+    expect(isTooManyInner(over.failed[0] ?? '')).toBe(true)
+    expect(over.failed[0]).toMatch(/more than 1000 files or folders whose own permissions let others' commands write them .* The agent's commands still run here/)
+    expect(over.failed[0]).not.toMatch(/do not run/)
     expect(state[unpacked]?.sddl).toBe('D:AI(A;OICI;FA;;;WD)')
+    expect(state[made]?.sddl).toBe('D:AI')
+    expect(recorded).toEqual([])
+    expect(over.inner).toEqual(many)
   })
 
   it("records what it will rewrite of others' things before writing any, writes each only while it is as read, and skips a project nested in this one", async () => {

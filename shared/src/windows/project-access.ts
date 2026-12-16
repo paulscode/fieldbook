@@ -60,7 +60,7 @@ import { dirname, join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
 import { LockTimeoutError, withLock } from '../agent/lock.ts'
-import { EMPTY_RECORD, grantProject, grantReads, oneLook, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
+import { EMPTY_RECORD, grantProject, grantReads, isTooManyInner, oneLook, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
 import type { AccessIds, AccessRecord, AclBackend, HeldGeneration, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import type { LinkedFiles } from '../linked-files.ts'
 import { isGeneration, newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
@@ -1141,9 +1141,17 @@ export class WindowsProjectAccess {
       this.#noteOlder(real, outcome.record, running)
       for (const note of outcome.notes ?? []) this.#options.log(`windows access: ${real}: ${note}`)
       this.#options.log(`windows access: ${real}: ${what} in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths, ${String(outcome.record.linked?.length ?? 0)} hard-linked files kept from being changed)`)
-      if (outcome.failed.length > 0) {
-        this.#problems.set(keyOf(real), { code: WINDOWS_ACCESS_CODES.incomplete, message: windowsAccessMessage('incomplete', { folder: real, detail: outcome.failed.slice(0, 5).join('; ') }), warning: true })
-        this.#options.log(`windows access: ${real}: ${outcome.failed.length} problems: ${outcome.failed.slice(0, 5).join('; ')}`)
+      // Too many of others' things to rewrite (settleObjects, at a new generation): said until a later generation finds
+      // fewer, and no reason to keep the folder's commands from running.
+      const tooMany = outcome.failed.filter(isTooManyInner)
+      const failedHere = outcome.failed.filter((line) => !isTooManyInner(line))
+      if (tooMany.length > 0) {
+        this.#problems.set(`${keyOf(real)}:inner`, { code: WINDOWS_ACCESS_CODES.incomplete, message: windowsAccessMessage('incomplete', { folder: real, detail: tooMany[0] ?? '' }), warning: true })
+        this.#options.log(`windows access: ${real}: ${tooMany[0] ?? ''}`)
+      } else if (renewed) this.#problems.delete(`${keyOf(real)}:inner`)
+      if (failedHere.length > 0) {
+        this.#problems.set(keyOf(real), { code: WINDOWS_ACCESS_CODES.incomplete, message: windowsAccessMessage('incomplete', { folder: real, detail: failedHere.slice(0, 5).join('; ') }), warning: true })
+        this.#options.log(`windows access: ${real}: ${failedHere.length} problems: ${failedHere.slice(0, 5).join('; ')}`)
       } else this.#problems.delete(keyOf(real))
       this.#options.onFindings?.(this.findings())
       // Not reaching it, where the folders on the way could not be given, the runner says itself (its folder check).
@@ -1154,9 +1162,9 @@ export class WindowsProjectAccess {
       }
       // A protected path that could not be denied leaves a way out: no command runs there until it can be. Nor where the
       // folder could not be looked through whole (a .git past what was looked at would have no deny entry).
-      const unprotected = outcome.failed.filter((line) => !line.startsWith('could not look in'))
+      const unprotected = failedHere.filter((line) => !line.startsWith('could not look in'))
       const whole = unprotected.length === 0 && outcome.record.ids.projectSid === ids.projectSid && outcome.record.pendingProjectSid === undefined
-      await this.#mark(real, whole ? (after === 'ready' ? { ready: generation } : 'stale') : { failed: windowsAccessMessage('incomplete', { folder: real, detail: (unprotected.length > 0 ? unprotected : outcome.failed).slice(0, 3).join('; ') }) })
+      await this.#mark(real, whole ? (after === 'ready' ? { ready: generation } : 'stale') : { failed: windowsAccessMessage('incomplete', { folder: real, detail: (unprotected.length > 0 ? unprotected : failedHere).slice(0, 3).join('; ') }) })
       return whole
     } catch (error) {
       await this.#failed(real, messageOf(error))
