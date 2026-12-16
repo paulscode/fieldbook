@@ -143,7 +143,11 @@ export async function searchRoots(home: string | undefined, mountinfo?: string):
 /** What `pending` gives, `undefined` when it fails, or 'late' when the deadline comes first. */
 async function withinTime<T>(pending: Promise<T>, deadline: number): Promise<T | undefined | 'late'> {
   const left = deadline - Date.now()
-  if (left <= 0) return 'late'
+  // Too late already: what was begun is let go, its failure handled (a folder removed meanwhile is no one's error).
+  if (left <= 0) {
+    pending.catch(() => undefined)
+    return 'late'
+  }
   let timer: NodeJS.Timeout | undefined
   const late = new Promise<'late'>((resolve) => {
     timer = setTimeout(() => resolve('late'), left)

@@ -95,6 +95,17 @@ describe.skipIf(process.platform !== 'linux')('findReachableSockets', () => {
 
   it('says it did not finish when the time runs out', async () => {
     expect(await findReachableSockets({ roots: [root], timeLimitMs: 0 })).toEqual({ sockets: [], complete: false, stopped: 'time' })
+    // What it had begun when the time was up fails later (the folder gone): handled, not an unhandled rejection.
+    const unhandled: unknown[] = []
+    const note = (reason: unknown): void => void unhandled.push(reason)
+    process.on('unhandledRejection', note)
+    try {
+      expect((await findReachableSockets({ roots: [join(root, 'not-there')], timeLimitMs: 0 })).stopped).toBe('time')
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', note)
+    }
   })
 
   it('refuses a folder that is not given by its absolute path', async () => {
