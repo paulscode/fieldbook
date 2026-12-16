@@ -26,6 +26,9 @@ import type {
   NetworkQuestion,
   SiteAnswer,
   NestedGitNotice,
+  OlderCommandsNote,
+  StopOutcome,
+  StoppedCommandsNotice,
 } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import type { ConnectionState } from './connection.ts'
@@ -238,6 +241,15 @@ export interface AgentBackend {
   onNestedGit(listener: (notices: readonly NestedGitNotice[]) => void): Disposable
   /** The person has read a notice: it goes, in every window. */
   dismissNestedGit(id: string): Promise<void>
+  /**
+   * Windows: the commands of folders that started before the folder's permissions were last renewed and still run, and
+   * those the setting stopped: all of them, each time they change.
+   */
+  onWindowsCommands(listener: (state: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] }) => void): Disposable
+  /** Windows: stop a folder's commands from before its permissions were last renewed. */
+  stopOlderCommands(folder: string): Promise<StopOutcome>
+  /** Windows: the person has read what the setting stopped: it goes, in every window. */
+  dismissWindowsCommands(id: string): Promise<void>
   /** Close this window's connection; the agent keeps running. */
   dispose(): Promise<void>
 }

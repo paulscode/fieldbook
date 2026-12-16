@@ -1,7 +1,7 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
 import { CheckpointRequestError } from '@fieldbook/shared'
-import type { CheckpointAvailability, GoalState, NestedGitNotice, NetworkMode, NetworkQuestion, SiteAnswer, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, GoalState, NestedGitNotice, OlderCommandsNote, StopOutcome, StoppedCommandsNotice, NetworkMode, NetworkQuestion, SiteAnswer, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionMatch, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, GoalAction, GoalKeep, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
@@ -732,6 +732,38 @@ export class FakeBackend implements AgentBackend {
   async dismissNestedGit(id: string): Promise<void> {
     this.nestedGitDismissed.push(id)
     this.setNestedGit(this.nestedGit.filter((notice) => notice.id !== id))
+  }
+
+  readonly #windowsCommandsListeners = new Set<(state: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] }) => void>()
+  windowsCommands: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] } = { older: [], stopped: [] }
+  /** The folders whose older commands Stop was asked for, and those dismissed. */
+  readonly olderStopped: string[] = []
+  readonly windowsCommandsDismissed: string[] = []
+  /** What the next Stop answers. */
+  stopAnswer: StopOutcome | Error = { stopped: [], failed: [] }
+
+  onWindowsCommands(listener: (state: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] }) => void): Disposable {
+    this.#windowsCommandsListeners.add(listener)
+    if (this.windowsCommands.older.length > 0 || this.windowsCommands.stopped.length > 0) listener(this.windowsCommands)
+    return { dispose: () => this.#windowsCommandsListeners.delete(listener) }
+  }
+
+  /** As the agent says them, to every window. */
+  setWindowsCommands(state: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] }): void {
+    this.windowsCommands = state
+    for (const listener of [...this.#windowsCommandsListeners]) listener(state)
+  }
+
+  async stopOlderCommands(folder: string): Promise<StopOutcome> {
+    this.olderStopped.push(folder)
+    if (this.stopAnswer instanceof Error) throw this.stopAnswer
+    this.setWindowsCommands({ ...this.windowsCommands, older: this.windowsCommands.older.filter((note) => note.folder !== folder) })
+    return this.stopAnswer
+  }
+
+  async dismissWindowsCommands(id: string): Promise<void> {
+    this.windowsCommandsDismissed.push(id)
+    this.setWindowsCommands({ ...this.windowsCommands, stopped: this.windowsCommands.stopped.filter((notice) => notice.id !== id) })
   }
 
   /** The agent's proxy asks these now (none answered meanwhile): every window hears it. */

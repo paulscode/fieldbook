@@ -1,6 +1,7 @@
 // What the panel says when something keeps it from working, in the words of PLAN §4.12: what happened, in the
 // person's terms, and the next step as a button.
-import type { CheckFinding, NestedGitNotice } from '@fieldbook/shared'
+import type { CheckFinding, NestedGitNotice, OlderCommandsNote, StoppedCommandsNotice } from '@fieldbook/shared'
+import { windowsOlderCommandsMessage, windowsStoppedCommandsMessage } from '@fieldbook/shared'
 import type { Action, Blocker, PanelNotice } from '../../shared/model.ts'
 import { showControls } from '../../shared/text.ts'
 
@@ -232,6 +233,20 @@ export function nestedGitNotice(notice: NestedGitNotice): PanelNotice {
     }
   }
   return { id: `nested-git:${notice.id}`, tone: 'warning', text, actions: [{ id: 'dismissNestedGit', label: 'Got it', target: notice.id }] }
+}
+
+/**
+ * Windows: commands of this folder that started before its permissions were last renewed still run (a dev server left
+ * by an earlier session, say): quietly said, with Stop, for as long as they run.
+ */
+export function olderCommandsNotice(note: OlderCommandsNote): PanelNotice {
+  const text = showControls(windowsOlderCommandsMessage(note.folder, note.commands))
+  return { id: `older-commands:${note.folder.toLowerCase()}`, tone: 'info', text, actions: [{ id: 'stopOlderCommands', label: note.commands.length === 1 ? 'Stop it' : 'Stop them', target: note.folder }] }
+}
+
+/** Windows: the setting stopped commands of earlier generations as a new session began here: said until read. */
+export function stoppedCommandsNotice(notice: StoppedCommandsNotice): PanelNotice {
+  return { id: `stopped-commands:${notice.id}`, tone: 'info', text: showControls(windowsStoppedCommandsMessage(notice.folder, notice.commands)), actions: [{ id: 'dismissStoppedCommands', label: 'Got it', target: notice.id }] }
 }
 
 /**

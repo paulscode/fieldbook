@@ -167,6 +167,8 @@ const ACTION_IDS = oneOf<ActionId>(
   'pairForSwitch',
   'openServerConsole',
   'dismissNestedGit',
+  'stopOlderCommands',
+  'dismissStoppedCommands',
 )
 const TONES = oneOf('info', 'warning', 'error')
 

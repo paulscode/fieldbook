@@ -522,6 +522,8 @@ const ACTION_SET = {
   pairForSwitch: true,
   openServerConsole: true,
   dismissNestedGit: true,
+  stopOlderCommands: true,
+  dismissStoppedCommands: true,
 } as const satisfies Record<ActionId, true>
 const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
 

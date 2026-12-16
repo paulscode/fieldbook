@@ -33,6 +33,7 @@ export function readSettings(get: (key: string) => unknown): HostSettings {
     workflows: get('workflows') === 'on',
     notify: notify === 'never' || notify === 'always' ? notify : 'whenHidden',
     sessionBudgetTokens: typeof budget === 'number' && Number.isSafeInteger(budget) && budget >= 1000 ? budget : DEFAULT_BUDGET,
+    stopOlderCommandsOnNewSession: get('windows.stopOlderCommandsOnNewSession') === true,
   }
 }
 

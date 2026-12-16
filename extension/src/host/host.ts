@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, noFollowMethod, noFollowMethodFor, presetIdFor, readToken, saveConfig, serverTrustOf, stopAgent, ForgetError, forgetWindowsFolder, accessRecordFile, readAccessRecord } from '@fieldbook/shared'
 import { commandLine, notInstalledComment, sayFirst, terminalShell } from './terminal-text.ts'
 import type { TerminalShell } from './terminal-text.ts'
-import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, ForgetOutcome, NestedGitNotice, NoFollowMethod, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
+import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, ForgetOutcome, NestedGitNotice, NoFollowMethod, OlderCommandsNote, StoppedCommandsNotice, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { chipKey, hasWebTools, isChat, MODES } from '../shared/model.ts'
 import { noIcons, showControls } from '../shared/text.ts'
@@ -104,6 +104,11 @@ export interface HostSettings {
   readonly notify: 'never' | 'whenHidden' | 'always'
   /** Past this many tokens of context, the panel suggests "Continue in a new session". */
   readonly sessionBudgetTokens: number
+  /**
+   * Windows: a new session in a folder stops the agent's commands there from before the folder's permissions were last
+   * renewed (machine-scoped). Written to config.json, where the agent reads it (AgentSettings.setStopOlderCommands).
+   */
+  readonly stopOlderCommandsOnNewSession?: boolean
 }
 
 /** What only VS Code can do, or know. */
@@ -268,6 +273,9 @@ export interface AgentSettings {
   setWebSearch(paths: FieldbookPaths, on: boolean): Promise<void>
   /** config.json's options.commandsNetwork, for what the web search dialog says; `undefined` when it cannot be read. */
   commandsNetwork(paths: FieldbookPaths): Promise<CommandsNetwork | undefined>
+  /** config.json's windows.stopOlderCommandsOnNewSession (Windows), which the setting of the same name writes. */
+  stopOlderCommands?(paths: FieldbookPaths): Promise<boolean>
+  setStopOlderCommands?(paths: FieldbookPaths, on: boolean): Promise<void>
   /**
    * Stop the agent, unless a session runs (here, or in any window), so that the next connection starts it again with
    * what config.json says: `busy` when something runs, `stopped` otherwise.
@@ -285,6 +293,14 @@ export const FILE_AGENT_SETTINGS: AgentSettings = {
     // Off is left out of the file: a configuration without web search reads, and hashes, as one that never had it.
     const { webSearch: _was, ...options } = config.options
     await saveConfig(paths.configJson, { ...config, options: on ? { ...options, webSearch: true } : options })
+  },
+  stopOlderCommands: async (paths) => (await loadConfig(paths.configJson))?.windows?.stopOlderCommandsOnNewSession === true,
+  setStopOlderCommands: async (paths, on) => {
+    const config = await loadConfig(paths.configJson)
+    if (config === undefined) return
+    // Off is left out of the file, as with web search: a configuration without it reads as one that never had it.
+    const { windows: _was, ...rest } = config
+    await saveConfig(paths.configJson, on ? { ...rest, windows: { stopOlderCommandsOnNewSession: true } } : rest)
   },
   restart: async (paths) => {
     try {
@@ -411,6 +427,8 @@ export class FieldbookHost {
   #siteQuestions: readonly NetworkQuestion[] = []
   /** The agent's notices of a `.git` its commands planted in a session's folder, every folder's (nested-git-guard.ts). */
   #nestedGit: readonly NestedGitNotice[] = []
+  /** Windows: commands of earlier generations of folders' permissions, and those the setting stopped (the agent's). */
+  #windowsCommands: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] } = { older: [], stopped: [] }
   /** Sites whose "Allow for this session" dialog is open: one dialog per question, however often the page asks. */
   readonly #siteConfirming = new Set<string>()
   /** "Sites this session": what the open session's commands were allowed or denied, to forget an answer. */
@@ -599,6 +617,7 @@ export class FieldbookHost {
    */
   environmentChanged(): void {
     void this.#leaveFullAccessEverywhere()
+    void this.#syncStopOlderCommands()
     const folder = this.#env.folder()
     const usedFolder = this.#controller === undefined ? undefined : this.#sessionFolder
     if (usedFolder !== undefined && (folder.kind !== 'ok' || folder.path !== usedFolder)) {
@@ -1058,6 +1077,13 @@ export class FieldbookHost {
     const folder = this.#env.folder()
     if (folder.kind !== 'ok') return false
     return [folder.path, this.#folderReal].some((here) => here !== undefined && (folderHolds(here, gitFolder) || folderHolds(gitFolder, here)))
+  }
+
+  /** A folder the agent named (by its real path, as Windows names it) is this window's folder, or holds it, or is in it. */
+  #folderHere(path: string): boolean {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return false
+    return [folder.path, this.#folderReal].some((here) => here !== undefined && (folderHolds(here, path) || folderHolds(path, here)))
   }
 
   /** A session's folder is this window's folder, or inside it (dsh names sessions' folders by their real paths). */
@@ -1969,6 +1995,23 @@ export class FieldbookHost {
     return this.#setup.agentSettings ?? FILE_AGENT_SETTINGS
   }
 
+  /**
+   * Windows: the setting fieldbook.windows.stopOlderCommandsOnNewSession written to config.json where it says otherwise
+   * (the agent reads it there as each session starts). Nothing elsewhere: it has no effect on Linux or macOS.
+   */
+  async #syncStopOlderCommands(): Promise<void> {
+    const paths = this.#paths
+    const settings = this.#agentSettings()
+    if ((this.#env.platform ?? process.platform) !== 'win32' || paths === undefined || settings.setStopOlderCommands === undefined) return
+    const wanted = this.#env.settings().stopOlderCommandsOnNewSession === true
+    try {
+      if ((await settings.stopOlderCommands?.(paths)) === wanted) return
+      await settings.setStopOlderCommands(paths, wanted)
+    } catch (error) {
+      this.#env.log.warn(`Could not write the setting fieldbook.windows.stopOlderCommandsOnNewSession to Fieldbook's configuration: ${message(error)}`)
+    }
+  }
+
   /** config.json's options.webSearch, read again. */
   async #readAgentWeb(): Promise<void> {
     const paths = this.#paths
@@ -2298,6 +2341,23 @@ export class FieldbookHost {
         return
       case 'openServerConsole':
         await this.openConsole()
+        return
+      case 'stopOlderCommands':
+        if (target === undefined) return
+        try {
+          const outcome = await this.#backend?.stopOlderCommands(target)
+          if (outcome !== undefined && outcome.failed.length > 0) this.#notices.set('failed:stopOlderCommands', words.failedAction('stopOlderCommands', `Fieldbook could not stop every command: ${outcome.failed.join('; ')}`))
+          else this.#notices.delete('failed:stopOlderCommands')
+        } catch (error) {
+          this.#notices.set('failed:stopOlderCommands', words.failedAction('stopOlderCommands', `Fieldbook could not stop the commands: ${message(error)}`))
+        }
+        this.#refresh()
+        return
+      case 'dismissStoppedCommands':
+        if (target === undefined) return
+        this.#windowsCommands = { ...this.#windowsCommands, stopped: this.#windowsCommands.stopped.filter((notice) => notice.id !== target) }
+        this.#refresh()
+        await this.#backend?.dismissWindowsCommands(target).catch((error: unknown) => this.#env.log.warn(`Could not dismiss the notice in the agent: ${message(error)}`))
         return
       case 'dismissNestedGit':
         if (target === undefined) return
@@ -2861,6 +2921,10 @@ export class FieldbookHost {
         this.#nestedGit = notices
         this.#refresh()
       }),
+      backend.onWindowsCommands((state) => {
+        this.#windowsCommands = state
+        this.#refresh()
+      }),
       backend.onOtherRequest((request) => {
         this.#otherRequests.set(request.eventId, request)
         this.#env.log.warn(`dsh asks for something this version of Fieldbook cannot show (${request.event}); another client may answer it.`)
@@ -2882,6 +2946,7 @@ export class FieldbookHost {
     if (state.kind === 'ready') {
       this.#restartPending = false
       void this.#readAgentWeb()
+      void this.#syncStopOlderCommands()
     }
     if (state.kind === 'failed') this.#blocker = state.code === 'stopped' ? words.agentStopped(state.message) : words.agentFailed(state.message, state.findings)
     else if (this.#blocker?.kind === 'agent-failed' || this.#blocker?.kind === 'agent-stopped') this.#blocker = undefined
@@ -3782,6 +3847,10 @@ export class FieldbookHost {
     }
     notices.push(...siteNotices(this.#siteQuestions, (cwd) => this.#siteHere(cwd)))
     for (const notice of this.#nestedGit) if (this.#nestedGitHere(notice)) notices.unshift(words.nestedGitNotice(notice))
+    // Windows: commands of this folder from before its permissions were renewed (a quiet note, with Stop), and those the
+    // setting stopped.
+    for (const note of this.#windowsCommands.older) if (this.#folderHere(note.folder)) notices.push(words.olderCommandsNotice(note))
+    for (const notice of this.#windowsCommands.stopped) if (this.#folderHere(notice.folder)) notices.push(words.stoppedCommandsNotice(notice))
     const statusError = this.#monitor?.statusError
     const conversation = this.#controller?.projection.conversation
     // Only when the open session's own last turn was cut off: a restart of the agent alone cuts nothing off.

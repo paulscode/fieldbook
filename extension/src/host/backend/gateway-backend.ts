@@ -37,9 +37,12 @@ import {
   networkSites,
   watchNetworkQuestions,
   dismissNestedGitNotice,
+  dismissWindowsCommandsNotice,
+  stopOlderWindowsCommands,
   watchNestedGitNotices,
+  watchWindowsCommandNotes,
 } from '@fieldbook/shared'
-import type { CheckpointAvailability, GoalState, NestedGitNotice, NetworkMode, NetworkQuestion, SiteAnswer, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, GoalState, NestedGitNotice, OlderCommandsNote, StopOutcome, StoppedCommandsNotice, NetworkMode, NetworkQuestion, SiteAnswer, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionEvent, SessionMatch, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import { FolderRefusedError } from './AgentBackend.ts'
@@ -126,6 +129,9 @@ export class GatewayBackend implements AgentBackend {
   /** Who follows the notices of a `.git` moved aside, and the last ones, for a listener that comes later. */
   readonly #nestedGitListeners = new Set<(notices: readonly NestedGitNotice[]) => void>()
   #nestedGit: readonly NestedGitNotice[] = []
+  readonly #windowsCommandsListeners = new Set<(state: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] }) => void>()
+  #windowsCommands: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] } = { older: [], stopped: [] }
+  #stopWindowsCommands: (() => void) | undefined
   #stopNestedGit: (() => void) | undefined
 
   constructor(options: GatewayBackendOptions) {
@@ -499,6 +505,36 @@ export class GatewayBackend implements AgentBackend {
     await dismissNestedGitNotice(this.#options.paths, id)
   }
 
+  onWindowsCommands(listener: (state: { readonly older: readonly OlderCommandsNote[]; readonly stopped: readonly StoppedCommandsNotice[] }) => void): Disposable {
+    this.#windowsCommandsListeners.add(listener)
+    // Followed from the first listener on (an agent with no Windows sandbox has none to say), as the `.git` notices.
+    this.#stopWindowsCommands ??= watchWindowsCommandNotes(this.#options.paths, {
+      onChange: (state) => {
+        this.#windowsCommands = state
+        for (const each of [...this.#windowsCommandsListeners]) each(state)
+      },
+    })
+    if (this.#windowsCommands.older.length > 0 || this.#windowsCommands.stopped.length > 0) listener(this.#windowsCommands)
+    return {
+      dispose: () => {
+        this.#windowsCommandsListeners.delete(listener)
+        if (this.#windowsCommandsListeners.size === 0) {
+          this.#stopWindowsCommands?.()
+          this.#stopWindowsCommands = undefined
+          this.#windowsCommands = { older: [], stopped: [] }
+        }
+      },
+    }
+  }
+
+  stopOlderCommands(folder: string): Promise<StopOutcome> {
+    return stopOlderWindowsCommands(this.#options.paths, folder)
+  }
+
+  async dismissWindowsCommands(id: string): Promise<void> {
+    await dismissWindowsCommandsNotice(this.#options.paths, id)
+  }
+
   #stopWatchingNestedGit(): void {
     this.#stopNestedGit?.()
     this.#stopNestedGit = undefined
@@ -516,6 +552,9 @@ export class GatewayBackend implements AgentBackend {
     this.#stopWatchingSites()
     this.#nestedGitListeners.clear()
     this.#stopWatchingNestedGit()
+    this.#windowsCommandsListeners.clear()
+    this.#stopWindowsCommands?.()
+    this.#stopWindowsCommands = undefined
     for (const follower of this.#followers) follower.close()
     this.#followers.clear()
     await this.#connection.dispose()

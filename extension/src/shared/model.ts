@@ -190,6 +190,10 @@ export type ActionId =
   | 'openServerConsole'
   /** The person has read the notice of a `.git` moved aside (its `target`): it goes, in every window. */
   | 'dismissNestedGit'
+  /** Windows: stop the commands of the folder (its `target`) from before its permissions were last renewed. */
+  | 'stopOlderCommands'
+  /** Windows: the person has read what the setting stopped (the notice's `target`): it goes, in every window. */
+  | 'dismissStoppedCommands'
 
 // --- The conversation ---
 

@@ -18,7 +18,13 @@ describe("the extension's settings", () => {
       workflows: false,
       notify: 'whenHidden',
       sessionBudgetTokens: 60_000,
+      stopOlderCommandsOnNewSession: false,
     })
+  })
+
+  it("reads Windows' stop of older commands at a new session, on only when it is true", () => {
+    expect(readSettings((key) => ({ 'windows.stopOlderCommandsOnNewSession': true })[key])).toMatchObject({ stopOlderCommandsOnNewSession: true })
+    expect(readSettings((key) => ({ 'windows.stopOlderCommandsOnNewSession': 'yes' })[key])).toMatchObject({ stopOlderCommandsOnNewSession: false })
   })
 
   it('reads goals, subagents, workflows, notifications and the budget', () => {

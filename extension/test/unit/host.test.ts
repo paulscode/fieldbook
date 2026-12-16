@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { fieldbookPaths, parseHealth, parseStatus } from '@fieldbook/shared'
-import type { NestedGitNotice, NetworkQuestion, SiteAnswer, TurnCheckpoint } from '@fieldbook/shared'
+import type { NestedGitNotice, OlderCommandsNote, NetworkQuestion, SiteAnswer, TurnCheckpoint } from '@fieldbook/shared'
 import { parseHostMessage } from '../../src/shared/bridge.ts'
 import type { ApprovalItem, ContextChip, PanelState } from '../../src/shared/model.ts'
 import { parseRules as parseRulesForTest } from '../../src/host/approvals/rules.ts'
@@ -2810,5 +2810,75 @@ describe("a .git the agent's commands planted in a session's folder, through the
     expect(backend.nestedGitDismissed).toEqual(['n1'])
     expect(h.state.notices.some((each) => each.id === 'nested-git:n1')).toBe(false)
     await h.dispose()
+  })
+})
+
+describe("Windows: the agent's commands from before a folder's permissions were renewed, through the host", () => {
+  const older = (folder = '/home/you/project'): OlderCommandsNote => ({ folder, commands: [{ id: 'run-1', command: 'npm run dev', session: 's-old', pid: 42 }] })
+
+  it('notes them quietly in windows of that folder (inside it or around it), with Stop, and not in others', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    backend.setWindowsCommands({ older: [older(), older('/home/you/other')], stopped: [] })
+    const shown = h.state.notices.filter((each) => each.id.startsWith('older-commands:'))
+    expect(shown).toHaveLength(1)
+    expect(shown[0]?.tone).toBe('info')
+    expect(shown[0]?.text).toBe("A command the agent started in /home/you/project before Fieldbook last renewed that folder's permissions is still running (`npm run dev`). Until it ends, it can still write files and folders you moved out of the folder after it started; commands started since cannot.")
+    expect(shown[0]?.actions).toEqual([{ id: 'stopOlderCommands', label: 'Stop it', target: '/home/you/project' }])
+    expect(parseHostMessage(JSON.parse(JSON.stringify({ type: 'state', seq: 1, state: h.state })))).toBeDefined()
+    // Stop: asked of the agent for that folder; the note goes once they have ended.
+    await h.handle({ type: 'action', action: 'stopOlderCommands', target: '/home/you/project' })
+    expect(backend.olderStopped).toEqual(['/home/you/project'])
+    expect(h.state.notices.some((each) => each.id.startsWith('older-commands:'))).toBe(false)
+    // One that could not be stopped: said.
+    backend.stopAnswer = { stopped: [], failed: ['npm run dev: it could not be ended'] }
+    backend.setWindowsCommands({ older: [older()], stopped: [] })
+    await h.handle({ type: 'action', action: 'stopOlderCommands', target: '/home/you/project' })
+    expect(h.state.notices.find((each) => each.id === 'failed:stopOlderCommands')?.text).toBe('Fieldbook could not stop every command: npm run dev: it could not be ended')
+    await h.dispose()
+  })
+
+  it('says what the setting stopped as a new session began, until the person has read it (in every window)', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    backend.setWindowsCommands({ older: [], stopped: [{ id: 'x1', folder: '/home/you/project', at: '2026-12-16T00:00:00.000Z', commands: [{ id: 'run-1', command: 'npm run dev' }] }] })
+    const shown = h.state.notices.find((each) => each.id === 'stopped-commands:x1')
+    expect(shown?.tone).toBe('info')
+    expect(shown?.text).toMatch(/^Stopped 1 background command from an earlier session in \/home\/you\/project \(`npm run dev`\): it could still write files you moved out of the folder\./)
+    await h.handle({ type: 'action', action: 'dismissStoppedCommands', target: 'x1' })
+    expect(backend.windowsCommandsDismissed).toEqual(['x1'])
+    expect(h.state.notices.some((each) => each.id === 'stopped-commands:x1')).toBe(false)
+    await h.dispose()
+  })
+
+  it("writes the setting to the agent's configuration on Windows only, where it says otherwise", async () => {
+    const writes: boolean[] = []
+    let kept = false
+    const settings: AgentSettings = {
+      webSearch: async () => false,
+      commandsNetwork: async () => 'ask',
+      setWebSearch: async () => undefined,
+      restart: async () => 'stopped',
+      stopOlderCommands: async () => kept,
+      setStopOlderCommands: async (_paths, on) => {
+        kept = on
+        writes.push(on)
+      },
+    }
+    const made = environment(undefined, { stopOlderCommandsOnNewSession: true })
+    const windows = host({ env: { ...made, env: { ...made.env, platform: 'win32' } }, agentSettings: settings })
+    await windows.host.start()
+    windows.host.environmentChanged()
+    await until(() => writes.length > 0, 'the setting written')
+    windows.host.environmentChanged()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(writes).toEqual([true])
+    await windows.host.dispose()
+    const linux = host({ env: { ...made, env: { ...made.env, platform: 'linux' } }, agentSettings: { ...settings, stopOlderCommands: async () => false } })
+    await linux.host.start()
+    linux.host.environmentChanged()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(writes).toEqual([true])
+    await linux.host.dispose()
   })
 })
