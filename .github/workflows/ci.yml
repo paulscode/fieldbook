@@ -701,11 +701,14 @@ jobs:
 
   windows:
     # With the light jobs; a push needs it. See the comment at the top. Its end-to-end part (steps 1 to 6 of
-    # test/windows/run.ps1) runs where the changes job says (e2e), and its step says it ran (outputs.e2e) and which
-    # part (outputs.part), which the gate checks; step 7, the install alone, runs at the same time in
-    # windows-install-only. A release's run (release.yml's call, inputs.required) runs every step here instead (-Part
-    # all), so that a release always installs again on the computer a full uninstall has just left, and
-    # windows-install-only does not run.
+    # test/windows/run.ps1) runs where the changes job says (e2e), on two runners at the same time, each with a setup
+    # of its own (matrix.part): live (the commands through the sandbox, the escapes, files moved out of a project,
+    # setup again, uninstall) and renewal (a folder's generations over time, the idle renewal, an endless command,
+    # the setting, a command past its time limit, the supervisor ended hard, uninstall). Each leg's step says it ran
+    # (outputs.e2e, and outputs.live or outputs.renewal), which the gate checks; step 7, the install alone, runs at
+    # the same time in windows-install-only. A release's run (release.yml's call, inputs.required) runs every step on
+    # one runner instead (-Part all), so that a release always installs again on the computer a full uninstall has
+    # just left, and windows-install-only does not run. The unit and native tests run in the live leg (and all).
 
     needs: changes
     if: >-
@@ -714,12 +717,19 @@ jobs:
       (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
        github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: windows-latest
-    # Measured (runs 47741404085 to 47745146059): one install from nothing, mostly npm on C:, took 1141 to 1340 s and
-    # the uninstall 287 to 406 s, the job 26 to 32 minutes; a release's two installs (-Part all), 43 to 65 minutes.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(inputs.required && '["all"]' || '["live", "renewal"]') }}
+    # Measured (run 49854766226, before the split): the install from nothing 1067 s (npm writing on C: 951 s), the
+    # uninstall 147 s, the job 37.5 minutes, 10 of them the real idle renewal (now 20 s: FIELDBOOK_WINDOWS_SHORTER_TIMERS).
     timeout-minutes: ${{ inputs.required && 100 || 55 }}
     outputs:
       e2e: ${{ steps.e2e.outputs.ran }}
       part: ${{ steps.e2e.outputs.part }}
+      # Each leg sets only its own (the outputs of a matrix's legs are merged; one set by two, the last wins).
+      live: ${{ steps.e2e.outputs.live }}
+      renewal: ${{ steps.e2e.outputs.renewal }}
     env:
       FIELDBOOK_REQUIRE_KOFFI: "1"
     steps:
@@ -741,6 +751,7 @@ jobs:
       # unpacks the archives: the runner's archive from pinned-node, the other downloaded from nodejs.org, each checked
       # against its pinned SHA-256 first.
       - name: The lists of Node's files for Windows, against pin/pin.json
+        if: matrix.part != 'renewal'
         shell: bash
         run: node scripts/pin-node-files.mjs --check "$RUNNER_TEMP/node"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -752,11 +763,13 @@ jobs:
         shell: bash
         run: npm ci --ignore-scripts
       - name: Type check
+        if: matrix.part != 'renewal'
         shell: bash
         run: npm run typecheck
       # The tests of what is Windows' own: paths, the control pipe (on a real pipe here), the session folder rule, who may
       # reach a file, git's trust, the runner and its options, the projects' permissions, setup's scripts and steps.
       - name: The unit tests that matter on Windows
+        if: matrix.part != 'renewal'
         shell: bash
         run: |
           npx vitest run shared/test/windows-core.test.ts shared/test/windows-acl.test.ts shared/test/windows-project-access.test.ts \
@@ -765,14 +778,14 @@ jobs:
       # koffi at the pinned dsh's version, checked against pin/package-lock.json), and the swap race: nothing written,
       # removed or read outside (test/windows/held/held.mjs, W4's port of Linux's race tests).
       # These run whatever the tests before them found: each says something of its own.
-      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.part != 'renewal' }}
         name: Undo and attaching through Windows' handle-relative calls, and the swap race
         shell: bash
         run: |
           node test/windows/held/held.mjs "$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi")"
       # The watch for a planted repository as it works here (W5c): moved aside through those calls, one watch of the
       # whole tree; and processes told apart (start time, command line, this boot) through Windows' own calls.
-      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.part != 'renewal' }}
         name: The watch for a planted repository, and processes told apart, through Windows' calls
         shell: bash
         run: |
@@ -786,11 +799,11 @@ jobs:
       # The stand-in for Outcrop runs in the same step: Windows ends what a step started when the step ends.
       - id: e2e
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.changes.outputs.e2e == 'true' }}
-        name: "Setup end to end on this Windows: setup, doctor, the sandbox through the installed agent, setup again, uninstall (and on a release, install-only then uninstall)"
-        timeout-minutes: ${{ inputs.required && 80 || 60 }}
+        name: "Setup end to end on this Windows (its part): setup, doctor, the sandbox through the installed agent, then this part's checks, uninstall (and on a release, every part, then install-only and uninstall)"
+        timeout-minutes: ${{ inputs.required && 80 || 45 }}
         shell: pwsh
         env:
-          PART: ${{ inputs.required && 'all' || 'setup' }}
+          PART: ${{ matrix.part }}
         run: |
           $token = Join-Path $env:RUNNER_TEMP 'outcrop-token'
           $fakeArgs = @{
@@ -805,7 +818,7 @@ jobs:
             ./test/windows/run.ps1 -Part $env:PART -Setup dist/setup-windows -Server http://127.0.0.1:18088 -Token $token -Dir (Join-Path $env:RUNNER_TEMP 'windows-setup')
             $code = $LASTEXITCODE
           } finally { Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue }
-          if ($code -eq 0) { 'ran=true', "part=$env:PART" | Add-Content -LiteralPath $env:GITHUB_OUTPUT }
+          if ($code -eq 0) { 'ran=true', "part=$env:PART", "$env:PART=true" | Add-Content -LiteralPath $env:GITHUB_OUTPUT }
           exit $code
       - if: always() && needs.changes.outputs.e2e == 'true'
         name: The job's summary, from the end-to-end run
@@ -816,7 +829,7 @@ jobs:
       - if: always() && needs.changes.outputs.e2e == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-setup
+          name: windows-setup-${{ matrix.part }}
           path: ${{ runner.temp }}/windows-setup/logs
           if-no-files-found: ignore
           retention-days: 10
@@ -886,6 +899,49 @@ jobs:
             if (Test-Path $file) { "=== $file"; Get-Content $file -Tail 150 }
           }
 
+  # TEMPORARY (windows-ci-speed): where the time of npm writing on C: goes. Not in the gate; removed before merge.
+  windows-disk-probe:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        how: [as-is, no-8dot3, no-8dot3-no-lastaccess, c-root]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pinned-node
+      - uses: ./.github/actions/windows-runner
+      - name: "The disks, and npm ci of pin/ on C: (${{ matrix.how }})"
+        shell: pwsh
+        env:
+          HOW: ${{ matrix.how }}
+        run: |
+          Get-Volume | Format-Table -AutoSize | Out-String -Width 200
+          Get-PhysicalDisk | Format-Table -AutoSize | Out-String -Width 200
+          fsutil 8dot3name query C:
+          fsutil 8dot3name query D:
+          fsutil behavior query disablelastaccess
+          if ($env:HOW -like 'no-8dot3*') { fsutil 8dot3name set C: 1; fsutil 8dot3name query C: }
+          if ($env:HOW -eq 'no-8dot3-no-lastaccess') { fsutil behavior set disablelastaccess 1; fsutil behavior query disablelastaccess }
+          $base = if ($env:HOW -eq 'c-root') { 'C:\fbprobe' } else { Join-Path $env:LOCALAPPDATA 'fbprobe' }
+          $target = Join-Path $base 'dsh'
+          New-Item -ItemType Directory -Force -Path $target | Out-Null
+          Copy-Item pin/package.json, pin/package-lock.json $target
+          $npm = Join-Path (Split-Path (Get-Command node).Source) 'node_modules\npm\bin\npm-cli.js'
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          Push-Location $target
+          & node $npm ci --ignore-scripts --no-audit --no-fund --prefer-offline --cache (Join-Path $base 'cache') --loglevel warn
+          Pop-Location
+          $install = [int]$watch.Elapsed.TotalSeconds
+          $files = @(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count
+          $watch.Restart()
+          & node -e "require('node:fs').rmSync(process.argv[1], { recursive: true, force: true })" $target
+          $remove = [int]$watch.Elapsed.TotalSeconds
+          "PROBE $env:HOW in ${base}: npm ci $install s ($files files), removed in $remove s" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+
   vscode-windows:
     # The extension's suites in VS Code on Windows (W5b): with the light jobs, as windows, and needed by a push, by
     # the release, and by Run workflow with windows and vscode both ticked. Besides the suites as on Linux (their Windows forms where they differ: PowerShell in the terminal, setup.ps1), koffi is loaded
@@ -934,7 +990,7 @@ jobs:
     # again by main's push, which needs them all. A pull request needs none by name, since which of its jobs run depends on its label and fork; where none of its
     # jobs ran (a label other than heavy-ci, a branch of this repository), the gate does not run either.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}
-    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, changes, macos, windows, windows-install-only, vscode-windows]
+    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, changes, macos, windows, windows-install-only, vscode-windows, windows-disk-probe]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1010,6 +1066,15 @@ jobs:
                 failed=1
               fi
             done
+            # Elsewhere windows runs on two runners (matrix.part): each must say it ran its part.
+            if [ -z "${REQUIRED:-}" ] && [[ " $required " == *" windows "* ]]; then
+              for part in live renewal; do
+                if [ "$(jq -r --arg p "$part" '.windows.outputs[$p] // ""' <<< "$RESULTS")" != true ]; then
+                  echo "windows' end-to-end part $part is needed, and it did not say it ran."
+                  failed=1
+                fi
+              done
+            fi
             if [ -n "${REQUIRED:-}" ] && [[ " $required " == *" windows "* ]] && [ "$(jq -r '.windows.outputs.part // ""' <<< "$RESULTS")" != all ]; then
               echo "a release needs every step of Windows' end-to-end test on one runner (-Part all), and windows did not say it ran them."
               failed=1

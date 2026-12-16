@@ -181,10 +181,16 @@ describe("the macOS job", () => {
       expect(e2eStep(job)?.if, job).toContain("needs.changes.outputs.e2e == 'true'")
     }
     expect(e2eStep('windows')?.run).toContain('./test/windows/run.ps1 -Part $env:PART ')
-    // Every step on one runner in a release's run (inputs.required), steps 1 to 6 elsewhere; said in its outputs.
-    expect(e2eStep('windows')?.env).toEqual({ PART: "${{ inputs.required && 'all' || 'setup' }}" })
-    expect(e2eStep('windows')?.run).toContain(`if ($code -eq 0) { 'ran=true', "part=$env:PART" | Add-Content -LiteralPath $env:GITHUB_OUTPUT }`)
-    expect((ci.jobs['windows'] as Job & { outputs?: Record<string, string> }).outputs?.['part']).toBe('${{ steps.e2e.outputs.part }}')
+    // Every step on one runner in a release's run (inputs.required), steps 1 to 6 elsewhere, on two runners (live and
+    // renewal, each with its own setup); each leg says it ran, by its part's own name (the legs' outputs are merged).
+    const windowsJob = ci.jobs['windows'] as Job & { outputs?: Record<string, string>; strategy?: { 'fail-fast'?: boolean; matrix?: Record<string, string> } }
+    expect(windowsJob.strategy?.matrix?.['part']).toBe(`\${{ fromJSON(inputs.required && '["all"]' || '["live", "renewal"]') }}`)
+    expect(windowsJob.strategy?.['fail-fast']).toBe(false)
+    expect(e2eStep('windows')?.env).toEqual({ PART: '${{ matrix.part }}' })
+    expect(e2eStep('windows')?.run).toContain(`if ($code -eq 0) { 'ran=true', "part=$env:PART", "$env:PART=true" | Add-Content -LiteralPath $env:GITHUB_OUTPUT }`)
+    expect(windowsJob.outputs?.['part']).toBe('${{ steps.e2e.outputs.part }}')
+    expect(windowsJob.outputs?.['live']).toBe('${{ steps.e2e.outputs.live }}')
+    expect(windowsJob.outputs?.['renewal']).toBe('${{ steps.e2e.outputs.renewal }}')
     expect(e2eStep('macos')?.run).toMatch(/test\/macos\/run\.sh [^]*\n\s*echo "ran=true" >> "\$GITHUB_OUTPUT"/)
     const installOnly = ci.jobs['windows-install-only']
     expect(installOnly?.['runs-on']).toBe('windows-latest')
@@ -281,6 +287,8 @@ describe('the release workflow', () => {
         env: { PATH: process.env['PATH'] ?? '', RESULTS: JSON.stringify(Object.fromEntries(Object.entries(results).map(([job, result]) => [job, typeof result === 'string' ? { result, outputs: {} } : result]))), ...environment },
       }).status
     const ran = { result: 'success', outputs: { e2e: 'true' } }
+    // windows' two legs (live and renewal), each saying it ran.
+    const windowsRan = { result: 'success', outputs: { e2e: 'true', part: 'renewal', live: 'true', renewal: 'true' } }
     const changes = (e2e: string): Result => ({ result: 'success', outputs: { e2e } })
     const base = { checks: 'success', panel: 'success', 'vscode-windows': 'success' }
     // A branch's push that changed nothing setup or the sandbox runs: the end-to-end steps skipped, install-only too.
@@ -290,8 +298,12 @@ describe('the release workflow', () => {
     expect(gate({ ...skipped, changes: 'skipped' }, { EVENT: 'push' })).toBe(1)
     expect(gate({ ...skipped, changes: 'failure', windows: 'skipped', macos: 'skipped' }, { EVENT: 'push' })).toBe(1)
     // A branch that changed setup/ (or a push to main: changes says true there whatever changed): all three needed.
-    const needed = { ...base, changes: changes('true'), macos: ran, windows: ran, 'windows-install-only': 'success' }
+    const needed = { ...base, changes: changes('true'), macos: ran, windows: windowsRan, 'windows-install-only': 'success' }
     expect(gate(needed, { EVENT: 'push' })).toBe(0)
+    // Each of windows' legs must say it ran its part.
+    expect(gate({ ...needed, windows: ran }, { EVENT: 'push' })).toBe(1)
+    expect(gate({ ...needed, windows: { result: 'success', outputs: { e2e: 'true', part: 'live', live: 'true' } } }, { EVENT: 'push' })).toBe(1)
+    expect(gate({ ...needed, windows: { result: 'success', outputs: { e2e: 'true', part: 'renewal', renewal: 'true' } } }, { EVENT: 'push' })).toBe(1)
     expect(gate({ ...needed, 'windows-install-only': 'skipped' }, { EVENT: 'push' })).toBe(1)
     expect(gate({ ...needed, windows: 'success' }, { EVENT: 'push' })).toBe(1)
     expect(gate({ ...needed, macos: 'success' }, { EVENT: 'push' })).toBe(1)
@@ -307,7 +319,7 @@ describe('the release workflow', () => {
     expect(gate({ ...releaseRun, windows: { result: 'success', outputs: { e2e: 'true', part: 'setup' } } }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(1)
     expect(gate({ ...releaseRun, changes: changes('false'), macos: 'success' }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(1)
     // Run workflow with windows ticked: always needed.
-    const dispatch = { checks: 'success', panel: 'success', changes: changes('true'), windows: ran, 'windows-install-only': 'success' }
+    const dispatch = { checks: 'success', panel: 'success', changes: changes('true'), windows: windowsRan, 'windows-install-only': 'success' }
     expect(gate(dispatch, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true' })).toBe(0)
     expect(gate({ ...dispatch, 'windows-install-only': 'skipped' }, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true' })).toBe(1)
     expect(gate({ ...dispatch, windows: 'success' }, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true' })).toBe(1)

@@ -78,6 +78,11 @@ const { paths, env } = pathsFor(process.env, '')
 const events = []
 // Setup's words, as a terminal shows them (each run's, from its start).
 const words = []
+// Every line setup said and every event, with when it came (seconds since this began): said at the end, so that the
+// log shows how long each part of setup took (CI's runner is slow where npm writes on C:).
+const began = Date.now()
+const timeline = []
+const at = () => ((Date.now() - began) / 1000).toFixed(1)
 const spawnOne = spawnSetup(join(setup, 'setup.sh'))
 const firstRun = new FirstRun(
   {
@@ -90,8 +95,12 @@ const firstRun = new FirstRun(
         if (stream === 'err') {
           process.stdout.write(`${line}\n`)
           words.push(line)
+          if (!/^\s*still installing \(/.test(line)) timeline.push(`${at()} s  ${line}`)
         }
-        else if (line.startsWith('{')) events.push(line)
+        else if (line.startsWith('{')) {
+          events.push(line)
+          timeline.push(`${at()} s  event ${line.slice(0, 160)}`)
+        }
       })
       return child
     },
@@ -113,6 +122,7 @@ const systemRoot = process.env['SystemRoot'] ?? 'C:\\Windows'
 const recordBefore = spawnSync(join(systemRoot, 'System32', 'reg.exe'), ['query', 'HKLM\\SOFTWARE\\Fieldbook\\Sandbox'], { windowsHide: true }).status === 0
 
 // 1. Install.
+timeline.push(`${at()} s  -- Install`)
 let started = Date.now()
 await firstRun.install()
 let view = firstRun.view()
@@ -132,6 +142,7 @@ if (administrator !== -1) check(stepTwo !== -1 && administrator < stepTwo, `Inst
 // is set up already, so no prompt), without npm.
 events.length = 0
 words.length = 0
+timeline.push(`${at()} s  -- the install again`)
 started = Date.now()
 await firstRun.install()
 view = firstRun.view()
@@ -141,6 +152,7 @@ check(words.some((line) => /DeepSeek Harness \S+ is installed, and whole, in /.t
 check(again < 120, `The install again: done within two minutes (${again} s)`)
 
 // 2. Connect, with a pasted token (the stand-in cannot pair).
+timeline.push(`${at()} s  -- Connect`)
 events.length = 0
 started = Date.now()
 await firstRun.connect(server, 'per-site', false)
@@ -157,6 +169,7 @@ check(!readFileSync(join(paths.configDir, 'config.json'), 'utf8').includes(token
 // 3. The agent, as a window starts it: in a stand-in host whose output is a pipe read here. The agent setup's check
 // started is stopped first, so that the host starts one.
 console.error(`  the agent setup started: ${await stopAgent(paths, { force: true })}`)
+timeline.push(`${at()} s  -- the window's agent`)
 const host = spawn(process.execPath, ['--no-warnings', import.meta.filename, '--host'], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
 let said = ''
 host.stdout.on('data', (chunk) => (said += chunk))
@@ -178,5 +191,7 @@ check(report.launcher === true && /node\.exe$/i.test(report.command ?? '') && re
 check(report.before === true && report.after === true, `the host's own handles kept their inherit flag (${String(report.before)} → ${String(report.after)})`)
 check(report.started === true, 'the host started the agent (it was not running)')
 
+timeline.push(`${at()} s  the window's agent started (the first run's end)`)
+console.error(`what setup said, with the seconds since the first run began:\n${timeline.map((line) => `  ${line}`).join('\n')}`)
 console.error(failures === 0 ? 'first run: PASSED' : `first run: ${failures} FAILED`)
 process.exit(failures === 0 ? 0 : 1)

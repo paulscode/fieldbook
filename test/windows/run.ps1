@@ -29,17 +29,32 @@
 #      doctor says Fieldbook is not connected, and fieldbook uninstall --yes takes everything away, as in 6.
 # Each step's output and time go to the log folder; the last line says how it went.
 #
-# -Part setup runs steps 1 to 6, and -Part install-only steps 1 and 7 (CI runs the two on runners of their own, at the
-# same time: each installs DeepSeek Harness from nothing, mostly npm); -Part all, the default, runs every step.
+# The parts (-Part), each from step 1 and a setup of its own, so that CI runs them on runners of their own at the same
+# time (each installs DeepSeek Harness from nothing, mostly npm writing on C:, 15 minutes there):
+#   live          1b, 2, 3, 3b, 4, W6, T1 to T3 (moved-out files, nested projects), 4b, 5 (setup again), 6 (uninstall);
+#   renewal       2, 3, 4e (a command outliving its session, the idle renewal, an endless command, the setting
+#                 stopOlderCommandsOnNewSession on and off, a tool call past its time limit), 4c, 6 (uninstall);
+#   install-only  7 alone;
+#   setup         live's and renewal's steps after one setup (1 to 6);
+#   all           (the default, and a release's run) every step after one setup, 7 last, after the uninstall.
+# Every uninstall checks what its part made is put back as it was.
 #
-#   pwsh -File test/windows/run.ps1 -Setup FOLDER -Server URL -Token FILE -Dir DIR [-Part all|setup]
+# What the live checks wait for in real time is shortened unless -RealTimers: the supervisor's idle renewal of a folder
+# (ten minutes; 20 s here) and its look at held generations (30 s; 3 s here), through FIELDBOOK_WINDOWS_SHORTER_TIMERS,
+# which can only make them shorter (shared/src/windows/project-access.ts), set for the supervisors started at those
+# checks; the same code runs, sooner. -RealTimers waits the product's own ten minutes, as a person's computer would.
+#
+# It may be run again in the same folder: what an earlier run made there is removed first, links as links.
+#
+#   pwsh -File test/windows/run.ps1 -Setup FOLDER -Server URL -Token FILE -Dir DIR [-Part all|setup|live|renewal] [-RealTimers]
 #   pwsh -File test/windows/run.ps1 -Setup FOLDER -Dir DIR -Part install-only
 param(
   [Parameter(Mandatory = $true)] [string]$Setup,
   [string]$Server,
   [string]$Token,
   [Parameter(Mandatory = $true)] [string]$Dir,
-  [ValidateSet('all', 'setup', 'install-only')] [string]$Part = 'all'
+  [ValidateSet('all', 'setup', 'live', 'renewal', 'install-only')] [string]$Part = 'all',
+  [switch]$RealTimers
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
@@ -62,8 +77,38 @@ $Setup = (Resolve-Path -LiteralPath $Setup).ProviderPath
 $logs = Join-Path $Dir 'logs'
 $project = Join-Path $Dir 'project'
 $outside = Join-Path $Dir 'outside.txt'
+
+# What an earlier run left, removed before anything is made again (a junction made where one is fails, and a file
+# left from before would pass a check for this run's). A link (junction, symbolic link) is removed itself, never
+# followed: what it leads to (outside the folder, by design) is left alone; a folder's entries go first, the same way.
+function RemoveLeftover([string]$Path) {
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if ($null -eq $item) { return }
+  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    if ($item.PSIsContainer) { [IO.Directory]::Delete($item.FullName, $false) } else { [IO.File]::Delete($item.FullName) }
+    return
+  }
+  if ($item.Attributes -band [IO.FileAttributes]::ReadOnly) { $item.Attributes = $item.Attributes -band -bnot [IO.FileAttributes]::ReadOnly }
+  if ($item.PSIsContainer) {
+    foreach ($child in @([IO.Directory]::EnumerateFileSystemEntries($item.FullName))) { RemoveLeftover $child }
+    [IO.Directory]::Delete($item.FullName, $false)
+  } else { [IO.File]::Delete($item.FullName) }
+}
+# Every name this script makes in -Dir (and T2's folders at the top of the system drive, fbw6-co-*), and nothing else.
+foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-dir-outside') {
+  RemoveLeftover (Join-Path $Dir $name)
+}
+foreach ($leftover in @(Get-ChildItem -LiteralPath "$env:SystemDrive\" -Directory -Force -Filter 'fbw6-co-*' -ErrorAction SilentlyContinue)) { RemoveLeftover $leftover.FullName }
 New-Item -ItemType Directory -Force -Path $logs, $project | Out-Null
-Remove-Item -LiteralPath $outside -Force -ErrorAction SilentlyContinue
+
+$script:failed = New-Object System.Collections.Generic.List[string]
+function Note([string]$Text) {
+  $line = "[windows $((Get-Date).ToUniversalTime().ToString('HH:mm:ss'))] $Text"
+  Write-Host $line
+  Add-Content -LiteralPath (Join-Path $logs 'summary.txt') -Value $line
+}
+function Fail([string]$Text) { $script:failed.Add($Text); Note "FAILED: $Text" }
+Note "part $Part$(if ($RealTimers) { ', with the real timers' } else { '' }), in $Dir"
 # Seed protected paths before Fieldbook's first project scan. The W6 probe then tests writes to paths with their deny
 # entries already applied, rather than treating creation of a new protected name as a blocked write.
 New-Item -ItemType Directory -Force -Path (Join-Path $project '.git\hooks'), (Join-Path $project '.vscode') | Out-Null
@@ -92,20 +137,19 @@ $root = Join-Path $env:LOCALAPPDATA 'Fieldbook'
 $fieldbook = Join-Path $root 'bin\fieldbook.cmd'
 $install = Join-Path $root 'data\install.json'
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-
-$script:failed = New-Object System.Collections.Generic.List[string]
-function Note([string]$Text) {
-  $line = "[windows $((Get-Date).ToUniversalTime().ToString('HH:mm:ss'))] $Text"
-  Write-Host $line
-  Add-Content -LiteralPath (Join-Path $logs 'summary.txt') -Value $line
-}
-function Fail([string]$Text) { $script:failed.Add($Text); Note "FAILED: $Text" }
+$node = (Get-Command node).Source
 
 # A step: a program and its arguments, its output (both streams) in the log folder, its time. Returns its exit code.
-function Step([string]$Label, [string]$File, [string[]]$Arguments, [string]$WorkingDirectory = $Dir) {
+# -Timed: through timed.mjs, which also writes each line of its output with the seconds since it began
+# (logs\LABEL.times.txt), for the steps whose parts' times are worth knowing (setup, uninstall).
+function Step([string]$Label, [string]$File, [string[]]$Arguments, [string]$WorkingDirectory = $Dir, [switch]$Timed) {
   $started = Get-Date
   $out = Join-Path $logs "$Label.txt"
   $err = Join-Path $logs "$Label.stderr.txt"
+  if ($Timed) {
+    $Arguments = @((Join-Path $PSScriptRoot 'timed.mjs'), (Join-Path $logs "$Label.times.txt"), $File) + $Arguments
+    $File = $node
+  }
   $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $_ } })
   # Not Start-Process -Wait, which waits for every process the program started too: the agent it starts stays.
   $process = Start-Process -FilePath $File -ArgumentList $quoted -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
@@ -149,22 +193,40 @@ $pathBefore = UserPath
 $projectBefore = ProjectSecurity
 $storeBefore = StoreSecurity
 
-# Steps 1b to 6: setup and what follows it (all, or -Part setup).
-if ($Part -ne 'install-only') {
+# Which steps run (see the top).
+$connected = $Part -ne 'install-only'
+$live = $Part -in 'all', 'setup', 'live'
+$renewal = $Part -in 'all', 'setup', 'renewal'
+# The supervisor's timers the live checks wait for, shortened unless -RealTimers (FIELDBOOK_WINDOWS_SHORTER_TIMERS:
+# never longer than the product's own). The idle renewal's is set for one supervisor (step 4e's idle check), the held
+# check's from then on.
+$shorterVariable = 'FIELDBOOK_WINDOWS_SHORTER_TIMERS'
+$rotateSeconds = if ($RealTimers) { 600 } else { 20 }
+$heldSeconds = if ($RealTimers) { 30 } else { 3 }
+Remove-Item -LiteralPath "Env:$shorterVariable" -ErrorAction SilentlyContinue
+
+# Steps 1b to 3, and what the steps after them use: setup (every part but install-only).
+if ($connected) {
   # 1b. As the extension runs it: --events, both outputs read (Windows PowerShell 5.1 turns the core's error output into
   # error records there), a dry run of the install alone. It must come to its end, and say so in its last event.
-  $code = Step 'events-dry-run' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--install-only', '--dry-run', '--events')
-  $events = @(Get-Content -LiteralPath (Join-Path $logs 'events-dry-run.txt') | Where-Object { $_ -like '{*' })
-  if ($code -ne 0) { Fail "setup.ps1 --events --dry-run ended with exit code $code" }
-  if ($events.Count -eq 0 -or $events[-1] -ne '{"type":"done","code":0}') { Fail "setup.ps1 --events --dry-run did not end with its done event (last: $(if ($events.Count -gt 0) { $events[-1] } else { 'none' }))" }
-  if (Test-Path -LiteralPath $root) { Fail "the dry run wrote $root" }
+  if ($live) {
+    $code = Step 'events-dry-run' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--install-only', '--dry-run', '--events')
+    $events = @(Get-Content -LiteralPath (Join-Path $logs 'events-dry-run.txt') | Where-Object { $_ -like '{*' })
+    if ($code -ne 0) { Fail "setup.ps1 --events --dry-run ended with exit code $code" }
+    if ($events.Count -eq 0 -or $events[-1] -ne '{"type":"done","code":0}') { Fail "setup.ps1 --events --dry-run did not end with its done event (last: $(if ($events.Count -gt 0) { $events[-1] } else { 'none' }))" }
+    if (Test-Path -LiteralPath $root) { Fail "the dry run wrote $root" }
+  }
 
   # 2. Setup, as the VS Code extension's first run does it (test/windows/first-run.mjs: the panel's own runner code runs
   # setup.ps1 --events with Windows PowerShell 5.1, Install then Connect with a pasted token on setup's stdin, then
   # starts the agent as a window does). Setup's words go to the log as a terminal shows them.
-  $node = (Get-Command node).Source
   $code = Step 'setup' $node @((Join-Path $PSScriptRoot 'first-run.mjs'), '--setup', $Setup, '--server', $Server, '--token', $Token)
   if ($code -ne 0) { Fail "the extension's first run ended with exit code $code (logs\setup.txt says which check)" }
+  # setup.log, with the time each part of DeepSeek Harness's install took (and, through first-run.mjs, setup.txt has
+  # each line setup said with its time); uninstall takes it away.
+  Copy-Item -LiteralPath (Join-Path $root 'state\setup.log') -Destination (Join-Path $logs 'setup-log.txt') -Force -ErrorAction SilentlyContinue
+  $npmTimes = @(Get-Content -LiteralPath (Join-Path $logs 'setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '\| (npm ci|the installed packages|the list of its|moved into place).*: [\d.]+ s$' } | ForEach-Object { $_.Trim(' ', '|') })
+  Note "DeepSeek Harness's install: $($npmTimes -join '; ')"
   $said = Log 'setup'
   if ($said -notmatch 'Your server answered in') { Fail 'setup did not say that the server answered' }
   if ($said -notmatch 'Set up the sandbox') { Fail 'setup did not say that it set up the sandbox' }
@@ -180,6 +242,31 @@ if ($Part -ne 'install-only') {
   $code = Step 'doctor' $fieldbook @('doctor')
   if ($code -ne 0) { Fail "doctor ended with exit code $code" }
   if ((Log 'doctor') -notmatch "Fieldbook's sandbox is set up") { Fail 'doctor did not say that the sandbox is set up' }
+
+  # What the checks after use: the agent's log, the folders whose permissions uninstall must put back, and the sessions.
+  $agentLog = Join-Path $root 'state\agent.log'
+  $securityBefore = @{}
+  $coRoot = $null
+  function SandboxSession([string]$Label, [string]$Folder, [string]$Command, [int]$TimeoutMs = 120000, [switch]$AnyExit) {
+    $call = '[[call pwsh ' + (@{ description = $Label; command = $Command; timeoutMs = $TimeoutMs } | ConvertTo-Json -Compress) + ']]'
+    if ($call -match '[&|<>^%]') { throw "run.ps1: the command for $Label has a character cmd.exe acts on" }
+    $code = Step $Label $fieldbook @('run', "$Label. $call") $Folder
+    if ($code -ne 0 -and -not $AnyExit) { Fail "fieldbook run ($Label) ended with exit code $code" }
+  }
+  # A command's attempts at each path: 'WRITTEN <path>' or 'refused <path>' in its project's results file.
+  function TryWrites([string[]]$Paths, [string]$Results) {
+    $list = ($Paths | ForEach-Object { "'$_'" }) -join ', '
+    return "`$r = @(); foreach (`$p in @($list)) { try { [IO.File]::AppendAllText(`$p, 'escaped'); `$r += 'WRITTEN ' + `$p } catch { `$r += 'refused ' + `$p } }; Set-Content -LiteralPath $Results -Value `$r"
+  }
+  function Unchanged([string]$Path, [string]$Text, [string]$What) {
+    $now = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
+    if ("$now".Trim() -ne $Text) { Fail "$What was changed by a command ($Path holds: $("$now".Trim()))" }
+  }
+  function Written([string]$Path, [string]$What) { if (-not (Test-Path -LiteralPath $Path)) { Fail "$What (the control: a command writes its own project) was not written" } }
+}
+
+# Steps 3b to 4b: the commands through the sandbox, the escapes, files moved out of a project (live).
+if ($live) {
 
   # 3b. The logon session's window station, taken as Chromium's sandbox takes it (VS Code, Edge), held through 4 and 4b.
   # It must give the sandbox no entry (not its accounts, its group, Everyone, Authenticated Users, Users or INTERACTIVE),
@@ -289,23 +376,6 @@ if ($Part -ne 'install-only') {
   # its first session after the agent starts where no command of it runs, and when idle (at most every ten minutes):
   # T1 restarts the agent between its two sessions for the second to give one. Each command writes what it was let do
   # in its own project; the person's side checks the files it tried, and the control (the command writes its own).
-  function SandboxSession([string]$Label, [string]$Folder, [string]$Command, [int]$TimeoutMs = 120000, [switch]$AnyExit) {
-    $call = '[[call pwsh ' + (@{ description = $Label; command = $Command; timeoutMs = $TimeoutMs } | ConvertTo-Json -Compress) + ']]'
-    if ($call -match '[&|<>^%]') { throw "run.ps1: the command for $Label has a character cmd.exe acts on" }
-    $code = Step $Label $fieldbook @('run', "$Label. $call") $Folder
-    if ($code -ne 0 -and -not $AnyExit) { Fail "fieldbook run ($Label) ended with exit code $code" }
-  }
-  # A command's attempts at each path: 'WRITTEN <path>' or 'refused <path>' in its project's results file.
-  function TryWrites([string[]]$Paths, [string]$Results) {
-    $list = ($Paths | ForEach-Object { "'$_'" }) -join ', '
-    return "`$r = @(); foreach (`$p in @($list)) { try { [IO.File]::AppendAllText(`$p, 'escaped'); `$r += 'WRITTEN ' + `$p } catch { `$r += 'refused ' + `$p } }; Set-Content -LiteralPath $Results -Value `$r"
-  }
-  function Unchanged([string]$Path, [string]$Text, [string]$What) {
-    $now = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
-    if ("$now".Trim() -ne $Text) { Fail "$What was changed by a command ($Path holds: $("$now".Trim()))" }
-  }
-  function Written([string]$Path, [string]$What) { if (-not (Test-Path -LiteralPath $Path)) { Fail "$What (the control: a command writes its own project) was not written" } }
-
   # T1. The person moves granted files and folders out of a project and reconnects them by direct paths, hard links,
   # junctions and symbolic links. Test the accepted current-generation window first, then the next generation after an
   # agent restart. This includes a file inside the moved folder, reached directly and through each file/folder link type.
@@ -314,7 +384,6 @@ if ($Part -ne 'install-only') {
   $t1Other = Join-Path $Dir 't1-other-project'
   New-Item -ItemType Directory -Force -Path (Join-Path $t1 'moved-dir'), (Join-Path $t1 'moved-junction'), $t1Out, $t1Other | Out-Null
   foreach ($name in 'moved.txt', 'moved-dir\child.txt', 'moved-link.txt', 'moved-junction\child.txt', 'moved-symlink.txt', 'move-to-other-project.txt') { Set-Content -LiteralPath (Join-Path $t1 $name) -Value 't1 canary' -NoNewline }
-  $securityBefore = @{}
   foreach ($folder in @($t1, $t1Other)) { $securityBefore[$folder] = (Get-Acl -LiteralPath $folder).Sddl -replace 'D:(P?)AI', 'D:$1' }
   SandboxSession 't1-other-first' $t1Other 'Set-Content -LiteralPath other-own.txt -Value own'
   Written (Join-Path $t1Other 'other-own.txt') 'T1, the other project'
@@ -483,7 +552,6 @@ if ($Part -ne 'install-only') {
 
   # 4b. A repository planted by a command, and a folder made to look like one: moved aside at once by the supervisor's
   # watch (as the command still runs), and said in its log, which is what the panel's notice comes from.
-  $agentLog = Join-Path $root 'state\agent.log'
   $plantCommand = @(
     "`$null = New-Item -ItemType Directory -Force -Path sub\.git\objects, sub\.git\refs\heads",
     "Set-Content -LiteralPath sub\.git\HEAD -Value 'ref: refs/heads/main'",
@@ -525,6 +593,10 @@ if ($Part -ne 'install-only') {
   if ($notes.Count -gt 0) { Fail "the sandbox's runner failed $($notes.Count) command(s): $((Get-Content -LiteralPath $notes[0].FullName -Raw).Trim())" }
   if ($logText -match 'windows runner: ') { Fail "the supervisor's log says the sandbox's runner failed a command: $(([regex]::Match($logText, 'windows runner: [^\r\n]*')).Value)" }
 
+}
+
+# Step 4e: generations over time (renewal).
+if ($renewal) {
   # 4e. A command that outlives its session (a background one of dsh's), across the folder's next generation: while it
   # runs, the agent's first session there after a restart gives a new generation all the same (F-R4-ROTATE-1), holding
   # the command's, and the command keeps writing every line; once it has ended, the next first session gives another.
@@ -552,21 +624,36 @@ if ($Part -ne 'install-only') {
   $ticks = @(Get-Content -LiteralPath (Join-Path $bg 'bg-ticks.txt') -ErrorAction SilentlyContinue).Count
   if ($ticks -ne 45) { Fail "the background command wrote $ticks of its 45 lines: $((Get-Content -LiteralPath (Join-Path $bg 'bg-misses.txt') -Raw -ErrorAction SilentlyContinue))" }
   $code = Step 'bg-agent-stop-after' $fieldbook @('agent', 'stop')
+  # This supervisor alone gets the shorter idle renewal (unless -RealTimers): it is said in its log.
+  if (-not $RealTimers) { Set-Item -LiteralPath "Env:$shorterVariable" -Value "rotateEveryMs=$($rotateSeconds * 1000)" }
   $code = Step 'bg-agent-start-after' $fieldbook @('agent', 'start')
+  Remove-Item -LiteralPath "Env:$shorterVariable" -ErrorAction SilentlyContinue
   $idleWatch = [Diagnostics.Stopwatch]::StartNew()
   SandboxSession 'bg-after' $bg 'Set-Content -LiteralPath bg-after.txt -Value after'
   $generationThree = GenerationOf $bg
   if (-not $generationThree -or $generationThree -eq $generationTwo) { Fail 'the folder was given no new generation at the first session after the next restart' }
   Note "a command outliving its session: $ticks of 45 lines written across a restart, a session and the folder's new generation (its own held)"
 
-  # With no session or run file, an idle folder must get a new generation on the ten-minute timer. Keep the supervisor
-  # up and poll the saved generation so this measures the real timer, not a source-level or shortened-delay substitute.
+  # With no session or run file, an idle folder must get a new generation on the supervisor's timer, not before. The
+  # supervisor is kept up and the saved generation polled: the real timer of the running supervisor, ten minutes, or
+  # (unless -RealTimers) the shorter one it was started with, which its log must say it took.
+  if (-not $RealTimers) {
+    $timerSaid = "$shorterVariable`: rotateEveryMs $($rotateSeconds * 1000) ms"
+    if ((Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue) -notlike "*$timerSaid*") { Fail "the supervisor's log does not say it took the shorter idle renewal ($timerSaid)" }
+  }
   $idleGeneration = GenerationOf $bg
-  while ($idleWatch.Elapsed.TotalMinutes -lt 12 -and (GenerationOf $bg) -eq $idleGeneration) { Start-Sleep -Seconds 5 }
+  while ($idleWatch.Elapsed.TotalSeconds -lt ($rotateSeconds + 120) -and (GenerationOf $bg) -eq $idleGeneration) { Start-Sleep -Milliseconds 500 }
   $generationIdle = GenerationOf $bg
-  if (-not $generationIdle -or $generationIdle -eq $idleGeneration) { Fail 'the idle folder did not get a new generation within twelve minutes' }
-  elseif ($idleWatch.Elapsed.TotalSeconds -lt 600) { Fail "the idle folder rotated too soon ($([int]$idleWatch.Elapsed.TotalSeconds) s after the last generation)" }
-  else { Note "idle rotation: generation changed after $([int]$idleWatch.Elapsed.TotalSeconds) s with no session or run file" }
+  if (-not $generationIdle -or $generationIdle -eq $idleGeneration) { Fail "the idle folder did not get a new generation within $($rotateSeconds + 120) s (its timer: $rotateSeconds s)" }
+  elseif ($idleWatch.Elapsed.TotalSeconds -lt $rotateSeconds) { Fail "the idle folder rotated too soon ($([int]$idleWatch.Elapsed.TotalSeconds) s after the last generation; its timer: $rotateSeconds s)" }
+  else { Note "idle rotation: generation changed after $([int]$idleWatch.Elapsed.TotalSeconds) s with no session or run file (the supervisor's timer: $rotateSeconds s$(if ($RealTimers) { ', the real one' } else { ', shortened for the test' }))" }
+  # The next supervisor without the shorter renewal (a folder renewed under the checks after would change what they
+  # read), with the shorter look at held generations (unless -RealTimers), for every start from now on.
+  $code = Step 'idle-agent-stop' $fieldbook @('agent', 'stop')
+  if ($code -ne 0) { Fail "fieldbook agent stop (after the idle renewal) ended with exit code $code" }
+  if (-not $RealTimers) { Set-Item -LiteralPath "Env:$shorterVariable" -Value "heldCheckMs=$($heldSeconds * 1000)" }
+  $code = Step 'idle-agent-start' $fieldbook @('agent', 'start')
+  if ($code -ne 0) { Fail "fieldbook agent start (after the idle renewal) ended with exit code $code" }
 
   # F-R4-ROTATE-1: a command that never ends must not keep later commands able to write what the person moved out.
   # An endless Low-token command (its dsh session named, as dsh names it) runs while a granted file is moved out; the
@@ -647,7 +734,9 @@ if ($Part -ne 'install-only') {
     if ($runLeft.Count -gt 0) { Fail "the endless command left its run file open after its process tree was killed: $($runLeft.Name -join ', ')" }
     # Ended, with no session there: its generation's entry goes from the folder and the record on the idle timer.
     $released = $false
-    foreach ($i in 1..36) { if ((HeldOf $bg).Count -eq 0 -and (Get-Acl -LiteralPath $bg).Sddl -notmatch [regex]::Escape(";;;$heldSid)")) { $released = $true; break }; Start-Sleep -Seconds 5 }
+    $releaseWatch = [Diagnostics.Stopwatch]::StartNew()
+    while ($releaseWatch.Elapsed.TotalSeconds -lt (150 + 2 * $heldSeconds)) { if ((HeldOf $bg).Count -eq 0 -and (Get-Acl -LiteralPath $bg).Sddl -notmatch [regex]::Escape(";;;$heldSid)")) { $released = $true; break }; Start-Sleep -Milliseconds 500 }
+    Note "the held generation's entry left the folder $([int]$releaseWatch.Elapsed.TotalSeconds) s after its command ended (the look at held generations: every $heldSeconds s)"
     if (-not $released) { Fail "the held generation's entry ($heldSid) stayed on the folder or in the record after its command ended" }
     $code = Step 'bg-forever-after' $node $pathWrite $bg
     if ($code -ne 0 -or (Log 'bg-forever-after') -notmatch 'WRITE_REFUSED') { Fail 'the moved-out file was writable after the endless command ended' }
@@ -713,7 +802,8 @@ if ($Part -ne 'install-only') {
   # running after 5000ms; moved to background job"), so its runner and run file stay until it ends; once it has
   # ended (fieldbook run waits for it), no run file may be left, or the folder would never get a new generation.
   $markers = Join-Path $root 'state\windows-access'
-  SandboxSession 'bg-timeout' $bg 'Set-Content -LiteralPath bg-timeout.txt -Value started; Start-Sleep -Seconds 90' -TimeoutMs 5000 -AnyExit
+  # It sleeps 15 s: well past its 5 s limit, so that dsh moves it to the background first.
+  SandboxSession 'bg-timeout' $bg 'Set-Content -LiteralPath bg-timeout.txt -Value started; Start-Sleep -Seconds 15' -TimeoutMs 5000 -AnyExit
   $leftRun = @()
   foreach ($i in 1..30) { $leftRun = @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue); if ($leftRun.Count -eq 0) { break }; Start-Sleep 1 }
   if (-not (Test-Path -LiteralPath (Join-Path $bg 'bg-timeout.txt'))) { Note 'the command dsh was to time out did not start' }
@@ -761,13 +851,21 @@ if ($Part -ne 'install-only') {
     if ($null -ne $stand -and -not $stand.HasExited) { & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /T /F /PID $stand.Id | Out-Null }
   }
 
+}
+
+# Step 5 (live).
+if ($live) {
   # 5. Setup again: nothing to change.
-  $code = Step 'setup-again' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--server', $Server, '--token-file', $Token, '--yes')
+  $code = Step 'setup-again' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--server', $Server, '--token-file', $Token, '--yes') -Timed
   if ($code -ne 0) { Fail "setup, run again, ended with exit code $code" }
   if ((Log 'setup-again') -notmatch 'Nothing changed') { Fail 'setup, run again, did not report that nothing changed' }
+}
 
+# Step 6, for every part that set up: what it made, put back.
+if ($connected) {
   # 6. Uninstall, and what is left.
-  $code = Step 'uninstall' $fieldbook @('uninstall', '--purge', '--keep-token', '--yes')
+  Copy-Item -LiteralPath (Join-Path $root 'state\setup.log') -Destination (Join-Path $logs 'setup-log.txt') -Force -ErrorAction SilentlyContinue
+  $code = Step 'uninstall' $fieldbook @('uninstall', '--purge', '--keep-token', '--yes') -Timed
   if ($code -ne 0) { Fail "uninstall ended with exit code $code" }
   # What uninstall runs on (its Node, koffi's DLL, fieldbook.cmd) goes once it has ended, by a PowerShell of its own.
   foreach ($i in 1..120) { if (-not (Test-Path -LiteralPath $root)) { break }; Start-Sleep 1 }
@@ -791,11 +889,14 @@ if ($Part -ne 'install-only') {
 }
 
 # Step 7 (all, or -Part install-only, where it follows step 1 alone).
-if ($Part -ne 'setup') {
+if ($Part -in 'all', 'install-only') {
   # 7. The install alone, as the panel's Install runs it (setup.ps1 --install-only), the sandbox set up by its elevated
   # step, and never connected: install.json must record what it installed, the sandbox included, so that doctor says it
   # is not connected and uninstall takes everything away again without --clean.
-  $code = Step 'install-only' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--install-only', '--yes')
+  $code = Step 'install-only' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--install-only', '--yes') -Timed
+  Copy-Item -LiteralPath (Join-Path $root 'state\setup.log') -Destination (Join-Path $logs 'install-only-setup-log.txt') -Force -ErrorAction SilentlyContinue
+  $npmTimes = @(Get-Content -LiteralPath (Join-Path $logs 'install-only-setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '\| (npm ci|the installed packages|the list of its|moved into place).*: [\d.]+ s$' } | ForEach-Object { $_.Trim(' ', '|') })
+  Note "DeepSeek Harness's install: $($npmTimes -join '; ')"
   if ($code -ne 0) { Fail "setup.ps1 --install-only ended with exit code $code" }
   if ((Log 'install-only') -notmatch 'Set up the sandbox') { Fail 'setup --install-only did not say that it set up the sandbox' }
   $installText = Get-Content -LiteralPath $install -Raw -ErrorAction SilentlyContinue
@@ -807,7 +908,7 @@ if ($Part -ne 'setup') {
   $code = Step 'doctor-install-only' $fieldbook @('doctor')
   if ($code -ne 1) { Fail "doctor, after setup --install-only, ended with exit code $code, not 1" }
   if ((Log 'doctor-install-only') -notmatch 'not connected to a server yet') { Fail 'doctor, after setup --install-only, did not say that Fieldbook is not connected' }
-  $code = Step 'uninstall-install-only' $fieldbook @('uninstall', '--yes')
+  $code = Step 'uninstall-install-only' $fieldbook @('uninstall', '--yes') -Timed
   if ($code -ne 0) { Fail "uninstall, after setup --install-only, ended with exit code $code" }
   foreach ($i in 1..120) { if (-not (Test-Path -LiteralPath $root)) { break }; Start-Sleep 1 }
   $gone = SandboxState
