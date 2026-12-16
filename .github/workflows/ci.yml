@@ -709,7 +709,7 @@ jobs:
     # (outputs.e2e, and outputs.live or outputs.renewal), which the gate checks; step 7, the install alone, runs at
     # the same time in windows-install-only. A release's run (release.yml's call, inputs.required) runs every step on
     # one runner instead (-Part all), so that a release always installs again on the computer a full uninstall has
-    # just left, and windows-install-only does not run; that run waits the supervisor's real ten-minute idle renewal
+    # just left, and windows-install-only does not run; that run waits the supervisor's real two-minute idle renewal
     # (-RealTimers), the others a shortened one. Where the end-to-end tests do not run, only the live leg runs (the
     # unit and native tests are in it, and in all).
 
@@ -809,7 +809,7 @@ jobs:
         shell: pwsh
         env:
           PART: ${{ matrix.part }}
-          # A release's run waits the supervisor's real timers (the ten-minute idle renewal); elsewhere they are
+          # A release's run waits the supervisor's real timers (the two-minute idle renewal); elsewhere they are
           # shortened (FIELDBOOK_WINDOWS_SHORTER_TIMERS, which can only shorten them).
           REAL_TIMERS: ${{ inputs.required && 'true' || '' }}
         run: |
