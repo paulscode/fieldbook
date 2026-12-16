@@ -22,17 +22,18 @@
 #   then, where changes says, setup end to end on the Mac (test/macos/run.sh).
 # - windows runs with the light jobs, and a push needs it (green twice: DECISIONS-AUTONOMOUS, W5a): on a Windows
 #   runner, the unit tests that matter there, the lists of Node's files for Windows, undo's and attaching's handle-relative calls
-#   with koffi, then, where changes says, setup end to end (test/windows/run.ps1 -Part setup; -Part all, every step,
-#   in a release's run) against a stand-in for
+#   with koffi, then, where changes says, setup end to end (test/windows/run.ps1, on two runners at once, each with its
+#   own setup: -Part live and -Part renewal; -Part all, every step on one runner, in a release's run) against a stand-in for
 #   Outcrop (test/windows/fake-outcrop.mjs: Outcrop's dev stack does not run on Windows): setup.ps1 with Windows
 #   PowerShell 5.1, the sandbox's accounts and network filters made (the runner is an administrator, so Windows shows
 #   no prompt), doctor, a command through the installed agent as the sandbox account, setup again, and uninstall with
 #   everything it made checked gone. Its setup step is the VS Code extension's first run (test/windows/first-run.mjs:
 #   the panel's runner code drives setup.ps1 --events, then starts the agent as a window does).
 # - windows-install-only runs beside it, where changes says, on a runner of its own: run.ps1's step 7, setup.ps1
-#   --install-only, doctor (not connected), uninstall. Each of the two installs DeepSeek Harness from nothing, 20 to 25
-#   minutes of npm writing 95,000 files to C: and the uninstall 6 more removing them (the Fieldbook folder must be in
-#   the profile, on C:; the same npm ci takes a minute on D:); one after the other they took windows to 43-65 minutes.
+#   --install-only, doctor (not connected), uninstall. Each Windows runner installs DeepSeek Harness from nothing, about
+#   15 minutes of npm writing 95,000 files to C: and 1.5 to 2.5 more for the uninstall removing them (the Fieldbook
+#   folder must be in the profile, on C:; the same npm ci takes a minute on D:); one after the other they took windows
+#   to 43-65 minutes.
 #   A release's run keeps them one after the other on windows' runner (step 7 then also tests installing again where
 #   a full uninstall has just been), and windows-install-only does not run there.
 # - vscode-windows runs with the light jobs: the extension's suites in VS Code on Windows, koffi in its extension
