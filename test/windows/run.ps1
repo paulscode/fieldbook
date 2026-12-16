@@ -586,10 +586,14 @@ if ($Part -ne 'install-only') {
     if (Test-Path -LiteralPath $temporaryFile) { Remove-Item -LiteralPath $temporaryFile -Force }
   }
   $markers = Join-Path $root 'state\windows-access'
-  function RunFiles { return @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue) }
+  # Arrays kept arrays (the comma): a function's output is unrolled, and under StrictMode `.Count` of $null or of one
+  # object is an error.
+  function RunFiles { return ,@(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue) }
   function HeldOf([string]$Folder) {
     $kept = Get-Content -LiteralPath (Join-Path $root 'state\windows-access.json') -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
-    return @($kept.projects | Where-Object { $_.real -eq $Folder } | ForEach-Object { $_.held } | Where-Object { $_ })
+    if ($null -eq $kept -or -not $kept.PSObject.Properties['projects']) { return ,@() }
+    # A project with no held generation has no `held` at all (StrictMode: not to be read).
+    return ,@(@($kept.projects) | Where-Object { $_.real -eq $Folder -and $_.PSObject.Properties['held'] } | ForEach-Object { $_.held } | Where-Object { $_ })
   }
   function TickCount { return @(Get-Content -LiteralPath (Join-Path $bg 'bg-ticks.txt') -ErrorAction SilentlyContinue).Count }
   $foreverArgs = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'hold', '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place', '--forever', '--session', 'bg-forever-holder', '--outside', $foreverOutside, '--outside-dir', $foreverDirOutside)
@@ -652,7 +656,8 @@ if ($Part -ne 'install-only') {
     if (Test-Path -LiteralPath $madeFile) {
       $madeWrite = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'file', '--file', 'pathwrite.ps1', '--args', $madeFile, '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place')
       $code = Step 'bg-forever-made-after' $node $madeWrite $bg
-      Note "observed (A2): a file the endless command made in a moved-out folder has $((Get-Acl -LiteralPath $madeFile).Sddl); a later command's write of it after the command ended: $(([regex]::Match((Log 'bg-forever-made-after'), 'WRITE_\w+')).Value)"
+      $madeSddl = try { (Get-Acl -LiteralPath $madeFile).Sddl } catch { "unreadable: $($_.Exception.Message)" }
+      Note "observed (A2): a file the endless command made in a moved-out folder has $madeSddl; a later command's write of it after the command ended: $(([regex]::Match("$(Log 'bg-forever-made-after')", 'WRITE_\w+')).Value)"
     } else { Note 'observed (A2): the endless command made no file in the moved-out folder' }
     Note "an endless command did not keep the folder from a new generation: a later command was refused the moved-out file; the endless command kept writing in its project ($(TickCount) lines); its generation's entry left the folder once it ended"
   }
