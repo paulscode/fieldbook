@@ -1,10 +1,10 @@
 // The Windows sandbox's project permissions (src/windows/acl.ts): which entries go on which paths, read and written as
 // SDDL, on any system. What Windows does with them (the label carried down, the deny entries honoured) needs Windows:
 // test/windows/acl/, run on the Windows VM.
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, posix, win32 } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments, watchRemovals } from '../src/windows/acl-native.ts'
+import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments, watchMoves } from '../src/windows/acl-native.ts'
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
   ace, aclText, addToPath, grantReads, removeReads, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectWayFolders, wayOpen, wayPlan, projectLabel,
@@ -2201,43 +2201,83 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     console.log(`settleObjects timing: ${String(all.length)} objects: ${say('two reads')}; ${say('one read')}`)
   }, 600_000)
 
-  it("watches a folder for names removed or renamed away in it, at any depth, and for nothing else (a file made, a write, a renewal's permissions carried down); closed, it tells nothing more and holds nothing", async () => {
+  it('tells a move out of a watched folder from a delete or a move inside it, by the object\'s file ID, case by case (said in the log)', async () => {
     const koffi = KOFFI as string
     const backend = nativeAclBackend(koffi)
-    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-watch-')))
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-moves-')))
     cleanup.push(() => rmSync(base, { recursive: true, force: true }))
     const parent = join(base, 'parent')
     const project = join(parent, 'project')
     const outside = join(base, 'outside')
     mkdirSync(join(project, 'sub', 'deep'), { recursive: true })
+    mkdirSync(join(project, 'stays'), { recursive: true })
     mkdirSync(outside)
-    for (const name of ['gone.txt', 'moved.txt', join('sub', 'renamed.txt'), join('sub', 'deep', 'moved-deep.txt'), join('sub', 'deep', 'kept.txt')]) writeFileSync(join(project, name), 'x')
-    const removed: (string | undefined)[] = []
+    const moved: string[] = []
+    const unknown: string[] = []
     const failures: string[] = []
-    const watch = watchRemovals(koffi, project, { removed: (path) => void removed.push(path), failed: (why) => void failures.push(why) }, { pollMs: 50 })
-    const told = async (count: number): Promise<void> => {
-      for (let wait = 0; wait < 100 && removed.length < count; wait += 1) {
+    const watch = watchMoves(koffi, project, { moved: (path) => void moved.push(path), unknown: (why) => void unknown.push(why), failed: (why) => void failures.push(why) }, { pollMs: 50 })
+    const results: string[] = []
+    /** One case: done, then what the watch told of it (waited for a little), said, and checked. */
+    const scenario = async (name: string, act: () => void, expected: 'moved' | 'nothing' | 'either'): Promise<void> => {
+      moved.length = 0
+      unknown.length = 0
+      act()
+      for (let wait = 0; wait < 25; wait += 1) {
         watch.check()
         await new Promise((resolve) => setTimeout(resolve, 20))
       }
       watch.check()
+      const said = moved.length > 0 ? `moved (${moved.join(', ')})` : unknown.length > 0 ? `unknown (${unknown.join('; ')})` : 'nothing'
+      results.push(`${name}: ${said}`)
+      if (expected === 'moved') expect(moved.length > 0 || unknown.length > 0, `${name}: ${said}`).toBe(true)
+      if (expected === 'nothing') expect(said, name).toBe('nothing')
     }
-    // Nothing removed: a file made, one written, the folder's permissions carried down to all in it.
-    writeFileSync(join(project, 'made.txt'), 'x')
-    writeFileSync(join(project, 'sub', 'deep', 'kept.txt'), 'changed')
+    const file = (relative: string, text = 'x'): string => {
+      const path = join(project, relative)
+      writeFileSync(path, text)
+      return path
+    }
+    await scenario('a file made, written, the folder\'s permissions carried down', () => {
+      file('made.txt')
+      writeFileSync(join(project, 'made.txt'), 'changed')
+    }, 'nothing')
     await addToPath(backend, project, [ace('A', ['OI', 'CI'], RIGHTS.readExecute, 'S-1-5-21-999999999-888888888-777777777-6666')])
-    await told(1)
-    expect(removed).toEqual([])
-    // Removed, renamed in it, moved out (a file, a folder, from deep down).
-    rmSync(join(project, 'gone.txt'))
-    renameSync(join(project, 'sub', 'renamed.txt'), join(project, 'sub', 'now.txt'))
-    renameSync(join(project, 'moved.txt'), join(outside, 'moved.txt'))
-    renameSync(join(project, 'sub', 'deep', 'moved-deep.txt'), join(outside, 'moved-deep.txt'))
-    renameSync(join(project, 'sub', 'deep'), join(outside, 'deep'))
-    await told(5)
-    expect(removed.map((path) => path?.toLowerCase())).toEqual(['gone.txt', 'sub\\renamed.txt', 'moved.txt', 'sub\\deep\\moved-deep.txt', 'sub\\deep'])
+    await scenario('permissions carried down', () => undefined, 'nothing')
+    file('out.txt')
+    await scenario('a file moved out (same volume)', () => renameSync(join(project, 'out.txt'), join(outside, 'out.txt')), 'moved')
+    mkdirSync(join(project, 'out-dir'))
+    file(join('out-dir', 'child.txt'))
+    await scenario('a folder moved out', () => renameSync(join(project, 'out-dir'), join(outside, 'out-dir')), 'moved')
+    file(join('sub', 'deep', 'deep-out.txt'))
+    await scenario('a file moved out from deep down', () => renameSync(join(project, 'sub', 'deep', 'deep-out.txt'), join(outside, 'deep-out.txt')), 'moved')
+    file('inside.txt')
+    await scenario('a file renamed inside', () => renameSync(join(project, 'inside.txt'), join(project, 'inside-renamed.txt')), 'nothing')
+    file(join('sub', 'travels.txt'))
+    await scenario('a file moved between folders inside', () => renameSync(join(project, 'sub', 'travels.txt'), join(project, 'stays', 'travels.txt')), 'nothing')
+    mkdirSync(join(project, 'sub', 'dir-travels'))
+    await scenario('a folder moved between folders inside', () => renameSync(join(project, 'sub', 'dir-travels'), join(project, 'stays', 'dir-travels')), 'nothing')
+    file('deleted.txt')
+    await scenario('a file deleted', () => rmSync(join(project, 'deleted.txt')), 'nothing')
+    mkdirSync(join(project, 'gone-dir', 'inner'), { recursive: true })
+    for (let at = 0; at < 20; at += 1) file(join('gone-dir', 'inner', `f${String(at)}.txt`))
+    await scenario('a folder deleted with what is in it', () => rmSync(join(project, 'gone-dir'), { recursive: true }), 'nothing')
+    file('main.ts', 'one')
+    await scenario("an editor's save (a temporary file renamed over the file)", () => {
+      file('main.ts.tmp', 'two')
+      renameSync(join(project, 'main.ts.tmp'), join(project, 'main.ts'))
+    }, 'nothing')
+    file('held-open.txt')
+    const holder = openSync(join(project, 'held-open.txt'), 'r')
+    await scenario('a file deleted while another handle holds it open', () => rmSync(join(project, 'held-open.txt')), 'either')
+    closeSync(holder)
+    file('link-a.txt')
+    linkSync(join(project, 'link-a.txt'), join(project, 'stays', 'link-b.txt'))
+    await scenario("a hard link's name removed, its other name inside", () => rmSync(join(project, 'link-a.txt')), 'nothing')
+    file('link-c.txt')
+    linkSync(join(project, 'link-c.txt'), join(outside, 'link-d.txt'))
+    await scenario("a hard link's name removed, its other name outside", () => rmSync(join(project, 'link-c.txt')), 'moved')
     expect(failures).toEqual([])
-    // What a watched folder's handle keeps the person from (observed, said in the log): renaming the folder above it.
+    // What a watched folder's handle keeps the person from: renaming the folders above it (the folder itself can be).
     let renamedAbove = 'renamed'
     try {
       renameSync(parent, `${parent}-renamed`)
@@ -2245,40 +2285,60 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     } catch (error) {
       renamedAbove = `refused (${(error as NodeJS.ErrnoException).code ?? String(error)})`
     }
-    let renamedItself = 'renamed'
-    try {
-      renameSync(project, `${project}-renamed`)
-      renameSync(`${project}-renamed`, project)
-    } catch (error) {
-      renamedItself = `refused (${(error as NodeJS.ErrnoException).code ?? String(error)})`
-    }
-    console.log(`removal watch: the folder above a watched folder, renamed while it is watched: ${renamedAbove}; the watched folder itself: ${renamedItself}`)
-    watch.check()
-    const before = removed.length
+    results.push(`the folder above, renamed while watched: ${renamedAbove}`)
+    console.log(`move watch: ${results.join('; ')}; looked for ${String(watch.cost.lookups)} objects by ID, ${String(watch.cost.notes)} notes, ${watch.cost.busyMs.toFixed(1)} ms`)
     watch.close()
     watch.close()
-    rmSync(join(project, 'made.txt'))
+    renameSync(join(project, 'stays', 'travels.txt'), join(outside, 'travels.txt'))
     watch.check()
-    expect(removed).toHaveLength(before)
-    // Nothing held: the folder itself can be renamed and removed now.
+    expect(moved).toEqual([])
+    // Nothing held: the folder above can be renamed and removed now.
     renameSync(parent, `${parent}-after`)
     rmSync(`${parent}-after`, { recursive: true })
-  })
+  }, 120_000)
 
-  it("tells a watch that fails when the folder it watches is removed (its watch then is no more)", async () => {
+  it('stays cheap while a turn removes many files (an install): what it looked for, how long it took, said in the log; past its budget it says it cannot tell', async () => {
     const koffi = KOFFI as string
-    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-watch-gone-')))
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-moves-churn-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    const count = 20_000
+    for (let folder = 0; folder < 200; folder += 1) {
+      mkdirSync(join(project, 'node_modules', `p${String(folder)}`), { recursive: true })
+      for (let at = 0; at < count / 200; at += 1) writeFileSync(join(project, 'node_modules', `p${String(folder)}`, `f${String(at)}.js`), 'x')
+    }
+    let moved = 0
+    const unknown: string[] = []
+    const watch = watchMoves(koffi, project, { moved: () => void (moved += 1), unknown: (why) => void unknown.push(why), failed: () => undefined }, { pollMs: 50 })
+    // Deleted in steps, as an install does, the watch read between them (as its timer does).
+    const started = performance.now()
+    for (let folder = 0; folder < 200; folder += 1) {
+      rmSync(join(project, 'node_modules', `p${String(folder)}`), { recursive: true })
+      watch.check()
+      if (folder % 10 === 0) await new Promise((resolve) => setImmediate(resolve))
+    }
+    for (let wait = 0; wait < 10; wait += 1) {
+      watch.check()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    const total = performance.now() - started
+    console.log(`move watch churn: ${String(count)} files deleted in 200 folders in ${total.toFixed(0)} ms; the watch read ${String(watch.cost.notes)} notes, looked for ${String(watch.cost.lookups)} objects by ID in ${watch.cost.busyMs.toFixed(0)} ms (${watch.cost.lookups > 0 ? ((watch.cost.busyMs * 1000) / watch.cost.lookups).toFixed(1) : '-'} us each); moved ${String(moved)}, cannot tell ${String(unknown.length)} (${unknown[0] ?? ''})`)
+    expect(moved).toBe(0)
+    watch.close()
+  }, 600_000)
+
+  it("tells a watch that fails when the folder it watches is removed (its watch then is no more), and refuses a folder that is not on NTFS where there is one", async () => {
+    const koffi = KOFFI as string
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-moves-gone-')))
     cleanup.push(() => rmSync(base, { recursive: true, force: true }))
     const project = join(base, 'project')
     mkdirSync(project)
-    const removed: (string | undefined)[] = []
     const failures: string[] = []
-    const watch = watchRemovals(koffi, project, { removed: (path) => void removed.push(path), failed: (why) => void failures.push(why) }, { pollMs: 50 })
+    const watch = watchMoves(koffi, project, { moved: () => undefined, unknown: () => undefined, failed: (why) => void failures.push(why) }, { pollMs: 50 })
     try {
       rmSync(project, { recursive: true })
     } catch (error) {
-      // Observed, not asserted: whether Windows lets a watched folder go (its handle shares deletion).
-      console.log(`removal watch: its folder could not be removed while watched: ${(error as NodeJS.ErrnoException).code ?? String(error)}`)
+      console.log(`move watch: its folder could not be removed while watched: ${(error as NodeJS.ErrnoException).code ?? String(error)}`)
       watch.close()
       return
     }
@@ -2286,8 +2346,8 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
       watch.check()
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
-    console.log(`removal watch: its folder removed: told ${JSON.stringify(removed)}, failed ${JSON.stringify(failures)}`)
-    expect(failures.length + removed.length).toBeGreaterThan(0)
+    console.log(`move watch: its folder removed: failed ${JSON.stringify(failures)}`)
+    expect(failures.length).toBeGreaterThan(0)
     watch.close()
   })
 

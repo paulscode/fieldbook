@@ -8,8 +8,10 @@ import { aclText, parseSddl } from '../src/windows/acl.ts'
 import type { RunningCommand, WindowsProjectAccessOptions } from '../src/windows/project-access.ts'
 import { WindowsCommandNotes } from '../src/windows/older-commands.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
-import type { RemovalEvents } from '../src/windows/acl-native.ts'
-import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
+import type { MoveEvents } from '../src/windows/acl-native.ts'
+import { classifyChanges, FILE_ACTION, insideFolder } from '../src/windows/move-watch.ts'
+import type { Existence, NameChange } from '../src/windows/move-watch.ts'
+import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MOVE_SETTLE_MS, WATCH_IDLE_MS, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
 import { LockTimeoutError } from '../src/agent/lock.ts'
 import { readAccess, runFileText } from '../windows/fieldbook-sandbox.mjs'
@@ -46,22 +48,24 @@ function memoryBackend(initial: Record<string, string>, { failOn }: { failOn?: s
 }
 
 /**
- * Idle watches as the supervisor's are (acl-native.ts watchRemovals), in memory: what a test says was removed in a
- * watched folder is told to its watch; `fail` makes one stop working; `refuse` makes the next opens throw.
+ * Folder watches as the supervisor's are (acl-native.ts watchMoves), in memory: what a test says was moved out of a
+ * watched folder (or could not be told) is told to its watch; `fail` makes one stop working; `refuse` makes the next
+ * opens throw.
  */
-function fakeWatches(): { readonly open: NonNullable<WindowsProjectAccessOptions['watchRemovals']>; readonly remove: (folder: string, path?: string) => void; readonly fail: (folder: string) => void; readonly isOpen: (folder: string) => boolean; refuse: boolean; readonly opened: string[] } {
-  const live = new Map<string, RemovalEvents>()
+function fakeWatches(): { readonly open: NonNullable<WindowsProjectAccessOptions['watchMoves']>; readonly move: (folder: string, path: string) => void; readonly unknown: (folder: string) => void; readonly fail: (folder: string) => void; readonly isOpen: (folder: string) => boolean; refuse: boolean; readonly opened: string[] } {
+  const live = new Map<string, MoveEvents>()
   const watches = {
     refuse: false,
     opened: [] as string[],
-    open: (real: string, events: RemovalEvents) => {
-      if (watches.refuse) throw new Error('CreateFileW failed (Windows error 5)')
+    open: (real: string, events: MoveEvents) => {
+      if (watches.refuse) throw new Error('D:\\share is on FAT32, not NTFS')
       if (live.has(real)) throw new Error(`${real} is watched twice`)
       live.set(real, events)
       watches.opened.push(real)
-      return { check: () => undefined, close: () => void live.delete(real) }
+      return { check: () => undefined, close: () => void live.delete(real), cost: { lookups: 0, busyMs: 0, notes: 0 } }
     },
-    remove: (folder: string, path?: string) => live.get(folder)?.removed(path),
+    move: (folder: string, path: string) => live.get(folder)?.moved(path),
+    unknown: (folder: string) => live.get(folder)?.unknown("more changed in it at once than Windows' notes could hold"),
     fail: (folder: string) => {
       const events = live.get(folder)
       live.delete(folder)
@@ -77,7 +81,7 @@ function keeper(backend: AclBackend, { scan, groupSid = GROUP, lockStepMs, stopp
   cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
   const logs: string[] = []
   const access = new WindowsProjectAccess({
-    watchRemovals: watches.open,
+    watchMoves: watches.open,
     backend,
     ids: async () => ({ groupSid, personSid: PERSON }),
     stateDir,
@@ -350,7 +354,7 @@ describe("the live tests' shorter timers (FIELDBOOK_WINDOWS_SHORTER_TIMERS)", ()
     expect(shorter.timers).toEqual({ rotateEveryMs: SHORTER_TIMER_FLOORS.rotateEveryMs, heldCheckMs: SHORTER_TIMER_FLOORS.heldCheckMs, retryMs: SHORTER_TIMER_FLOORS.retryMs })
     expect(shorter.notes.join('\n')).toMatch(/rotateEveryMs 10000 ms \(Fieldbook's own: 120000 ms; never shorter than 10000 ms\)/)
     // Each floor is under, and each value at most, Fieldbook's own.
-    for (const [key, floor] of Object.entries(SHORTER_TIMER_FLOORS)) expect(floor).toBeLessThan({ rotateEveryMs: ROTATE_EVERY_MS, heldCheckMs: HELD_CHECK_MS, retryMs: ROTATE_RETRY_MS }[key] ?? 0)
+    for (const [key, floor] of Object.entries(SHORTER_TIMER_FLOORS)) expect(floor).toBeLessThan({ rotateEveryMs: ROTATE_EVERY_MS, heldCheckMs: HELD_CHECK_MS, retryMs: ROTATE_RETRY_MS, watchIdleMs: WATCH_IDLE_MS }[key] ?? 0)
   })
 
   it('passes over what it does not take, and says so; nothing for no value', () => {
@@ -364,13 +368,17 @@ describe("the live tests' shorter timers (FIELDBOOK_WINDOWS_SHORTER_TIMERS)", ()
     expect(shorterTimers('rotateEveryMs=30000,rotateEveryMs=900000').timers).toEqual({ rotateEveryMs: ROTATE_EVERY_MS })
   })
 
-  it('makes an idle folder get its next generation on the shorter timer', async () => {
+  it('makes an idle folder get its second new generation for moves out on the shorter timer', async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     let clock = 1_000_000
-    const { access } = keeper(backend, { ...shorterTimers('rotateEveryMs=20000').timers, now: () => clock, runningCommands: async () => [] })
+    const { access, watches } = keeper(backend, { ...shorterTimers('rotateEveryMs=20000').timers, now: () => clock, runningCommands: async () => [] })
     await access.open()
     await access.started(PROJECT, 's1')
     await access.stopped(PROJECT, 's1')
+    watches.move(PROJECT, 'one.txt')
+    clock += MOVE_SETTLE_MS
+    await access.rotateIdle()
+    watches.move(PROJECT, 'two.txt')
     const one = access.record.projects[0]?.generation
     clock += 19_999
     await access.rotateIdle()
@@ -396,7 +404,7 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
     let clock = 1_000_000
     let running: RunningCommand[] = []
     const notes = new WindowsCommandNotes()
-    const { access, stateDir, marker } = keeper(watched, { now: () => clock, runningCommands: async () => running, notes, heldCheckMs: 60_000_000 })
+    const { access, stateDir, marker, watches } = keeper(watched, { now: () => clock, runningCommands: async () => running, notes, heldCheckMs: 60_000_000 })
     await access.open()
     await access.started(PROJECT, 's1')
     const one = access.record.projects[0]?.generation
@@ -408,14 +416,15 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
     expect(access.record.projects[0]?.generation).toBe(one)
     expect(writes).not.toContain(PROJECT)
     await access.stopped(PROJECT, 's2')
-    // Idle, but not for long enough: kept.
-    clock += ROTATE_EVERY_MS - 1
+    // Idle, nothing moved out: kept, however long.
+    clock += ROTATE_EVERY_MS * 10
     await access.rotateIdle()
     expect(access.record.projects[0]?.generation).toBe(one)
-    // Long enough, and a command of the folder still runs (a background one): a new generation all the same (F-R4-
-    // ROTATE-1), in one write; the old SID's entry stays on the folder for that command (held, recorded), and the
+    // Something moved out, and a command of the folder still runs (a background one): a new generation all the same
+    // (F-R4-ROTATE-1), in one write; the old SID's entry stays on the folder for that command (held, recorded), and the
     // folder is stale again (no session). The panel is told of the command.
-    clock += 1
+    watches.move(PROJECT, 'moved.txt')
+    clock += MOVE_SETTLE_MS
     running = [command(one)]
     writes.length = 0
     await access.rotateIdle()
@@ -508,16 +517,18 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
 
   it('gives an idle folder its next generation on a timer, and none once the supervisor stops', async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
-    const { access } = keeper(backend, { rotateEveryMs: 30, runningCommands: async () => [] })
+    const { access, watches } = keeper(backend, { moveSettleMs: 30, runningCommands: async () => [] })
     await access.open()
     await access.started(PROJECT, 's1')
     const one = access.record.projects[0]?.generation
     await access.stopped(PROJECT, 's1')
+    watches.move(PROJECT, 'moved.txt')
     await new Promise((resolve) => setTimeout(resolve, 150))
     await access.settled()
     const two = access.record.projects[0]?.generation
     expect(two).not.toBe(one)
     await access.started(PROJECT, 's2')
+    watches.move(PROJECT, 'moved-again.txt')
     access.close()
     await access.stopped(PROJECT, 's2')
     await new Promise((resolve) => setTimeout(resolve, 150))
@@ -531,14 +542,15 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
     const flaky: AclBackend = { ...backend, write: async (path, change) => (refuse && path === PROJECT ? Promise.reject(new Error('the supervisor was stopped')) : backend.write(path, change)) }
     let clock = 1_000_000
     let running: RunningCommand[] = []
-    const { access, stateDir, marker } = keeper(flaky, { now: () => clock, runningCommands: async () => running, retryMs: 60_000_000, heldCheckMs: 60_000_000 })
+    const { access, stateDir, marker, watches } = keeper(flaky, { now: () => clock, runningCommands: async () => running, retryMs: 60_000_000, heldCheckMs: 60_000_000 })
     await access.open()
     await access.started(PROJECT, 's1')
     await access.stopped(PROJECT, 's1')
     const one = access.record.projects[0]?.generation
     refuse = true
     running = [command(one)]
-    clock += ROTATE_EVERY_MS
+    watches.move(PROJECT, 'moved.txt')
+    clock += MOVE_SETTLE_MS
     await access.rotateIdle()
     expect(marker(PROJECT)).toMatch(/^failed /)
     const kept = await readAccessRecord(accessRecordFile(stateDir))
@@ -795,13 +807,14 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     let clock = 1_000_000
     let running: RunningCommand[] = []
-    const { access, stateDir, logs } = keeper(backend, { now: () => clock, runningCommands: async () => running, heldCheckMs: 60_000_000 })
+    const { access, stateDir, logs, watches } = keeper(backend, { now: () => clock, runningCommands: async () => running, heldCheckMs: 60_000_000 })
     await access.open()
     await access.started(PROJECT, 's1')
     const one = access.record.projects[0]?.generation
     await access.stopped(PROJECT, 's1')
     running = [command(one)]
-    clock += ROTATE_EVERY_MS
+    watches.move(PROJECT, 'moved.txt')
+    clock += MOVE_SETTLE_MS
     await access.rotateIdle()
     expect(access.record.projects[0]?.held).toHaveLength(1)
     // Another process takes it all back and out of the record.
@@ -809,6 +822,7 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
     await writeAccessRecord(accessRecordFile(stateDir), { v: 1, projects: [], reads: [] })
     running = []
     await access.checkHeld()
+    watches.move(PROJECT, 'moved-again.txt')
     clock += ROTATE_EVERY_MS
     await access.rotateIdle()
     expect(backend.state.get(PROJECT)).toBe(BEFORE)
@@ -829,8 +843,8 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
     const generations: string[] = [String(access.record.projects[0]?.generation)]
     for (let at = 0; at <= MAX_HELD; at += 1) {
       running.push(command(generations.at(-1)))
-      // Idle all along: the idle renewal, then one more for each removal its watch tells of (backing off).
-      if (at > 0) watches.remove(PROJECT, `moved-${String(at)}.txt`)
+      // Idle all along: one renewal for each move out its watch tells of (backing off).
+      watches.move(PROJECT, `moved-${String(at)}.txt`)
       clock += ROTATE_EVERY_MS * IDLE_BACKOFF_MOST
       await access.rotateIdle()
       generations.push(String(access.record.projects[0]?.generation))
@@ -1029,79 +1043,130 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
   })
 })
 
-describe('renewal while idle, and what is moved out meanwhile (F-R5-ROTATE-1)', () => {
+describe('what leaves a folder: moved out, or deleted (move-watch.ts)', () => {
+  const ROOT = 'C:\\Users\\you\\proj'
+  const change = (action: number, fileId: number, name: string): NameChange => ({ action, fileId: BigInt(fileId), name })
+  const classify = (changes: readonly NameChange[], found: Record<number, Existence>, budget = { left: 100 }) => classifyChanges(changes, { exists: (id) => found[Number(id)] ?? { state: 'gone' }, inside: (path) => insideFolder(ROOT, path), budget })
+
+  it('a deleted file or folder (its ID found nowhere) is nothing; one still on the volume outside the folder is moved out', () => {
+    expect(classify([change(FILE_ACTION.removed, 1, 'gone.txt'), change(FILE_ACTION.removed, 2, 'dir\\gone')], {}).moved).toEqual([])
+    expect(classify([change(FILE_ACTION.removed, 3, 'secret.txt')], { 3: { state: 'names', names: ['C:\\Users\\you\\outside\\secret.txt'] } }).moved).toEqual(['secret.txt'])
+    // A folder moved out (one note, for it alone).
+    expect(classify([change(FILE_ACTION.renamedOld, 4, 'src')], { 4: { state: 'names', names: ['C:\\Users\\you\\elsewhere\\src'] } }).moved).toEqual(['src'])
+  })
+
+  it("a rename or a move inside the folder is nothing: in one batch (not looked for), or found later with its every name inside", () => {
+    const lookups: bigint[] = []
+    const outcome = classifyChanges([change(FILE_ACTION.renamedOld, 5, 'a.txt'), change(FILE_ACTION.renamedNew, 5, 'b.txt'), change(FILE_ACTION.removed, 6, 'x\\c.txt'), change(FILE_ACTION.added, 6, 'y\\c.txt')], { exists: (id) => (lookups.push(id), { state: 'gone' }), inside: (path) => insideFolder(ROOT, path), budget: { left: 100 } })
+    expect(outcome).toEqual({ moved: [], lookups: 0 })
+    expect(lookups).toEqual([])
+    expect(classify([change(FILE_ACTION.renamedOld, 7, 'old-name')], { 7: { state: 'names', names: [`${ROOT}\\new-name`] } }).moved).toEqual([])
+    // Moved in and out again in one batch: out.
+    expect(classify([change(FILE_ACTION.added, 8, 'came.txt'), change(FILE_ACTION.removed, 8, 'came.txt')], { 8: { state: 'names', names: ['D:\\other\\came.txt'] } }).moved).toEqual(['came.txt'])
+  })
+
+  it("an editor's save (write a temporary file, rename it over the file) is nothing: the old file is deleted, the new one is in the folder", () => {
+    const save = [change(FILE_ACTION.added, 10, 'main.ts.tmp'), change(FILE_ACTION.removed, 9, 'main.ts'), change(FILE_ACTION.renamedOld, 10, 'main.ts.tmp'), change(FILE_ACTION.renamedNew, 10, 'main.ts')]
+    expect(classify(save, { 10: { state: 'names', names: [`${ROOT}\\main.ts`] } }).moved).toEqual([])
+  })
+
+  it("a hard link's name removed: nothing while every name it has left is in the folder; moved out where one is outside, or its names cannot be read", () => {
+    expect(classify([change(FILE_ACTION.removed, 11, 'link-a')], { 11: { state: 'names', names: [`${ROOT}\\link-b`] } }).moved).toEqual([])
+    expect(classify([change(FILE_ACTION.removed, 12, 'link-a')], { 12: { state: 'names', names: [`${ROOT}\\link-b`, 'C:\\Users\\you\\store\\x'] } }).moved).toEqual(['link-a'])
+    expect(classify([change(FILE_ACTION.removed, 13, 'link-a')], { 13: { state: 'names', names: [] } }).moved).toEqual(['link-a'])
+  })
+
+  it('what cannot be told (refused, deleted but still held open) counts as moved out; more than the budget at once is unknown, none looked for', () => {
+    expect(classify([change(FILE_ACTION.removed, 14, 'held.txt')], { 14: { state: 'unknown', why: 'Windows error 5' } }).moved).toEqual(['held.txt'])
+    const budget = { left: 2 }
+    const lookups: bigint[] = []
+    const many = classifyChanges([1, 2, 3].map((id) => change(FILE_ACTION.removed, 100 + id, `f${String(id)}`)), { exists: (id) => (lookups.push(id), { state: 'gone' }), inside: () => true, budget })
+    expect(many.unknown).toMatch(/3 names left the folder at once/)
+    expect(lookups).toEqual([])
+    expect(budget.left).toBe(0)
+    expect(insideFolder('C:\\a\\b', '\\\\?\\C:\\A\\B\\c')).toBe(true)
+    expect(insideFolder('C:\\a\\b', 'C:\\a\\bc')).toBe(false)
+  })
+})
+
+describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)', () => {
   const generation = (access: WindowsProjectAccess): string | undefined => access.record.projects[0]?.generation
 
-  it('renews an idle folder once it has been idle two minutes (from when its last session stopped, not from its last generation)', async () => {
-    expect(ROTATE_EVERY_MS).toBe(2 * 60_000)
+  it('a folder that stays idle with nothing moved out keeps its generation (no renewal on a timer); a move out while idle renews it once its moves settle, once', async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const writes: string[] = []
+    const counted: AclBackend = { ...backend, write: async (path, change) => (writes.push(path), backend.write(path, change)) }
     let clock = 1_000_000
-    const { access, logs } = keeper(backend, { now: () => clock, runningCommands: async () => [] })
+    const { access, watches, logs } = keeper(counted, { now: () => clock, runningCommands: async () => [] })
     await access.open()
     await access.started(PROJECT, 's1')
     const one = generation(access)
-    // A session that ran for five minutes: its end does not renew the folder at once (a prompt that follows soon
-    // would wait for it), but two minutes later.
     clock += 5 * 60_000
     await access.stopped(PROJECT, 's1')
-    expect(logs.some((line) => line.includes(`${PROJECT}: no session runs there now: its permissions are renewed once it has been idle 120 s`))).toBe(true)
-    clock += ROTATE_EVERY_MS - 1
+    clock += 60 * 60_000 - 1
+    await access.rotateIdle()
+    expect(generation(access)).toBe(one)
+    writes.length = 0
+    watches.move(PROJECT, 'secret.txt')
+    expect(logs.some((line) => line.includes('secret.txt was moved out of it, so its permissions are renewed again'))).toBe(true)
+    clock += MOVE_SETTLE_MS - 1
     await access.rotateIdle()
     expect(generation(access)).toBe(one)
     clock += 1
+    await access.rotateIdle()
+    const two = generation(access)
+    expect(two).not.toBe(one)
+    expect(writes.filter((path) => path === PROJECT)).toHaveLength(1)
+    clock += 60 * 60_000
+    await access.rotateIdle()
+    expect(generation(access)).toBe(two)
+    access.close()
+  })
+
+  it('by its timers: a move out while idle gives exactly one renewal, and none after', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access, watches } = keeper(backend, { moveSettleMs: 20, runningCommands: async () => [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    await access.stopped(PROJECT, 's1')
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    await access.settled()
+    expect(generation(access)).toBe(one)
+    watches.move(PROJECT, 'secret.txt')
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await access.settled()
+    const two = generation(access)
+    expect(two).not.toBe(one)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await access.settled()
+    expect(generation(access)).toBe(two)
+    access.close()
+  })
+
+  it('a move out during a session renews the folder as soon as that session ends (its moves settled), not two minutes later', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let clock = 1_000_000
+    const { access, watches, logs } = keeper(backend, { now: () => clock, runningCommands: async () => [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    expect(watches.isOpen(PROJECT)).toBe(true)
+    clock += 30_000
+    watches.move(PROJECT, 'moved-during.txt')
+    expect(logs.some((line) => line.includes('moved-during.txt was moved out of it, so its permissions are renewed once the session there ends'))).toBe(true)
+    // Not while the session runs.
+    clock += 60_000
+    await access.rotateIdle()
+    expect(generation(access)).toBe(one)
+    await access.stopped(PROJECT, 's1')
+    expect(logs.some((line) => line.includes(`${PROJECT}: no session runs there now: renewed soon`))).toBe(true)
     await access.rotateIdle()
     expect(generation(access)).not.toBe(one)
     access.close()
   })
 
-  it('renews a folder that stays idle with nothing removed in it once, never again (by its timer, or asked)', async () => {
-    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
-    const writes: string[] = []
-    const counted: AclBackend = { ...backend, write: async (path, change) => (writes.push(path), backend.write(path, change)) }
-    const { access } = keeper(counted, { rotateEveryMs: 30, runningCommands: async () => [] })
-    await access.open()
-    await access.started(PROJECT, 's1')
-    const one = generation(access)
-    await access.stopped(PROJECT, 's1')
-    writes.length = 0
-    await new Promise((resolve) => setTimeout(resolve, 400))
-    await access.settled()
-    const two = generation(access)
-    expect(two).not.toBe(one)
-    expect(writes.filter((path) => path === PROJECT)).toHaveLength(1)
-    // Idle on, nothing removed: its timer gives it no other, nor does asking.
-    await new Promise((resolve) => setTimeout(resolve, 400))
-    for (let at = 0; at < 3; at += 1) await access.rotateIdle()
-    await access.settled()
-    expect(generation(access)).toBe(two)
-    expect(writes.filter((path) => path === PROJECT)).toHaveLength(1)
-    access.close()
-  })
-
-  it('a removal while idle, after the idle renewal, gives exactly one more (on its timer), and none after', async () => {
-    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
-    const { access, watches, logs } = keeper(backend, { rotateEveryMs: 30, runningCommands: async () => [] })
-    await access.open()
-    await access.started(PROJECT, 's1')
-    await access.stopped(PROJECT, 's1')
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    await access.settled()
-    const renewed = generation(access)
-    // The person moves files out while no session runs: told by the watch, each of them.
-    watches.remove(PROJECT, 'secret.txt')
-    watches.remove(PROJECT, 'src\\old')
-    expect(logs.some((line) => line.includes('secret.txt was removed or renamed in it while it was idle'))).toBe(true)
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    await access.settled()
-    const again = generation(access)
-    expect(again).not.toBe(renewed)
-    await new Promise((resolve) => setTimeout(resolve, 400))
-    await access.settled()
-    expect(generation(access)).toBe(again)
-    access.close()
-  })
-
-  it('a session that begins after a removal while idle that no renewal covers yet renews the folder first; one after none keeps its generation', async () => {
+  it('a session that begins while a renewal for a move out is due renews first; one after a delete (nothing told) keeps the generation', async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     let clock = 1_000_000
     const { access, watches, marker, logs } = keeper(backend, { now: () => clock, runningCommands: async () => [] })
@@ -1109,32 +1174,46 @@ describe('renewal while idle, and what is moved out meanwhile (F-R5-ROTATE-1)', 
     await access.started(PROJECT, 's1')
     const one = generation(access)
     await access.stopped(PROJECT, 's1')
-    // Idle a minute, nothing removed: the next session keeps the generation (no renewal at each prompt).
+    // Files deleted, renamed, saved over while the person types: the watch tells nothing of them; the next turn keeps.
     clock += 60_000
     await access.started(PROJECT, 's2')
     expect(generation(access)).toBe(one)
     await access.stopped(PROJECT, 's2')
-    // Idle long enough: renewed; then something is moved out, and a session begins before the next renewal.
-    clock += ROTATE_EVERY_MS
-    await access.rotateIdle()
+    clock += 1000
+    watches.move(PROJECT, 'moved-out.txt')
+    await access.started(PROJECT, 's3')
     const two = generation(access)
     expect(two).not.toBe(one)
-    clock += 10_000
-    watches.remove(PROJECT, 'moved-out.txt')
-    await access.started(PROJECT, 's3')
-    const three = generation(access)
-    expect(three).not.toBe(two)
-    expect(marker(PROJECT)).toBe(`ready ${String(three)}\n`)
-    expect(logs.some((line) => line.includes('renewed before this session\'s commands run: something in it was removed or renamed while it was idle'))).toBe(true)
+    expect(marker(PROJECT)).toBe(`ready ${String(two)}\n`)
+    expect(logs.some((line) => line.includes("renewed before this session's commands run: moved-out.txt was moved out of it"))).toBe(true)
     await access.stopped(PROJECT, 's3')
-    // Covered: the session after that one keeps it.
-    clock += 1000
     await access.started(PROJECT, 's4')
-    expect(generation(access)).toBe(three)
+    expect(generation(access)).toBe(two)
     access.close()
   })
 
-  it('a removal told of while a renewal runs counts toward the next one (it may have been moved out after the new SID reached it)', async () => {
+  it('what its watch cannot tell (its notes overflowed, too many at once: an npm install) renews the folder once the session ends, and first at the next where that has not come', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let clock = 1_000_000
+    const { access, watches, logs } = keeper(backend, { now: () => clock, runningCommands: async () => [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    watches.unknown(PROJECT)
+    expect(logs.some((line) => line.includes("what left it could not be told: more changed in it at once than Windows' notes could hold"))).toBe(true)
+    await access.stopped(PROJECT, 's1')
+    await access.started(PROJECT, 's2')
+    const two = generation(access)
+    expect(two).not.toBe(one)
+    await access.stopped(PROJECT, 's2')
+    watches.unknown(PROJECT)
+    clock += MOVE_SETTLE_MS
+    await access.rotateIdle()
+    expect(generation(access)).not.toBe(two)
+    access.close()
+  })
+
+  it('a move out told while a renewal runs counts toward the next one (it may have left after the new SID reached it)', async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     let clock = 1_000_000
     let during: (() => void) | undefined
@@ -1143,8 +1222,9 @@ describe('renewal while idle, and what is moved out meanwhile (F-R5-ROTATE-1)', 
     await access.open()
     await access.started(PROJECT, 's1')
     await access.stopped(PROJECT, 's1')
-    during = () => watches.remove(PROJECT, 'moved-meanwhile.txt')
-    clock += ROTATE_EVERY_MS
+    watches.move(PROJECT, 'first.txt')
+    during = () => watches.move(PROJECT, 'moved-meanwhile.txt')
+    clock += MOVE_SETTLE_MS
     await access.rotateIdle()
     during = undefined
     const renewed = generation(access)
@@ -1153,101 +1233,118 @@ describe('renewal while idle, and what is moved out meanwhile (F-R5-ROTATE-1)', 
     access.close()
   })
 
-  it('passes over what is removed in a .git it protects (git renames its files all the time), not in one it does not', async () => {
+  it('repeated moves out while it stays idle back off: the second renewal no sooner than two minutes after the first', async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     let clock = 1_000_000
     const { access, watches } = keeper(backend, { now: () => clock, runningCommands: async () => [] })
     await access.open()
     await access.started(PROJECT, 's1')
     await access.stopped(PROJECT, 's1')
-    clock += ROTATE_EVERY_MS
+    watches.move(PROJECT, 'one.txt')
+    clock += MOVE_SETTLE_MS
     await access.rotateIdle()
-    const renewed = generation(access)
-    watches.remove(PROJECT, '.git\\index.lock')
-    watches.remove(PROJECT, '.GIT\\refs\\heads\\main.lock')
-    await access.started(PROJECT, 's2')
-    expect(generation(access)).toBe(renewed)
-    await access.stopped(PROJECT, 's2')
-    clock += ROTATE_EVERY_MS
+    const first = generation(access)
+    watches.move(PROJECT, 'two.txt')
+    clock += MOVE_SETTLE_MS
     await access.rotateIdle()
-    const next = generation(access)
-    watches.remove(PROJECT, 'vendor\\.git\\HEAD')
-    await access.started(PROJECT, 's3')
-    expect(generation(access)).not.toBe(next)
+    expect(generation(access)).toBe(first)
+    clock += ROTATE_EVERY_MS - MOVE_SETTLE_MS
+    await access.rotateIdle()
+    expect(generation(access)).not.toBe(first)
     access.close()
   })
 
-  it('watches a folder only while idle: one watch, opened when its last session stops, closed when a session begins, when it is forgotten and when the supervisor stops', async () => {
-    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [OTHER]: BEFORE, [`${OTHER}\\.git`]: BEFORE })
-    const { access, watches } = keeper(backend, { runningCommands: async () => [] })
+  it('passes over a move out of a .git it protects (what leaves it keeps the deny), not out of one it does not', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const clock = 1_000_000
+    const { access, watches } = keeper(backend, { now: () => clock, runningCommands: async () => [] })
     await access.open()
     await access.started(PROJECT, 's1')
-    await access.started(PROJECT, 's2')
-    expect(watches.isOpen(PROJECT)).toBe(false)
+    const one = generation(access)
     await access.stopped(PROJECT, 's1')
-    expect(watches.isOpen(PROJECT)).toBe(false)
+    watches.move(PROJECT, '.git\\objects\\pack')
+    await access.started(PROJECT, 's2')
+    expect(generation(access)).toBe(one)
     await access.stopped(PROJECT, 's2')
+    watches.move(PROJECT, 'vendor\\.git\\HEAD')
+    await access.started(PROJECT, 's3')
+    expect(generation(access)).not.toBe(one)
+    access.close()
+  })
+
+  it('watches a folder from its first session on, through its sessions, one watch; closed once idle an hour (the next session renews first, watched again), at Forget and when the supervisor stops', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [OTHER]: BEFORE, [`${OTHER}\\.git`]: BEFORE })
+    const { access, watches, logs } = keeper(backend, { runningCommands: async () => [], watchIdleMs: 100 })
+    await access.open()
+    expect(watches.isOpen(PROJECT)).toBe(false)
+    await access.started(PROJECT, 's1')
+    await access.started(PROJECT, 's2')
     expect(watches.isOpen(PROJECT)).toBe(true)
+    await access.stopped(PROJECT, 's1')
+    await access.stopped(PROJECT, 's2')
     expect(access.watching(PROJECT)).toBe(true)
     await access.started(PROJECT, 's3')
-    expect(watches.isOpen(PROJECT)).toBe(false)
+    const kept = generation(access)
     await access.stopped(PROJECT, 's3')
-    expect(watches.opened).toEqual([PROJECT, PROJECT])
+    expect(watches.opened).toEqual([PROJECT])
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    expect(watches.isOpen(PROJECT)).toBe(false)
+    expect(logs.some((line) => line.includes('no longer watched (the folders above it can be renamed again)'))).toBe(true)
+    await access.started(PROJECT, 's4')
+    expect(generation(access)).not.toBe(kept)
+    expect(watches.isOpen(PROJECT)).toBe(true)
+    expect(logs.some((line) => line.includes("renewed before this session's commands run: it was not watched for a while"))).toBe(true)
+    await access.stopped(PROJECT, 's4')
     expect(await access.forget(PROJECT)).toEqual([])
     expect(watches.isOpen(PROJECT)).toBe(false)
-    await access.started(OTHER, 's4')
-    await access.stopped(OTHER, 's4')
+    await access.started(OTHER, 's5')
+    await access.stopped(OTHER, 's5')
     expect(watches.isOpen(OTHER)).toBe(true)
     access.close()
     expect(watches.isOpen(OTHER)).toBe(false)
   })
 
-  it('where a folder cannot be watched, or its watch fails, its next session renews it first; watched again before its next renewal', async () => {
+  it("where a folder cannot be watched (not NTFS), doctor says so and each session there renews first; a watch that fails makes the next session renew first, and is opened again", async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
     let clock = 1_000_000
-    const { access, watches, logs } = keeper(backend, { now: () => clock, runningCommands: async () => [] })
+    const watches = fakeWatches()
+    watches.refuse = true
+    const { access, logs } = keeper(backend, { now: () => clock, runningCommands: async () => [], watches })
     await access.open()
     await access.started(PROJECT, 's1')
-    watches.refuse = true
+    expect(access.findings().map((finding) => finding.code)).toContain('windows-access-unwatched')
+    expect(logs.some((line) => line.includes('could not be watched for what is moved out of it'))).toBe(true)
+    const one = generation(access)
     await access.stopped(PROJECT, 's1')
-    expect(logs.some((line) => line.includes('could not be watched while idle'))).toBe(true)
-    clock += ROTATE_EVERY_MS
-    await access.rotateIdle()
-    const renewed = generation(access)
+    clock += 1000
     await access.started(PROJECT, 's2')
-    const after = generation(access)
-    expect(after).not.toBe(renewed)
-    watches.refuse = false
+    const two = generation(access)
+    expect(two).not.toBe(one)
     await access.stopped(PROJECT, 's2')
-    expect(watches.isOpen(PROJECT)).toBe(true)
-    // Its watch fails while idle: due again, and its next session renews first.
-    watches.fail(PROJECT)
-    expect(logs.some((line) => line.includes('its watch while idle stopped'))).toBe(true)
+    watches.refuse = false
     await access.started(PROJECT, 's3')
-    const third = generation(access)
-    expect(third).not.toBe(after)
+    const three = generation(access)
+    expect(three).not.toBe(two)
+    expect(access.findings().map((finding) => finding.code)).not.toContain('windows-access-unwatched')
     await access.stopped(PROJECT, 's3')
-    // Failed again, then idle long enough: watched again first, renewed; the next session keeps that generation.
-    watches.fail(PROJECT)
-    clock += ROTATE_EVERY_MS
-    await access.rotateIdle()
-    const fourth = generation(access)
-    expect(fourth).not.toBe(third)
-    expect(watches.isOpen(PROJECT)).toBe(true)
     await access.started(PROJECT, 's4')
-    expect(generation(access)).toBe(fourth)
+    expect(generation(access)).toBe(three)
+    await access.stopped(PROJECT, 's4')
+    watches.fail(PROJECT)
+    expect(logs.some((line) => line.includes('its watch stopped (Windows error 5)'))).toBe(true)
+    await access.started(PROJECT, 's5')
+    expect(generation(access)).not.toBe(three)
+    expect(watches.isOpen(PROJECT)).toBe(true)
     access.close()
   })
 
-  it('without a watch at all, every session after an idle spell renews first (the safe side)', async () => {
+  it('without a watch at all, every session after a pause renews first (the safe side)', async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
-    let clock = 1_000_000
-    const { access } = keeper(backend, { now: () => clock, runningCommands: async () => [], watchRemovals: undefined })
+    const { access } = keeper(backend, { runningCommands: async () => [], watchMoves: undefined })
     await access.open()
     await access.started(PROJECT, 's1')
     const one = generation(access)
     await access.stopped(PROJECT, 's1')
-    clock += 1000
     await access.started(PROJECT, 's2')
     expect(generation(access)).not.toBe(one)
     access.close()

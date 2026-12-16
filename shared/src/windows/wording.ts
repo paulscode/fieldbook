@@ -21,6 +21,11 @@ export const WINDOWS_ACCESS_CODES = {
    * entries held on the folder): they can still write what the person moved out of it since they started. A note.
    */
   olderCommands: 'windows-older-commands',
+  /**
+   * A folder cannot be watched for what is moved out of it (not NTFS, a share): each session there after a pause
+   * renews its permissions first, which a big folder makes wait. A note.
+   */
+  unwatched: 'windows-access-unwatched',
 } as const
 
 /** A command as the note names it: what it runs, where the runner said. */
@@ -64,7 +69,7 @@ export function windowsStoppedCommandsMessage(folder: string, commands: readonly
   return `Stopped ${one ? '1 background command' : `${String(commands.length)} background commands`} from an earlier session in ${folder} (${named(commands)}): files moved out of the folder could still be written through ${one ? 'it' : 'them'}. (The setting fieldbook.windows.stopOlderCommandsOnNewSession is on.)`
 }
 
-type Kind = 'failed' | 'incomplete' | 'left'
+type Kind = 'failed' | 'incomplete' | 'left' | 'unwatched'
 
 /** A finding's message about a folder's permissions. */
 export function windowsAccessMessage(kind: Kind, { folder, detail }: { folder: string; detail: string }): string {
@@ -73,6 +78,8 @@ export function windowsAccessMessage(kind: Kind, { folder, detail }: { folder: s
       return `Fieldbook could not give the sandbox's accounts what they need in ${folder} (${detail}). The agent's commands do not run in that folder until it can; the agent's own file tools still work. Run fieldbook doctor again, or fieldbook setup if the sandbox's accounts were removed.`
     case 'incomplete':
       return `In ${folder}, Fieldbook could not protect or look through everything: ${detail}. Commands are kept from changing each .git and ${topNames()} that Fieldbook could reach; anything it names here may not be.`
+    case 'unwatched':
+      return `Fieldbook cannot watch ${folder} for files and folders moved out of it (${detail}), so it renews that folder's permissions before the agent's commands run there after each pause, which takes a few seconds in a big folder.`
     case 'left':
       return `Uninstall could not take back all of Fieldbook's permissions on your folders: ${detail}. They only let Fieldbook's sandbox accounts (gone after uninstall) in, and a Low label; Fieldbook's record of them is kept in its state folder, and fieldbook uninstall tries again.`
   }

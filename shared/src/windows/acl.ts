@@ -11,8 +11,8 @@
 //   folder. A file or folder moved out of the project keeps the entries it inherited there, this one's and the Low
 //   label's (measured on Server 2019: a command of the folder's then wrote it by its path, and through a hard link, a
 //   junction or a symbolic link back into the project, F-R3-SEC3-1). So the folder gets a new generation, a new SID,
-//   when it has been idle two minutes, and again for what is moved out while it is idle (project-access.ts says when,
-//   and how long what was moved out stays writable meanwhile), the
+//   when something is moved out of it (its watch tells a move out from a delete; project-access.ts says when, and how
+//   long what was moved out stays writable meanwhile), the
 //   old SID's entry taken off in the same write as the new one's is added (grantProject, writeRoot): Windows works out
 //   again what everything in the folder inherits, and what was moved out keeps only an SID that no command started
 //   since carries. Where a command of the old generation still runs, its SID's entry is kept on the folder (held:

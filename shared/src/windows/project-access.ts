@@ -41,27 +41,32 @@
 // Code setting fieldbook.windows.stopOlderCommandsOnNewSession writes) a session new to the folder stops such commands
 // (but a running turn's, a Full access one's included, and those whose session dsh did not name).
 // A new generation is given at the folder's first grant; at the first session there since this supervisor started;
-// once the folder has been idle (no session there) for ROTATE_EVERY_MS, two minutes (#rotateIdle, on a timer: once each
-// time it goes idle, so a folder that stays idle with nothing changed is not walked again and again); and for what is
-// moved out while it is idle (F-R5-ROTATE-1). While idle, the folder is watched (#watchIdle: Windows' own notes of the
-// names removed or renamed away in it, at any depth, acl-native.ts watchRemovals; one watch per folder, closed when a
-// session begins there, when it is forgotten and when the supervisor stops): a removal told of after a new generation
-// began (Windows cannot tell a move out from a delete, so each counts) makes the folder due for one more, on the same
-// timer (no sooner than ROTATE_EVERY_MS after the last; each one after that waits twice as long, up to IDLE_BACKOFF_MOST
-// times: a command of the folder still running and building there would otherwise have it walked every two minutes),
-// and a session that begins before it is given renews the folder first (it waits, as at any grant; rarely: only where
-// something was removed in the minutes before). One under a `.git` Fieldbook protects is passed over: what is moved
-// out of it keeps that `.git`'s deny entry. Where the folder cannot be watched, or its watch fails (the folder gone, a
-// drive unplugged; an overflow of Windows' notes counts as a removal), its next session renews it first: Fieldbook
-// cannot know then what left it. So what the person moves out of a folder is writable by its later commands only when
-// it was moved out while a session was working there (or a command started before still runs: above), until that
-// session has ended and the folder has been idle about two minutes, or the agent restarts; what is moved out while no
-// session works there never is. Never renewed while a session runs a turn there but at its first since the supervisor
-// started (or to finish one begun and not finished, after a removal while idle, or for the setting where no other
-// session runs there): a renewal walks the whole folder (40 s for 100,000 files on Server 2019), which at each turn
-// would keep a JavaScript project's commands waiting. A session that begins while a renewal runs waits on `pending`,
-// as at any grant. A new generation begun and not finished (its write refused, the lock not had) is never given up for
-// the one before: the folder is not ready until one is finished, tried again on the timer and at the next session.
+// and for what is moved out of it (F-R5-ROTATE-1). From its first session in this supervisor on, the folder is watched
+// (#watch: Windows' own notes of the names that leave it, at any depth, each with the object's file ID; acl-native.ts
+// watchMoves, move-watch.ts): an object whose name left is looked for by its ID, and only one still on the volume
+// under a name outside the folder counts (moved out); a delete, a rename or a move inside the folder, an editor's save
+// (a temporary file renamed over the file), a hard link's name removed while its other names are in the folder count
+// for nothing. A move out seen while a session works there makes the folder due once that session ends; one seen while
+// idle, MOVE_SETTLE_MS after the moves (MOVE_SETTLE_MOST_MS at most); the second and later of an idle spell no sooner
+// than ROTATE_EVERY_MS after the one before, doubling up to IDLE_BACKOFF_MOST times (#idleDueAt); and a session that
+// begins while one is due renews the folder first (it waits, as at any grant). One out of a `.git` Fieldbook protects
+// is passed over: it keeps that `.git`'s deny entry. What the watch cannot tell (Windows' notes overflowed, more than
+// LOOKUPS_PER_MINUTE objects to look for, one that cannot be opened or whose names cannot be read) counts as moved
+// out: the folder is renewed once its session ends. Where the folder cannot be watched (not NTFS, whose file IDs name
+// one object for good: a share, FAT, ReFS) doctor says so, and each session there after a pause renews it first; a
+// watch that fails, too (blind). The watch is one per folder, closed when the folder has been idle WATCH_IDLE_MS (an
+// hour: it keeps the folders above it from being renamed or moved), when it is forgotten and when the supervisor
+// stops; the next session there renews first and watches it again. So what the person moves out of a folder is
+// writable by its later commands only when it was moved out while a session was working there (or a command started
+// before still runs: above), until that session has ended and the folder has been renewed (seconds; under a minute
+// for 100,000 files); what is moved out while no session works there is renewed away before the next session's
+// commands run; deletes never renew it. A folder is not renewed on a timer any more (the two-minute idle renewal of
+// before): its watch says when something left it. Never renewed while a session runs a turn there but at its first
+// since the supervisor started (or to finish one begun and not finished, for a move out, or for the setting where no
+// other session runs there): a renewal walks the whole folder (40 s for 100,000 files on Server 2019). A session that
+// begins while a renewal runs waits on `pending`, as at any grant. A new generation begun and not finished (its write
+// refused, the lock not had) is never given up for the one before: the folder is not ready until one is finished,
+// tried again on the timer and at the next session.
 // The new SID is recorded (pendingProjectSid, its entries in the record's root) before it is written, so that Forget
 // and uninstall take it back even when the write is cut short; the next grant takes its entry off and keeps the last
 // whole generation. A record from before generations has none: its folder gets one at the next session's start.
@@ -90,7 +95,7 @@ import type { LinkedFiles } from '../linked-files.ts'
 import { isGeneration, newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NAME, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
 import { commandLabel, WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
 import type { OlderCommand, StopOutcome, WindowsCommandNotes } from './older-commands.ts'
-import type { RemovalEvents, RemovalWatch } from './acl-native.ts'
+import type { MoveEvents, MoveWatch } from './acl-native.ts'
 import { parseWindowsCommandLine, windowsProcesses } from '../agent/windows-processes.ts'
 
 /** The control request a window sends for "Forget this folder" (the supervisor answers it; forgetWindowsFolder asks). */
@@ -100,17 +105,26 @@ export const WINDOWS_FORGET_REQUEST = 'windows-forget'
 export const RUNNER_NOTES_PER_CHECK = 20
 
 /**
- * How long a folder is idle (no session there) before it is given a new generation (F-R3-SEC3-1, F-R5-ROTATE-1), and
- * the least time between two of its new generations while it stays idle.
+ * While a folder stays idle, the least time between two of its new generations for moves out (the first comes as soon
+ * as the moves settle, MOVE_SETTLE_MS): each after the second waits twice as long as the one before, up to
+ * IDLE_BACKOFF_MOST times this. A folder its next session finds due renews first all the same.
  */
 export const ROTATE_EVERY_MS = 2 * 60_000
 
-/**
- * While a folder stays idle, each new generation its watch asks for after the first two waits twice as long as the one
- * before, up to this many times ROTATE_EVERY_MS: a folder something keeps removing names in (a command of it still
- * running, building) is not walked every two minutes for good. Its next session renews it first all the same.
- */
+/** The most times ROTATE_EVERY_MS between two new generations for moves out while a folder stays idle. */
 export const IDLE_BACKOFF_MOST = 16
+
+/** How long after the last move out (while idle, or after its session ended) a folder's new generation waits. */
+export const MOVE_SETTLE_MS = 5000
+
+/** The most a folder's new generation for moves out waits for them to settle: moves that go on are not waited out. */
+export const MOVE_SETTLE_MOST_MS = 30_000
+
+/**
+ * How long a folder that stays idle stays watched (F-R5-ROTATE-1): its watch keeps the folders above it from being
+ * renamed or moved, so it is closed after an hour with no session there; the next session there renews it first.
+ */
+export const WATCH_IDLE_MS = 60 * 60_000
 
 /** How soon an idle folder's new generation is tried again where it failed. */
 export const ROTATE_RETRY_MS = 60_000
@@ -137,10 +151,10 @@ export const LOCK_WAIT_MS = 4 * 60_000
 export const SHORTER_TIMERS_VARIABLE = 'FIELDBOOK_WINDOWS_SHORTER_TIMERS'
 
 /** Fieldbook's own value of each timer SHORTER_TIMERS_VARIABLE may shorten: the most it may be. */
-export const TIMER_DEFAULTS = { rotateEveryMs: ROTATE_EVERY_MS, retryMs: ROTATE_RETRY_MS, heldCheckMs: HELD_CHECK_MS } as const
+export const TIMER_DEFAULTS = { rotateEveryMs: ROTATE_EVERY_MS, retryMs: ROTATE_RETRY_MS, heldCheckMs: HELD_CHECK_MS, watchIdleMs: WATCH_IDLE_MS } as const
 
 /** The least each timer may be made, so that what runs on it still has time to (a new generation takes seconds). */
-export const SHORTER_TIMER_FLOORS = { rotateEveryMs: 10_000, retryMs: 2_000, heldCheckMs: 1_000 } as const
+export const SHORTER_TIMER_FLOORS = { rotateEveryMs: 10_000, retryMs: 2_000, heldCheckMs: 1_000, watchIdleMs: 10_000 } as const
 
 export type ShorterTimers = Partial<Record<keyof typeof TIMER_DEFAULTS, number>>
 
@@ -158,7 +172,7 @@ export function shorterTimers(value: string | undefined): { readonly timers: Sho
     const match = /^([A-Za-z]+)=(\d{1,9})$/.exec(text)
     const name = match?.[1]
     if (match === null || name === undefined || !Object.hasOwn(TIMER_DEFAULTS, name)) {
-      notes.push(`${SHORTER_TIMERS_VARIABLE}: "${text.slice(0, 40)}" passed over (it takes rotateEveryMs, retryMs and heldCheckMs, each as name=milliseconds)`)
+      notes.push(`${SHORTER_TIMERS_VARIABLE}: "${text.slice(0, 40)}" passed over (it takes rotateEveryMs, retryMs, heldCheckMs and watchIdleMs, each as name=milliseconds)`)
       continue
     }
     const key = name as keyof typeof TIMER_DEFAULTS
@@ -613,10 +627,14 @@ export interface WindowsProjectAccessOptions {
   /** Where the panel is told of commands of earlier generations, and of those stopped. */
   readonly notes?: WindowsCommandNotes
   /**
-   * Watch an idle folder for names removed or renamed away in it (acl-native.ts watchRemovals; tests give their own).
-   * Without it (or where it throws, or the watch fails), a folder's next session renews it first.
+   * Watch a folder for what is moved out of it (acl-native.ts watchMoves; tests give their own). Without it (or where
+   * it throws, or the watch fails), a folder's next session renews it first.
    */
-  readonly watchRemovals?: ((real: string, events: RemovalEvents) => RemovalWatch) | undefined
+  readonly watchMoves?: ((real: string, events: MoveEvents) => MoveWatch) | undefined
+  /** How long a folder that stays idle stays watched (WATCH_IDLE_MS). */
+  readonly watchIdleMs?: number
+  /** How long after the last move out a new generation waits (MOVE_SETTLE_MS; tests give their own). */
+  readonly moveSettleMs?: number
 }
 
 interface FolderState {
@@ -640,16 +658,21 @@ interface FolderState {
   work: Promise<void>
   /** When its last session stopped (ms); `undefined` while one runs there. */
   idleSince?: number | undefined
-  /** New generations it was given while idle since then (the first is the idle renewal; the next back off). */
+  /** New generations it was given for moves out while idle since then (the second and later back off). */
   idleRenewals?: number
-  /** Its watch while idle (#watchIdle): at most one, closed when a session begins there, or it is forgotten. */
-  watch?: RemovalWatch | undefined
-  /** How many removals its watch has told of (a removal while a renewal runs is the next one's). */
-  removals?: number
-  /** A removal was told of while idle and no new generation begun since covers it: when the first was (ms). */
-  removedSince?: number | undefined
+  /** Its watch (#watch): at most one, from its first session in this supervisor until it has been idle WATCH_IDLE_MS. */
+  watch?: MoveWatch | undefined
+  /** The watch's close once the folder has been idle WATCH_IDLE_MS. */
+  watchTimer?: ReturnType<typeof setTimeout> | undefined
+  /** How many moves out (and notes it could not read) its watch has told of: one told while a renewal runs is the next one's. */
+  moves?: number
   /**
-   * It was not watched for some of the time it was idle (no watch, or one that failed), so what was moved out of it
+   * Something was moved out of it (or its watch could not tell) that no new generation begun since covers: when the
+   * first and the last were told (ms). A new generation is due: soon while idle, at the next session's start at once.
+   */
+  moved?: { readonly since: number; last: number; readonly what: string } | undefined
+  /**
+   * It was not watched for a while (no watch, one that failed, or one closed after an hour idle), so what was moved out
    * then is not known: its next session renews it first.
    */
   blind?: boolean
@@ -759,10 +782,13 @@ export class WindowsProjectAccess {
     const family = root ?? sessionId
     return this.#real(folder).then(async (real) => {
       const state = this.#state(real)
-      // Not idle any more: what its watch has told so far is taken (a removal until now counts), and the watch closed.
-      this.#unwatch(state)
+      // Not idle any more: watched from now (if it was not), what its watch has told so far taken, and kept open.
       state.running.add(sessionId)
       state.idleSince = undefined
+      if (state.watchTimer !== undefined) clearTimeout(state.watchTimer)
+      state.watchTimer = undefined
+      this.#watch(state)
+      state.watch?.check()
       await this.#queue(state, async () => {
         await this.#mark(real, 'pending')
         await this.#rememberRoot(sessionId, family)
@@ -775,13 +801,14 @@ export class WindowsProjectAccess {
         // runs: a command of an earlier generation keeps its generation's entries on the folder (held) until it ends,
         // and every command started from now on has the new one alone. Later sessions keep the folder's.
         const unfinished = this.#find(real)?.pendingProjectSid !== undefined
-        // Renewed first where, while it was idle since its last new generation, something in it was removed or
-        // renamed away (it may have been moved out), or it was not watched all that time: so that what the person moved
-        // out while no session ran there is never writable by this session's commands (F-R5-ROTATE-1).
-        const moved = state.checked && (state.removedSince !== undefined || state.blind === true)
+        // Renewed first where something was moved out of it that no new generation covers yet (or its watch could not
+        // tell), or it was not watched for a while: so that what was moved out before this session is never writable by
+        // its commands (F-R5-ROTATE-1). Deletes and renames inside it never make it due.
+        const moved = state.checked && (state.moved !== undefined || state.blind === true)
         let due = !state.checked || unfinished || moved
-        if (moved && state.checked && !unfinished) this.#options.log(`windows access: ${real}: renewed before this session's commands run: ${state.removedSince !== undefined ? 'something in it was removed or renamed while it was idle' : 'it could not be watched for all the time it was idle'}`)
-        const removalsBefore = state.removals ?? 0
+        if (moved && !unfinished) this.#options.log(`windows access: ${real}: renewed before this session's commands run: ${state.moved !== undefined ? state.moved.what : 'it was not watched for a while'}`)
+        const movesBefore = state.moves ?? 0
+        const watchedBefore = state.watch !== undefined
         // The setting: commands of this generation that another session (not in a running turn) left running are made
         // an earlier generation's, to be stopped below; not while another session runs a turn here.
         if (stopOlder && !due && !(await this.#othersRunIn(state, family))) {
@@ -791,7 +818,7 @@ export class WindowsProjectAccess {
         }
         state.checked = true
         const done = await this.#prepare(folder, real, { rotate: due, after: 'ready' })
-        if (done && due) this.#renewedCovering(state, removalsBefore)
+        if (done && due) this.#renewedCovering(state, movesBefore, watchedBefore)
         if (!done && due) this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
         // Seen only once its start went through: one that failed is still new at its next turn.
         if (done) await this.#rememberSeen(real, family)
@@ -824,11 +851,12 @@ export class WindowsProjectAccess {
       await this.#queue(state, async () => {
         if (state.running.size > 0) return
         await this.#mark(real, 'stale')
-        // Idle from now: watched for what is removed or renamed in it, and renewed once idle ROTATE_EVERY_MS.
+        // Idle from now: renewed soon where something was moved out during the session; watched for an hour more.
         state.idleSince = this.#now()
         state.idleRenewals = 0
-        this.#watchIdle(state)
-        if (this.#find(real) !== undefined) this.#options.log(`windows access: ${real}: no session runs there now: its permissions are renewed once it has been idle ${String(Math.round((this.#options.rotateEveryMs ?? ROTATE_EVERY_MS) / 1000))} s`)
+        state.watch?.check()
+        if (this.#find(real) !== undefined) this.#options.log(`windows access: ${real}: no session runs there now${state.moved !== undefined ? `: renewed soon (${state.moved.what})` : ''}`)
+        this.#closeWatchLater(state)
         this.#scheduleRotation(state)
       })
     })
@@ -889,18 +917,19 @@ export class WindowsProjectAccess {
   }
 
   /**
-   * When an idle folder's next new generation is due, if one is: once it has been idle ROTATE_EVERY_MS (the idle
-   * renewal, once for each time it goes idle), and again where its watch told of a removal since a new generation
-   * began; never sooner than ROTATE_EVERY_MS after its last one (longer after the first two of an idle spell:
-   * IDLE_BACKOFF_MOST). Nothing where none is: a folder that stays idle with nothing removed keeps its generation.
+   * When an idle folder's next new generation is due, if one is: where something was moved out of it that no new
+   * generation covers (or its watch could not tell), MOVE_SETTLE_MS after the last of it (MOVE_SETTLE_MOST_MS after the
+   * first at most), once its session has ended; the second and later of an idle spell no sooner than ROTATE_EVERY_MS
+   * after the one before, doubling (IDLE_BACKOFF_MOST). Nothing where nothing was moved out: an idle folder keeps its
+   * generation (its watch says when it must not).
    */
   #idleDueAt(state: FolderState): number | undefined {
-    if (state.running.size > 0 || state.idleSince === undefined) return undefined
+    if (state.running.size > 0 || state.idleSince === undefined || state.moved === undefined) return undefined
+    const settle = this.#options.moveSettleMs ?? MOVE_SETTLE_MS
     const renewals = state.idleRenewals ?? 0
-    if (renewals > 0 && state.removedSince === undefined) return undefined
-    const every = this.#options.rotateEveryMs ?? ROTATE_EVERY_MS
-    const gap = every * Math.min(IDLE_BACKOFF_MOST, 2 ** Math.max(0, renewals - 1))
-    return Math.max(state.idleSince + every, state.rotatedAt + gap)
+    const settled = Math.min(state.moved.last + settle, state.moved.since + Math.max(settle, MOVE_SETTLE_MOST_MS))
+    const gap = renewals === 0 ? 0 : (this.#options.rotateEveryMs ?? ROTATE_EVERY_MS) * Math.min(IDLE_BACKOFF_MOST, 2 ** (renewals - 1))
+    return Math.max(state.idleSince, settled, state.rotatedAt + gap)
   }
 
   /** When the folder's next new generation is tried: when it is due (#idleDueAt), or `delayMs` from now. */
@@ -917,12 +946,13 @@ export class WindowsProjectAccess {
   }
 
   /**
-   * A new generation for an idle folder (F-R3-SEC3-1): no session runs there, and its last new generation is
-   * ROTATE_EVERY_MS old or more. Marked pending first, so that a command that starts meanwhile waits (and one whose run
-   * file came first is seen, and its generation held); stale again after. A command of the folder that still runs does
-   * not keep it from being given: its generation's entries stay on the folder (held) until it ends, and no command
-   * started from now on has its SID. Not due yet: its held generations are looked at (#checkHeld). Only a folder still
-   * recorded: one another process took out meanwhile (Forget, uninstall) is not granted anew with no session asking.
+   * A new generation for an idle folder (F-R3-SEC3-1, F-R5-ROTATE-1): no session runs there, and something was moved
+   * out of it that no new generation covers, its moves settled (#idleDueAt). Marked pending first, so that a command
+   * that starts meanwhile waits (and one whose run file came first is seen, and its generation held); stale again
+   * after. A command of the folder that still runs does not keep it from being given: its generation's entries stay on
+   * the folder (held) until it ends, and no command started from now on has its SID. Not due: its held generations are
+   * looked at (#checkHeld). Only a folder still recorded: one another process took out meanwhile (Forget, uninstall) is
+   * not granted anew with no session asking.
    */
   async #rotateIdle(state: FolderState): Promise<void> {
     if (this.#closed || this.#options.stopped?.() === true || state.running.size > 0) return
@@ -939,68 +969,87 @@ export class WindowsProjectAccess {
       this.#unwatch(state)
       return
     }
-    // Not watched for a while (its watch failed): watched again from before this new generation begins, which covers
-    // what was moved out until then.
-    if (state.blind === true && state.watch === undefined && this.#watchIdle(state)) state.blind = false
-    const removalsBefore = state.removals ?? 0
+    const movesBefore = state.moves ?? 0
+    const watchedBefore = state.watch !== undefined
     await this.#mark(state.real, 'pending')
     // A new generation that fails (a write refused, the lock not had) is tried again, and the folder is not ready
     // meanwhile: its record says it was begun (pendingProjectSid), which the next session finishes first.
     if (await this.#prepare(record.folder, state.real, { rotate: true, after: 'stale', recorded: true })) {
       state.idleRenewals = (state.idleRenewals ?? 0) + 1
-      this.#renewedCovering(state, removalsBefore)
+      this.#renewedCovering(state, movesBefore, watchedBefore)
       this.#scheduleRotation(state)
     } else this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
     this.#watchHeld(state)
   }
 
   /**
-   * A new generation was given the folder, begun when its watch had told of `removalsBefore` removals: those are
-   * covered (what was moved out before it began keeps only the old SID). One told of since may have been moved out
-   * after Windows carried the new SID to it: still due (#idleDueAt).
+   * A new generation was given the folder, begun when its watch had told of `movesBefore` moves (and was open, or
+   * not): those are covered (what was moved out before it began keeps only the old SID), and, where it was watched
+   * all along, what went unseen before. One told of since may have been moved out after Windows carried the new SID to
+   * it: still due.
    */
-  #renewedCovering(state: FolderState, removalsBefore: number): void {
+  #renewedCovering(state: FolderState, movesBefore: number, watchedBefore: boolean): void {
     state.watch?.check()
-    if ((state.removals ?? 0) === removalsBefore) state.removedSince = undefined
-    else state.removedSince = this.#now()
-    // A session's own renewal covers what went unseen while the folder was idle; a watch open again covers the rest.
-    if (state.running.size > 0) state.blind = false
+    if ((state.moves ?? 0) !== movesBefore) return
+    state.moved = undefined
+    if (watchedBefore && state.watch !== undefined) state.blind = false
   }
 
   /**
-   * Watch an idle, recorded folder for removals (at most one watch for it): what is removed or renamed in it while no
-   * session runs there makes it due for one more new generation, and its next session renews it first. Where it
-   * cannot be watched, its next session renews it first (blind).
+   * Watch a recorded folder (or one about to be granted) for what is moved out of it, from its first session in this
+   * supervisor on (at most one watch for it). Where it cannot be watched, its next session renews it first (blind),
+   * and doctor says why.
    * @returns whether it is watched now.
    */
-  #watchIdle(state: FolderState): boolean {
+  #watch(state: FolderState): boolean {
     if (state.watch !== undefined) return true
-    if (this.#closed || state.running.size > 0 || this.#find(state.real) === undefined) return false
-    const open = this.#options.watchRemovals
-    if (open === undefined) {
-      state.blind = true
-      return false
-    }
+    if (this.#closed) return false
+    state.blind = true
+    const open = this.#options.watchMoves
+    if (open === undefined) return false
     try {
-      state.watch = open(state.real, { removed: (path) => this.#removed(state, path), failed: (why) => this.#watchFailed(state, why) })
+      state.watch = open(state.real, {
+        moved: (path) => this.#moved(state, path, `${path.slice(0, 200)} was moved out of it`),
+        unknown: (why) => this.#moved(state, undefined, why),
+        failed: (why) => this.#watchFailed(state, why),
+        wanted: () => state.moved === undefined,
+      })
+      if (this.#problems.delete(`${keyOf(state.real)}:watch`)) this.#options.onFindings?.(this.findings())
       return true
     } catch (error) {
-      state.blind = true
-      this.#options.log(`windows access: ${state.real}: could not be watched while idle (${messageOf(error)}), so its next session renews its permissions first`)
+      this.#options.log(`windows access: ${state.real}: could not be watched for what is moved out of it (${messageOf(error)}), so each session there after a pause renews its permissions first`)
+      this.#problems.set(`${keyOf(state.real)}:watch`, { code: WINDOWS_ACCESS_CODES.unwatched, message: windowsAccessMessage('unwatched', { folder: state.real, detail: messageOf(error) }), warning: true })
+      this.#options.onFindings?.(this.findings())
       return false
     }
   }
 
-  /** The folder's watch, closed (what it told until now taken first). */
+  /** The watch's close once the folder has been idle WATCH_IDLE_MS: then its next session renews it first. */
+  #closeWatchLater(state: FolderState): void {
+    if (state.watchTimer !== undefined) clearTimeout(state.watchTimer)
+    if (this.#closed || state.watch === undefined) return
+    state.watchTimer = setTimeout(() => {
+      state.watchTimer = undefined
+      if (state.running.size > 0) return
+      this.#unwatch(state)
+      this.#options.log(`windows access: ${state.real}: idle for ${String(Math.round((this.#options.watchIdleMs ?? WATCH_IDLE_MS) / 60_000))} min, so no longer watched (the folders above it can be renamed again); its next session renews its permissions first`)
+    }, this.#options.watchIdleMs ?? WATCH_IDLE_MS)
+    state.watchTimer.unref?.()
+  }
+
+  /** The folder's watch, closed (what it told until now taken first): not watched from now on (blind). */
   #unwatch(state: FolderState): void {
+    if (state.watchTimer !== undefined) clearTimeout(state.watchTimer)
+    state.watchTimer = undefined
     const watch = state.watch
     if (watch === undefined) return
     try {
       watch.check()
     } catch {
-      state.blind = true
+      // Taken as unread: blind below.
     }
     state.watch = undefined
+    state.blind = true
     try {
       watch.close()
     } catch {
@@ -1009,28 +1058,29 @@ export class WindowsProjectAccess {
   }
 
   /**
-   * Its watch told of a name removed or renamed away in the folder while idle (`undefined`: more than it could say).
-   * One under a `.git` Fieldbook protects is passed over: what is moved out of it keeps that `.git`'s deny entry,
-   * inherited (git changes its files by renaming, all the time).
+   * Its watch told of something moved out of the folder (`path`, relative to it), or that it could not tell
+   * (`path` undefined): a new generation is due, soon once no session runs there, and before the next session's
+   * commands at the latest. One out of a `.git` Fieldbook protects is passed over: it keeps that `.git`'s deny entry.
    */
-  #removed(state: FolderState, path: string | undefined): void {
-    if (state.running.size > 0) return
+  #moved(state: FolderState, path: string | undefined, what: string): void {
     if (path !== undefined && this.#underProtectedGit(state.real, path)) return
-    state.removals = (state.removals ?? 0) + 1
-    if (state.removedSince !== undefined) return
-    state.removedSince = this.#now()
-    this.#options.log(`windows access: ${state.real}: ${path === undefined ? 'more was removed or renamed in it than its watch could say' : `${path.slice(0, 200)} was removed or renamed in it`} while it was idle, so its permissions are renewed again (before its next session's commands run, at the latest)`)
+    state.moves = (state.moves ?? 0) + 1
+    const now = this.#now()
+    if (state.moved !== undefined) {
+      state.moved.last = now
+      return
+    }
+    state.moved = { since: now, last: now, what: path === undefined ? `what left it could not be told: ${what}` : what }
+    this.#options.log(`windows access: ${state.real}: ${state.moved.what}${state.running.size > 0 ? ', so its permissions are renewed once the session there ends' : ', so its permissions are renewed again (before its next session\'s commands run, at the latest)'}`)
     this.#scheduleRotation(state)
   }
 
-  /** Its watch failed: closed; what happens until it is watched again is not known (blind), so it is due again. */
+  /** Its watch failed: closed; what happens until it is watched again is not known, so its next session renews first. */
   #watchFailed(state: FolderState, why: string): void {
     state.watch = undefined
     state.blind = true
-    state.removals = (state.removals ?? 0) + 1
-    state.removedSince ??= this.#now()
-    this.#options.log(`windows access: ${state.real}: its watch while idle stopped (${why}), so its permissions are renewed again, and before its next session's commands run`)
-    this.#scheduleRotation(state)
+    state.moves = (state.moves ?? 0) + 1
+    this.#options.log(`windows access: ${state.real}: its watch stopped (${why}), so its next session renews its permissions first`)
   }
 
   /** Whether a path in the folder (relative to it) is, or is in, a `.git` its record protects. */
