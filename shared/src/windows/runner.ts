@@ -19,8 +19,8 @@
 //   again each time.
 // - W3 (the session's ACLs, acl.ts and project-access.ts): each project granted to WINDOWS_SANDBOX_GROUP (never to an
 //   account: the account's SID is one of the restricted token's, so a grant to it would let every project's commands
-//   write there) and to projectWriteSid (of the folder and its generation, new whenever a session begins there with
-//   none running), and labelled Low integrity, inheritably, through the API; the protected names denied to the group. The supervisor keeps a marker per folder that the runner waits on (`access`).
+//   write there) and to projectWriteSid (of the folder and its generation, which project-access.ts renews from time
+//   to time), and labelled Low integrity, inheritably, through the API; the protected names denied to the group. The supervisor keeps a marker per folder that the runner waits on (`access`).
 // - W3 (the proxy on its fixed port, proxy/shared-port.ts): setup's filters let fieldbook-sandbox reach 127.0.0.1 on
 //   the port recorded in HKLM\SOFTWARE\Fieldbook\Sandbox (ProxyPort) and nothing else; every session's proxy is
 //   reached there, told apart by its secret, which the runner reads from the session's file in `proxy.portsDir`.
@@ -175,8 +175,8 @@ export function isGeneration(text: unknown): text is string {
 
 /**
  * The SID a folder commands may write in is granted to, which the account's restricted token carries when dsh lets
- * commands write there: from the folder and its generation (project-access.ts makes a new one whenever a session
- * begins in a folder with none running, and the folder's marker names it to the runner); the same as the runner's
+ * commands write there: from the folder and its generation (project-access.ts makes a new one at a folder's first
+ * session after the supervisor starts, and when it is idle; the folder's marker names it to the runner); the same as the runner's
  * projectWriteSid (a test holds them together). With no generation, the folder's own SID, which names its marker (and
  * its hard-linked files' record) and is what records from before generations granted. Case does not count.
  * @throws when the generation is not one newGeneration makes.

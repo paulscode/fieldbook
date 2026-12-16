@@ -46,7 +46,7 @@ export interface AgentCheckpointsOptions {
    * sandbox's project permissions follow these (windows/project-access.ts).
    */
   readonly sessions?: {
-    started(cwd: string, sessionId: string, how: { readonly fullAccess: boolean }): void
+    started(cwd: string, sessionId: string, how: { readonly fullAccess: boolean; readonly root?: string | undefined }): void
     stopped(cwd: string, sessionId: string): void
   }
 }
@@ -138,7 +138,7 @@ export class AgentCheckpoints {
         log: this.#options.log,
         running: {
           started: (folder, sessionId, how) => {
-            this.#options.sessions?.started(how.cwd, sessionId, { fullAccess: how.fullAccess })
+            this.#options.sessions?.started(how.cwd, sessionId, { fullAccess: how.fullAccess, root: how.root })
             this.nestedGit.sessionStarted(folder, sessionId, how)
           },
           stopped: (folder, sessionId, cwd) => {

@@ -15,8 +15,11 @@
 //    the folder's generation, from which its project SID is worked out, and one that names none is refused (an
 //    earlier Fieldbook's); for as long as this program runs (as long as the command, a background one too), it holds
 //    a run file for each such folder in the markers' folder (holdFolders: deleted when closed, and not deletable by
-//    another program meanwhile), by which the supervisor knows a command of the folder still runs and gives the folder
-//    no new generation (its SID would be taken from the command); the account's password is read from the file the
+//    another program meanwhile), named by the generation, saying what the command is (runFileText: this program's
+//    process ID and creation time, the session, the command), by which the supervisor knows a command of that
+//    generation still runs and keeps its SID's entries on the folder (held) when it gives the folder a new one, says so
+//    to the person, and can stop it (ending this program ends its job, and the command with it); the account's
+//    password is read from the file the
 //    person's own process kept it in with
 //    DPAPI (CryptUnprotectData: only the person's account can read it back); a window station and desktop for the
 //    second stage are made, new, in a logon session of their own (not the one on the screen, and not the person's own
@@ -42,9 +45,10 @@
 //      entry for one of those as well as the account's own access. Projects are granted (W3) to the sandbox accounts'
 //      group, for the account's own check, and to the project's SID, for the restricted one, never to the account
 //      itself: so a command can write only in the folders of its own session, not in every project Fieldbook was ever
-//      given. The supervisor gives each folder a new SID (a new generation) from time to time, never while a command
-//      of the folder runs (its run file), so a file or folder the person moved out of the project keeps only an SID no
-//      command carries any more, from the next one on. The account's SID is in the list because what a program makes with no security of its own (the named
+//      given. The supervisor gives each folder a new SID (a new generation) from time to time, and every command
+//      started from then on carries the new one alone, so a file or folder the person moved out of the project keeps
+//      only an SID that no command started since carries (one that was running then keeps its own, held, until it
+//      ends). The account's SID is in the list because what a program makes with no security of its own (the named
 //      pipes Node and Rust programs talk to their child processes through) is writable by its owner alone (measured:
 //      without it, Node cannot start a child with pipes), and Everyone because Windows refuses the command a named pipe
 //      and NUL without it (measured on Server 2019): so a project's folder must give neither of them a write, which the
@@ -471,11 +475,49 @@ export function holdFolders(dir, writable, { wait = (folders) => waitForAccess(d
   return fail("Fieldbook kept giving a folder new permissions while the command waited to start, so the command was not run")
 }
 
-/** A run file, on Windows: created new, written by this program, deleted when it closes, and not deletable meanwhile. */
-function openRunFile(native, path) {
+/** The most characters of the command a run file says. */
+const RUN_FILE_COMMAND = 300
+
+/**
+ * What a command is, as its run file says it to the supervisor (project-access.ts parseRunFile), for the person: the
+ * script a shell runs (`-Command`, `/c`, `-c`), or the command line; cut short.
+ */
+export function runFileCommand(command) {
+  const program = win32.basename(command[0] ?? '').toLowerCase().replace(/\.exe$/, '')
+  const flag = { pwsh: ['-command', '-c'], powershell: ['-command', '-c'], cmd: ['/c', '/k'], bash: ['-c', '-lc'], sh: ['-c'] }[program]
+  const at = flag === undefined ? -1 : command.findIndex((word, index) => index > 0 && flag.includes(word.toLowerCase()))
+  const text = at >= 0 && at + 1 < command.length ? command.slice(at + 1).join(' ') : command.join(' ')
+  return text.replace(/[\r\n]+/g, ' ').slice(0, RUN_FILE_COMMAND)
+}
+
+/**
+ * A run file's content: one line of JSON with this runner's process ID and creation time (a decimal FILETIME: with the
+ * ID, one process, which the supervisor may end to stop the command, and no other), the dsh session that ran it, what
+ * it runs, and when it started.
+ */
+export function runFileText({ pid, created, session, command, at }) {
+  return `${JSON.stringify({ v: 1, pid, ...(created === undefined ? {} : { created }), ...(session === undefined || session === '' ? {} : { session: session.slice(0, 200) }), command: runFileCommand(command), at })}\n`
+}
+
+/** This process's creation time, as a decimal FILETIME; `undefined` where Windows does not say. */
+function ownCreationTime(native) {
+  const creation = Buffer.alloc(8)
+  if (native.GetProcessTimes(native.GetCurrentProcess(), creation, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8)) === 0) return undefined
+  const value = creation.readBigUInt64LE(0)
+  return value === 0n ? undefined : value.toString()
+}
+
+/**
+ * A run file, on Windows: created new, written by this program (`text`: what the command is), deleted when it closes,
+ * and not deletable meanwhile.
+ */
+function openRunFile(native, path, text) {
   const handle = native.CreateFileW(path, GENERIC_WRITE | DELETE, FILE_SHARE_READ, null, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, null)
   const address = handle === null ? 0n : BigInt.asUintN(64, BigInt(native.koffi.address(handle)))
   if (address === 0n || address === 0xffffffffffffffffn) fail(`a run file cannot be made in the folder of the projects' permissions (Windows error ${String(native.GetLastError())}), so the command was not run`)
+  // What it is: only said (the supervisor's note, its Stop); a run file that says nothing still holds its generation.
+  const bytes = Buffer.from(text, 'utf8')
+  native.WriteFile(handle, bytes, bytes.length, Buffer.alloc(4), null)
   return handle
 }
 
@@ -772,6 +814,7 @@ export function bindings(koffiFolder) {
     SetHandleInformation: fn(kernel32, 'SetHandleInformation', I, [P, U, U]),
     GetCurrentProcess: fn(kernel32, 'GetCurrentProcess', P, []),
     GetCurrentProcessId: fn(kernel32, 'GetCurrentProcessId', U, []),
+    GetProcessTimes: fn(kernel32, 'GetProcessTimes', I, [P, P, P, P, P]),
     GetComputerNameW: fn(kernel32, 'GetComputerNameW', I, [P, P]),
     CreateJobObjectW: fn(kernel32, 'CreateJobObjectW', P, [P, P]),
     SetInformationJobObject: fn(kernel32, 'SetInformationJobObject', I, [P, I, P, U]),
@@ -1202,7 +1245,8 @@ function firstStage(options, rest, { environment, cwd, script }) {
   const native = bindings(options.koffi)
   // Each folder's SID, of the generation its marker names, held for as long as this runs (its run files); with no
   // markers' folder, its own (granted nowhere by Fieldbook).
-  const holding = options.access !== undefined ? holdFolders(options.access.dir, writable, { open: (path) => openRunFile(native, path), close: (handle) => native.CloseHandle(handle) }) : { generations: writable.map(() => undefined), held: [] }
+  const runText = options.access !== undefined ? runFileText({ pid: process.pid, created: ownCreationTime(native), session: lookup(environment, 'DSH_SESSION_ID'), command, at: Date.now() }) : ''
+  const holding = options.access !== undefined ? holdFolders(options.access.dir, writable, { open: (path) => openRunFile(native, path, runText), close: (handle) => native.CloseHandle(handle) }) : { generations: writable.map(() => undefined), held: [] }
   const generations = holding.generations
   let proxy
   if (options.proxy !== undefined) {

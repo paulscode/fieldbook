@@ -223,6 +223,18 @@ describe('validateConfig', () => {
     expect(bad.ok ? [] : bad.problems.map((problem) => problem.field).sort()).toEqual(['checkpoints.enabled', 'checkpoints.keepDays', 'checkpoints.maxFileMB', 'checkpoints.other'])
   })
 
+  it("takes Windows' setting (a new session stops older commands), off when left out, outside what dsh is started with", () => {
+    const base = { version: 1, server: { url: 'http://box.local:8080' } }
+    const on = validateConfig({ ...base, windows: { stopOlderCommandsOnNewSession: true } })
+    expect(on.ok && on.config.windows).toEqual({ stopOlderCommandsOnNewSession: true })
+    const none = validateConfig(base)
+    expect(none.ok && none.config.windows).toBeUndefined()
+    if (on.ok && none.ok) expect(configHash(on.config)).toBe(configHash(none.config))
+    const bad = validateConfig({ ...base, windows: { stopOlderCommandsOnNewSession: 'yes', other: 1 } })
+    expect(bad.ok ? [] : bad.problems.map((problem) => problem.field).sort()).toEqual(['windows.other', 'windows.stopOlderCommandsOnNewSession'])
+    expect(validateConfig({ ...base, windows: 1 }).ok).toBe(false)
+  })
+
   it('reports every problem at once', () => {
     const result = validateConfig({ version: 3, server: { url: 'x y' }, model: { images: 0 }, options: { commandsNetwork: 'no' } })
     expect(result.ok).toBe(false)

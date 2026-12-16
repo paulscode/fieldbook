@@ -53,7 +53,7 @@ export interface TrackerHost {
    * (agent/nested-git-guard.ts) follows these.
    */
   readonly running?: {
-    started(folder: string, sessionId: string, how: { readonly fullAccess: boolean; readonly at: number; readonly cwd: string }): void
+    started(folder: string, sessionId: string, how: { readonly fullAccess: boolean; readonly at: number; readonly cwd: string; readonly root?: string }): void
     /** `cwd`: the folder as dsh gives it (the real path is `folder`). */
     stopped(folder: string, sessionId: string, cwd: string): void
     turnEnded(folder: string): void
@@ -188,7 +188,7 @@ export class TurnTracker {
     if (family === undefined || this.#closed) return
     const wasActive = this.#activeRoots(family.folder)
     this.#running.set(sessionId, { root: family.root, folder: family.folder, cwd: family.cwd })
-    this.#host.running?.started(family.folder, sessionId, { fullAccess: family.fullAccess, at, cwd: family.cwd })
+    this.#host.running?.started(family.folder, sessionId, { fullAccess: family.fullAccess, at, cwd: family.cwd, root: family.root })
     // Every turn already open in the folder (or one inside or above it), of another session, now overlaps with this one.
     if (!wasActive.has(family.root)) for (const run of this.#runs.values()) if (related(run.folder, family.folder) && run.root !== family.root) run.open?.otherSessions.add(family.root)
     let run = this.#runs.get(family.root)

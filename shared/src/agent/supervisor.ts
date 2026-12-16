@@ -84,11 +84,12 @@ import { useWindowsProcessesOf } from './windows-processes.ts'
 import type { WhereRecord } from './where.ts'
 import { clearStoppedOnPurpose } from './stopped.ts'
 import { AgentCheckpoints } from '../checkpoints/agent.ts'
-import { throughProxy } from '../config.ts'
+import { loadConfig, throughProxy } from '../config.ts'
 import { isSeatbeltRunner } from '../seatbelt-runner.ts'
 import { currentUserSid, localAccountSid, localGroupSid, nativeAclBackend } from '../windows/acl-native.ts'
 import { openUnderAccessLock, WINDOWS_FORGET_REQUEST, WindowsProjectAccess } from '../windows/project-access.ts'
 import { windowsForgetHandler } from '../windows/forget.ts'
+import { WindowsCommandNotes } from '../windows/older-commands.ts'
 import { readWindowsProxyPort } from '../windows/proxy-port.ts'
 import { isWindowsRunner, WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT } from '../windows/runner.ts'
 import { PROXY_PORT_UNKNOWN_MESSAGE, proxyPortTakenMessage } from '../windows/wording.ts'
@@ -332,6 +333,8 @@ class Supervisor {
   #network: AgentNetwork | undefined
   /** The Windows sandbox's permissions on the folders sessions run in (windows/project-access.ts); Windows' runner only. */
   #windowsAccess: WindowsProjectAccess | undefined
+  /** What the panel is told of commands of earlier generations of a folder's permissions (Windows). */
+  readonly #windowsCommands = new WindowsCommandNotes()
 
   constructor(options: ServeAgentOptions) {
     this.#options = options
@@ -356,7 +359,7 @@ class Supervisor {
       // Windows: each folder a session runs in is granted to the sandbox, and looked through before each turn.
       sessions: {
         started: (cwd, sessionId, how) => {
-          if (!how.fullAccess) void this.#windowsAccess?.started(cwd, sessionId)
+          if (!how.fullAccess) void this.#windowsAccess?.started(cwd, sessionId, { root: how.root })
           // Windows keeps commands from hard-linked files in its grant (acl.ts); on Linux and macOS, the sandbox script
           // does, from the plan made here: looked through afresh as each session starts, and before each tool call
           // where it was not, or what it found has moved.
@@ -1013,6 +1016,9 @@ class Supervisor {
       log: (line) => this.#log.note(line),
       onFindings: (findings) => this.#takeWarnings('windowsAccess', findings),
       stopped: () => this.#stopped,
+      notes: this.#windowsCommands,
+      // The person's choice (config.json, which the VS Code setting writes), read as each session starts.
+      stopOlderOnNewSession: async () => (await loadConfig(this.#options.paths.configJson))?.windows?.stopOlderCommandsOnNewSession === true,
     })
     try {
       // Under the access lock: never while setup, update or uninstall is changing the permissions and the record.
@@ -1195,6 +1201,11 @@ class Supervisor {
       },
       ...this.#networkHandlers(),
       ...this.#checkpoints.nestedGit.handlers(),
+      // Windows: the commands of earlier generations of a folder's permissions, said in the panel, and its Stop.
+      ...this.#windowsCommands.handlers(() => {
+        const access = this.#windowsAccess
+        return access === undefined ? undefined : (folder) => access.stopOlder(folder)
+      }),
       // A window's "Forget this folder" (Windows): what Fieldbook gave its sandbox in the folder, taken back.
       [WINDOWS_FORGET_REQUEST]: windowsForgetHandler({
         access: () => this.#windowsAccess,
@@ -1368,6 +1379,7 @@ class Supervisor {
     this.#network = undefined
     this.#windowsAccess?.close()
     await this.#windowsAccess?.settled().catch(() => undefined)
+    this.#windowsCommands.close()
     this.#gateway?.close()
     this.#gateway = undefined
     const child = this.#dsh

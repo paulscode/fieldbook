@@ -87,6 +87,22 @@ export interface FieldbookConfig {
    * them when it takes a snapshot, so they are not part of what dsh is started with (configHash leaves them out).
    */
   readonly checkpoints?: CheckpointOptions
+  /**
+   * Windows' sandbox (project-access.ts), when the file says anything of it: read by the supervisor when a session
+   * starts, so it is not part of what dsh is started with (configHash leaves it out). No effect on Linux or macOS.
+   */
+  readonly windows?: WindowsOptions
+}
+
+/** config.json's `windows`: each key optional. */
+export interface WindowsOptions {
+  /**
+   * A session new to a folder stops the folder's commands that started before its permissions were last renewed (and
+   * renews them first where needed), but those of a session in a running turn: such a command could still write what
+   * the person moved out of the folder. Off by default. The VS Code setting
+   * fieldbook.windows.stopOlderCommandsOnNewSession writes it.
+   */
+  readonly stopOlderCommandsOnNewSession?: boolean
 }
 
 /** config.json's `checkpoints`: each key optional. */
@@ -275,7 +291,7 @@ export function validateConfig(value: unknown): ConfigValidation {
   if (!isRecord(value)) {
     return { ok: false, problems: [{ field: '', message: 'The configuration must be a JSON object.' }] }
   }
-  reportUnknownKeys(value, ['version', 'server', 'model', 'options', 'checkpoints'], '', report)
+  reportUnknownKeys(value, ['version', 'server', 'model', 'options', 'checkpoints', 'windows'], '', report)
 
   if (value['version'] === undefined) {
     report('version', `version is missing. This Fieldbook reads version ${CONFIG_VERSION}.`)
@@ -413,8 +429,21 @@ export function validateConfig(value: unknown): ConfigValidation {
     }
   }
 
+  let windows: WindowsOptions | undefined
+  const givenWindows = value['windows']
+  if (givenWindows !== undefined) {
+    if (!isRecord(givenWindows)) {
+      report('windows', 'windows must be an object.')
+    } else {
+      reportUnknownKeys(givenWindows, ['stopOlderCommandsOnNewSession'], 'windows', report)
+      const stop = givenWindows['stopOlderCommandsOnNewSession']
+      if (stop !== undefined && typeof stop !== 'boolean') report('windows.stopOlderCommandsOnNewSession', `windows.stopOlderCommandsOnNewSession must be true or false (found ${shown(stop)}).`)
+      windows = typeof stop === 'boolean' ? { stopOlderCommandsOnNewSession: stop } : {}
+    }
+  }
+
   if (problems.length > 0) return { ok: false, problems }
-  return { ok: true, config: { version: CONFIG_VERSION, server: { url, ...(caSha256 === undefined ? {} : { caSha256 }), ...(httpUrl === undefined ? {} : { httpUrl }) }, model, options, ...(checkpoints === undefined ? {} : { checkpoints }) } }
+  return { ok: true, config: { version: CONFIG_VERSION, server: { url, ...(caSha256 === undefined ? {} : { caSha256 }), ...(httpUrl === undefined ? {} : { httpUrl }) }, model, options, ...(checkpoints === undefined ? {} : { checkpoints }), ...(windows === undefined ? {} : { windows }) } }
 }
 
 /**
@@ -536,10 +565,11 @@ export function canonicalJson(value: unknown): string {
  * @returns a SHA-256 in hexadecimal.
  */
 export function configHash(config: FieldbookConfig, extra: unknown = null): string {
-  // The checkpoint settings change nothing of dsh's: a change to them does not ask for a restart. Nor does whether
-  // pairing asks to switch the server's model.
-  const { checkpoints, ...rest } = config
+  // The checkpoint settings change nothing of dsh's: a change to them does not ask for a restart. Nor do Windows'
+  // (the supervisor reads them), nor whether pairing asks to switch the server's model.
+  const { checkpoints, windows, ...rest } = config
   void checkpoints
+  void windows
   const { allowSwitch, ...options } = rest.options
   void allowSwitch
   return createHash('sha256').update(canonicalJson({ config: { ...rest, options }, extra })).digest('hex')

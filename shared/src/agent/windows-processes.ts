@@ -27,9 +27,21 @@ export interface WindowsProcessCalls {
   commandLine(pid: number): string | undefined
   /** This boot, or `undefined`. */
   bootId(): string | undefined
+  /**
+   * End a process, only if it is the one started at `startTime` (its creation time, as startTime gives it): opened once,
+   * its creation time read through that handle and the process ended through it, so that an ID Windows gave another
+   * process since is never ended. `gone` where no process has that ID and time (it ended), `refused` where it could not
+   * be opened or ended.
+   */
+  terminate?(pid: number, startTime: string): 'stopped' | 'gone' | 'refused'
 }
 
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+const PROCESS_TERMINATE = 0x1
+const SYNCHRONIZE = 0x100000
+const ERROR_INVALID_PARAMETER = 87
+/** The exit code a stopped command's runner ends with (the runner's own for a failure: 127 is the command's). */
+const STOPPED_EXIT_CODE = 1
 const ProcessCommandLineInformation = 60
 const SystemTimeOfDayInformation = 3
 const STATUS_SUCCESS = 0
@@ -63,6 +75,9 @@ export function windowsProcessCalls(koffi: Koffi): WindowsProcessCalls {
   const OpenProcess = fn(kernel32, 'OpenProcess', P, [U, 'int', U])
   const CloseHandle = fn(kernel32, 'CloseHandle', 'int', [P])
   const GetProcessTimes = fn(kernel32, 'GetProcessTimes', 'int', [P, P, P, P, P])
+  const TerminateProcess = fn(kernel32, 'TerminateProcess', 'int', [P, U])
+  const WaitForSingleObject = fn(kernel32, 'WaitForSingleObject', U, [P, U])
+  const GetLastError = fn(kernel32, 'GetLastError', U, [])
   const NtQueryInformationProcess = fn(ntdll, 'NtQueryInformationProcess', U, [P, U, P, U, P])
   const NtQuerySystemInformation = fn(ntdll, 'NtQuerySystemInformation', U, [U, P, U, P])
   const RegGetValueW = fn(advapi32, 'RegGetValueW', 'int32', [P, P, P, U, P, P, P])
@@ -78,7 +93,30 @@ export function windowsProcessCalls(koffi: Koffi): WindowsProcessCalls {
     }
   }
 
+  /** A process's creation time through a handle of it, or `undefined` (ended, or not to be read). */
+  const createdOf = (handle: unknown): string | undefined => {
+    const creation = Buffer.alloc(8)
+    const exit = Buffer.alloc(8)
+    if ((GetProcessTimes(handle, creation, exit, Buffer.alloc(8), Buffer.alloc(8)) as number) === 0) return undefined
+    if (exit.readBigUInt64LE(0) !== 0n) return undefined
+    const created = creation.readBigUInt64LE(0)
+    return created === 0n ? undefined : created.toString()
+  }
+
   return {
+    terminate(pid, startTime) {
+      if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffffffff || !/^\d+$/.test(startTime)) return 'refused'
+      const handle: unknown = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid)
+      if (handle === null || handle === undefined) return (GetLastError() as number) === ERROR_INVALID_PARAMETER ? 'gone' : 'refused'
+      try {
+        if (createdOf(handle) !== startTime) return 'gone'
+        if ((TerminateProcess(handle, STOPPED_EXIT_CODE) as number) === 0) return 'refused'
+        WaitForSingleObject(handle, 5000)
+        return 'stopped'
+      } finally {
+        CloseHandle(handle)
+      }
+    },
     startTime(pid) {
       return withProcess(pid, (handle) => {
         const creation = Buffer.alloc(8)

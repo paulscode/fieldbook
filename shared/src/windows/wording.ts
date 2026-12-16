@@ -16,13 +16,49 @@ export const WINDOWS_ACCESS_CODES = {
   proxyPortTaken: 'windows-proxy-port-taken',
   /** Setup's record of the proxy's port is not there (setup's elevated step not run, or undone). */
   proxyPortUnknown: 'windows-proxy-port-unknown',
-  /** A folder's permissions have waited over an hour to be renewed, for a command of it that is still running. */
-  oldGeneration: 'windows-access-old-generation',
+  /**
+   * Commands the agent started in a folder before its permissions were last renewed still run (their generation's
+   * entries held on the folder): they can still write what the person moved out of it since they started. A note.
+   */
+  olderCommands: 'windows-older-commands',
 } as const
 
-/** A finding when a long-running command keeps a folder's permissions from being renewed. */
-export function windowsOldGenerationMessage(folder: string, minutes: number): string {
-  return `A command of the agent's has been running in ${folder} for over ${String(minutes)} minutes (one started in the background, perhaps), so Fieldbook has not renewed that folder's permissions: until it does, the agent's commands there can still write files and folders you moved out of it. Stopping that command lets Fieldbook renew them.`
+/** A command as the note names it: what it runs, where the runner said. */
+interface Named {
+  readonly command?: string | undefined
+  readonly pid?: number | undefined
+}
+
+/** A command's words, on one line and cut short (the panel shows hidden characters by name itself). */
+export function commandLabel(command: string | undefined, length = 80): string {
+  if (command === undefined) return 'a command'
+  const line = command.replace(/[\r\n\t]+/g, ' ').trim()
+  return line.length > length ? `${line.slice(0, length - 1)}…` : line
+}
+
+/** Up to three commands named, in backquotes, with how many more. */
+function named(commands: readonly Named[]): string {
+  const shown = commands.slice(0, 3).map((each) => (each.command === undefined ? 'a command' : `\`${commandLabel(each.command)}\``))
+  return `${shown.join(', ')}${commands.length > 3 ? `, and ${String(commands.length - 3)} more` : ''}`
+}
+
+/**
+ * The note while commands of an earlier generation of a folder's permissions still run (project-access.ts holds their
+ * generation's entries on the folder for them): in the panel (with Stop) and in doctor (`doctor`: with how to stop
+ * them from outside the panel too).
+ */
+export function windowsOlderCommandsMessage(folder: string, commands: readonly Named[], { doctor = false }: { readonly doctor?: boolean } = {}): string {
+  const one = commands.length === 1
+  const head = `${one ? 'A command' : `${String(commands.length)} commands`} the agent started in ${folder} before Fieldbook last renewed that folder's permissions ${one ? 'is' : 'are'} still running (${named(commands)}). Until ${one ? 'it ends, it' : 'they end, they'} can still write files and folders you moved out of the folder after ${one ? 'it' : 'they'} started; commands started since cannot.`
+  if (!doctor) return head
+  const pids = commands.flatMap((each) => (each.pid === undefined ? [] : [String(each.pid)]))
+  return `${head} To stop ${one ? 'it' : 'them'}: Stop in Fieldbook's panel, in a VS Code window of that folder${pids.length === 0 ? '' : `, or end process ${pids.slice(0, 5).join(', ')} (Fieldbook's runner for ${one ? 'it' : 'them'}) in Task Manager`}.`
+}
+
+/** What the panel says once the setting stopped a folder's commands of earlier generations as a new session began. */
+export function windowsStoppedCommandsMessage(folder: string, commands: readonly Named[]): string {
+  const one = commands.length === 1
+  return `Stopped ${one ? '1 background command' : `${String(commands.length)} background commands`} from an earlier session in ${folder} (${named(commands)}): ${one ? 'it' : 'they'} could still write files you moved out of the folder. (The setting fieldbook.windows.stopOlderCommandsOnNewSession is on.)`
 }
 
 type Kind = 'failed' | 'incomplete' | 'left'

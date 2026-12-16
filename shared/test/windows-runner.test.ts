@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 import {
   choosePowerShell, commandEnvironment, commandLine, decodeOptions, environmentBlock, FAILURE_STATUS, isPlainWindowsPath, isSid,
   cacheVariables, encodePayload, handlesLine, NAME, noteFailure, PAYLOAD_VARIABLE, parseDshArguments, pipeQuota, profileVariables, projectWriteSid as runnerProjectSid,
-  holdFolders, quoteArgument, readPayload, runFilePrefix, readProxy, readAccess, runner, outcomeNote, RUNNER_NOTES_LIMIT, RUNNER_NOTES_NAME, RunnerError, SECOND_STAGE_START_MS, STATUS_DLL_INIT_FAILED, stage2Environment,
+  holdFolders, quoteArgument, runFileCommand, runFileText, readPayload, runFilePrefix, readProxy, readAccess, runner, outcomeNote, RUNNER_NOTES_LIMIT, RUNNER_NOTES_NAME, RunnerError, SECOND_STAGE_START_MS, STATUS_DLL_INIT_FAILED, stage2Environment,
   checkCommandFolder, unreachableFolder, waitForAccess, watchSecondStage, windowsPowerShell,
 } from '../windows/fieldbook-sandbox.mjs'
 import {
@@ -321,6 +321,20 @@ describe("the run files (a command of a folder runs)", () => {
     expect(failing).toEqual(['first'])
     // A marker that never stays the same: refused, saying why.
     expect(refusal(() => holdFolders(dir, [PROJECT], { read: () => 'pending\n', open: () => 'x', close: () => undefined, wait: () => [one], attempts: 3 }))).toMatch(/kept giving a folder new permissions/)
+  })
+})
+
+describe('what a run file says of its command', () => {
+  it("says the runner's process ID and creation time, the session, the script a shell runs (or the command line), cut short, and when", () => {
+    const text = runFileText({ pid: 9, created: '133000', session: 'sess', command: ['C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'npm run dev'], at: 12 })
+    expect(text.endsWith('\n')).toBe(true)
+    expect(JSON.parse(text)).toEqual({ v: 1, pid: 9, created: '133000', session: 'sess', command: 'npm run dev', at: 12 })
+    expect(runFileCommand(['cmd.exe', '/d', '/c', 'echo', 'hi'])).toBe('echo hi')
+    expect(runFileCommand(['C:\\tools\\node.exe', 'server.js', '--port', '3000'])).toBe('C:\\tools\\node.exe server.js --port 3000')
+    expect(runFileCommand(['pwsh', '-c', 'a\r\nb'])).toBe('a b')
+    expect(runFileCommand(['x', 'y'.repeat(400)])).toHaveLength(300)
+    // Without a session or creation time: neither said.
+    expect(JSON.parse(runFileText({ pid: 9, command: ['x'], at: 1 }))).toEqual({ v: 1, pid: 9, command: 'x', at: 1 })
   })
 })
 

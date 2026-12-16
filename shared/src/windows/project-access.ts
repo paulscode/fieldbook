@@ -19,19 +19,27 @@
 //
 // A folder gets a new generation (F-R3-SEC3-1): a new SID granted on it and the old one's entries taken off, in one
 // write that Windows carries to everything in it, so that a file or folder the person moved out of the project keeps
-// only the old SID, which no command carries any more (by its path, or through a link back into the project). Never
-// while a command of the folder runs, a background one included: each runner holds a run file for its folders for as
-// long as it runs (fieldbook-sandbox.mjs holdFolders; commandsRunning), and the old SID stays the folder's until every
-// command that has it has ended. A new generation is given at the folder's first grant; at the first session there
-// since this supervisor started, where no command of it runs; and while it is idle (no session there, no command of it
-// running), at most once every ROTATE_EVERY_MS (#rotateIdle, on a timer, tried again while a command still runs). A
-// session that begins meanwhile waits on `pending`, as at any grant. So what the person moves out of a project stays
-// writable by that project's commands until the next of these: the first moment the folder is idle with nothing of it
-// running that is at least ROTATE_EVERY_MS after its last (a session that runs for hours keeps its SID throughout), or
-// its first session after the supervisor starts. Where a command of it has kept a new generation waiting for over
-// LONG_WAIT_MS, the person is told (doctor, the panel). A new generation begun and not finished (its write refused,
-// the lock not had) is never given up for the one before: the folder is not ready until one is finished, tried again
-// on the timer and at the next session.
+// only the old SID, which no command started since carries (by its path, or through a link back into the project).
+// A command of the folder may still be running then, a background one included (a dev server, a watcher): each runner
+// holds a run file for its folders for as long as it runs, named by the generation it runs under (fieldbook-sandbox.mjs
+// holdFolders; runningCommands). That does not keep the folder from its new generation (F-R4-ROTATE-1: one that never
+// ends would keep it from it for good): its generation's entry stays on the folder beside the new one's (held,
+// HeldGeneration), recorded before that write, so that those commands keep working in the project; the marker names
+// the new generation alone, so that every command started from then on carries only the new SID. A held generation's
+// entry goes from the folder once no run file of it is left (#checkHeld, on a timer while the folder has one, at the
+// next session's start, or at the next new generation), and at Forget and uninstall with the rest. So what the person
+// moves out of a project stays writable by that project's commands started before the next new generation, and only
+// by those: by a command that was already running when it was moved until that command ends (as on Linux and macOS,
+// where a command that opened a file before it was moved keeps writing it; here it can open it again by its new path,
+// too); by every command of the folder until the next new generation. While a command of an earlier generation runs,
+// the panel and doctor say so (a note, with Stop: WindowsCommandNotes), and with the setting
+// windows.stopOlderCommandsOnNewSession a session new to the folder stops such commands (but a running turn's).
+// A new generation is given at the folder's first grant; at the first session there since this supervisor started;
+// and while it is idle (no session there), at most once every ROTATE_EVERY_MS (#rotateIdle, on a timer). Never while a
+// session runs a turn there but at its first since the supervisor started (or to finish one begun and not finished, or
+// for the setting where no other session runs there). A session that begins meanwhile waits on `pending`, as at any
+// grant. A new generation begun and not finished (its write refused, the lock not had) is never given up for the one
+// before: the folder is not ready until one is finished, tried again on the timer and at the next session.
 // The new SID is recorded (pendingProjectSid, its entries in the record's root) before it is written, so that Forget
 // and uninstall take it back even when the write is cut short; the next grant takes its entry off and keeps the last
 // whole generation. A record from before generations has none: its folder gets one at the next session's start.
@@ -46,17 +54,19 @@
 // uninstall` runs before setup's elevated step removes the group). After setup made the group anew (its SID changes
 // with a new install), every recorded folder is granted again under the new SID and the old entries taken off
 // (reapplyAccess), at setup and when the supervisor finds the SID changed.
-import { mkdir, readdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rm } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { dirname, join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
 import { LockTimeoutError, withLock } from '../agent/lock.ts'
 import { EMPTY_RECORD, grantProject, grantReads, oneLook, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
-import type { AccessIds, AccessRecord, AclBackend, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
+import type { AccessIds, AccessRecord, AclBackend, HeldGeneration, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import type { LinkedFiles } from '../linked-files.ts'
 import { isGeneration, newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
-import { WINDOWS_ACCESS_CODES, windowsAccessMessage, windowsOldGenerationMessage } from './wording.ts'
+import { WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
+import type { OlderCommand, StopOutcome, WindowsCommandNotes } from './older-commands.ts'
+import { windowsProcesses } from '../agent/windows-processes.ts'
 
 /** The control request a window sends for "Forget this folder" (the supervisor answers it; forgetWindowsFolder asks). */
 export const WINDOWS_FORGET_REQUEST = 'windows-forget'
@@ -67,38 +77,109 @@ export const RUNNER_NOTES_PER_CHECK = 20
 /** How long an idle folder keeps its generation at least: a new one is given it no sooner (F-R3-SEC3-1). */
 export const ROTATE_EVERY_MS = 10 * 60_000
 
-/** How long a new generation may wait for a command of the folder to end before the person is told (doctor, panel). */
-export const LONG_WAIT_MS = 60 * 60_000
-
-/** How soon an idle folder's new generation is tried again where a command of it still ran. */
+/** How soon an idle folder's new generation is tried again where it failed. */
 export const ROTATE_RETRY_MS = 60_000
+
+/**
+ * How often a folder with held generations (an earlier generation's entries kept for a command of it that still runs)
+ * is looked at again: what the panel says of those commands, and their entries taken off once none runs.
+ */
+export const HELD_CHECK_MS = 30_000
 
 /** The most a save waits for the access lock: under the runner's ACCESS_WAIT_MS (5 minutes) for a folder. */
 export const LOCK_WAIT_MS = 4 * 60_000
 
+/** The most of a run file the supervisor reads (the runner writes one line of JSON). */
+const RUN_FILE_READ = 4096
+
 /**
- * Whether a command of a folder runs now: a run file of the folder's in the markers' folder (the runner holds one for
- * as long as it runs, fieldbook-sandbox.mjs holdFolders) that cannot be deleted. One that can be is left over (its
- * runner gone without closing it, which Windows does not let happen, or another program's copy) and goes. Any doubt
- * (the folder not to be read, a run file refused for any reason) says yes: a new generation then waits.
+ * A command of a folder that runs now, as its run file says: the runner holds `<marker>.run-<generation>-<random>` in
+ * the markers' folder for as long as it runs (fieldbook-sandbox.mjs holdFolders), and writes into it what it is.
  */
-export async function commandsRunning(markersDir: string, real: string): Promise<boolean> {
+export interface RunningCommand {
+  /** The run file's name. */
+  readonly file: string
+  /** The generation it runs under (its SID's), from the file's name; `undefined` where the name has none. */
+  readonly generation: string | undefined
+  /** The runner's (stage 1's) process ID and creation time (a decimal FILETIME): what ends it, and only it. */
+  readonly pid?: number | undefined
+  readonly created?: string | undefined
+  /** The dsh session that ran it (DSH_SESSION_ID), where dsh said. */
+  readonly session?: string | undefined
+  /** The command, cut short. */
+  readonly command?: string | undefined
+  /** When it started (ms). */
+  readonly at?: number | undefined
+}
+
+/** What a run file's content says, as the runner writes it (runFileText); anything else in it is left out. */
+export function parseRunFile(text: string): Omit<RunningCommand, 'file' | 'generation'> {
+  let value: unknown
+  try {
+    value = JSON.parse(text.split(/\r?\n/)[0] ?? '')
+  } catch {
+    return {}
+  }
+  if (typeof value !== 'object' || value === null) return {}
+  const v = value as Record<string, unknown>
+  const pid = typeof v['pid'] === 'number' && Number.isSafeInteger(v['pid']) && v['pid'] > 0 ? v['pid'] : undefined
+  const created = typeof v['created'] === 'string' && /^\d{1,25}$/.test(v['created']) ? v['created'] : undefined
+  const session = typeof v['session'] === 'string' && v['session'] !== '' && v['session'].length <= 200 ? v['session'] : undefined
+  const command = typeof v['command'] === 'string' && v['command'] !== '' ? v['command'].slice(0, 300) : undefined
+  const at = typeof v['at'] === 'number' && Number.isSafeInteger(v['at']) && v['at'] > 0 ? v['at'] : undefined
+  return { ...(pid === undefined ? {} : { pid }), ...(created === undefined ? {} : { created }), ...(session === undefined ? {} : { session }), ...(command === undefined ? {} : { command }), ...(at === undefined ? {} : { at }) }
+}
+
+/**
+ * The commands of a folder that run now: each run file of the folder's in the markers' folder (the runner holds one
+ * for as long as it runs, fieldbook-sandbox.mjs holdFolders) that cannot be deleted, with what it says it is. One that
+ * can be is left over (its runner gone without closing it, which Windows does not let happen, or another program's
+ * copy) and goes. `unknown` where the markers' folder cannot be read (any doubt: every generation is then taken to
+ * have a command running). Only the person's own processes can write there: a sandboxed command cannot make one.
+ */
+export async function runningCommands(markersDir: string, real: string): Promise<readonly RunningCommand[] | 'unknown'> {
   const prefix = `${projectMarkerName(real)}.run-`.toLowerCase()
   let names: string[]
   try {
     names = await readdir(markersDir)
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ENOENT'
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? [] : 'unknown'
   }
+  const found: RunningCommand[] = []
   for (const name of names) {
     if (!name.toLowerCase().startsWith(prefix)) continue
+    const rest = name.slice(prefix.length)
+    const generation = isGeneration(rest.slice(0, 32)) && rest[32] === '-' ? rest.slice(0, 32) : undefined
+    // What it says, read before it is looked at for being held: one that goes meanwhile is gone either way.
+    const info = await readRunFile(join(markersDir, name))
     try {
       await rm(join(markersDir, name))
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return true
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') found.push({ file: name, generation, ...info })
     }
   }
-  return false
+  return found
+}
+
+/** A run file's content, at most RUN_FILE_READ bytes of it; nothing where it cannot be read. */
+async function readRunFile(path: string): Promise<Omit<RunningCommand, 'file' | 'generation'>> {
+  let handle
+  try {
+    handle = await open(path, 'r')
+    const buffer = Buffer.alloc(RUN_FILE_READ)
+    const { bytesRead } = await handle.read(buffer, 0, RUN_FILE_READ, 0)
+    return parseRunFile(buffer.subarray(0, bytesRead).toString('utf8'))
+  } catch {
+    return {}
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
+}
+
+/** Whether a command of a folder runs now (runningCommands): any doubt says yes. */
+export async function commandsRunning(markersDir: string, real: string): Promise<boolean> {
+  const found = await runningCommands(markersDir, real)
+  return found === 'unknown' || found.length > 0
 }
 
 /** The record's file name in the state folder. */
@@ -436,10 +517,18 @@ export interface WindowsProjectAccessOptions {
   readonly lockWaitMs?: number
   /** How long an idle folder keeps a generation at least (ROTATE_EVERY_MS). */
   readonly rotateEveryMs?: number
-  /** How soon a new generation is tried again where a command of the folder still ran (ROTATE_RETRY_MS). */
+  /** How soon a failed new generation is tried again (ROTATE_RETRY_MS). */
   readonly retryMs?: number
-  /** Whether a command of a folder runs now (commandsRunning by default; tests give their own). */
-  readonly commandsRunning?: (real: string) => Promise<boolean>
+  /** How often a folder with held generations is looked at again (HELD_CHECK_MS). */
+  readonly heldCheckMs?: number
+  /** The commands of a folder that run now (runningCommands by default; tests give their own). */
+  readonly runningCommands?: (real: string) => Promise<readonly RunningCommand[] | 'unknown'>
+  /** End one command (its runner, whose job ends what it started): stopRunner by default. */
+  readonly stopCommand?: (command: RunningCommand) => Promise<'stopped' | 'gone' | 'refused'>
+  /** Whether a new session in a folder stops its commands of earlier generations (config.json; off by default). */
+  readonly stopOlderOnNewSession?: () => Promise<boolean>
+  /** Where the panel is told of commands of earlier generations, and of those stopped. */
+  readonly notes?: WindowsCommandNotes
 }
 
 interface FolderState {
@@ -449,16 +538,34 @@ interface FolderState {
   readonly running: Set<string>
   /** Its marker says ready (as this supervisor last wrote it). */
   ready: boolean
-  /** A session has begun there since this supervisor started (the first may give it a new generation). */
+  /** A session has begun there since this supervisor started (the first gives it a new generation). */
   checked: boolean
   /** When this supervisor last gave it a new generation (ms). */
   rotatedAt: number
   /** Its next new generation, when idle. */
   timer: ReturnType<typeof setTimeout> | undefined
-  /** Since when a new generation has waited for a command of the folder to end (LONG_WAIT_MS: said to the person). */
-  waitingSince?: number | undefined
+  /** Its next look at its held generations' commands. */
+  heldTimer?: ReturnType<typeof setTimeout> | undefined
   /** The work under way for it, one after another. */
   work: Promise<void>
+}
+
+/** The record of the sessions seen in each folder (by root session), in the state folder: a new one is one not there. */
+export const SESSIONS_SEEN_NAME = 'windows-sessions.json'
+
+/** How many sessions the record keeps for each folder (the last seen). */
+const SESSIONS_KEPT = 200
+
+/**
+ * End a command of the agent's on Windows: its runner (stage 1, the person's own process), named by its process ID and
+ * creation time (so that an ID Windows gave another process since is never ended), whose job ends the second stage and
+ * everything the command started with it (fieldbook-sandbox.mjs: a job that kills all in it when the runner ends).
+ */
+export async function stopRunner(command: RunningCommand): Promise<'stopped' | 'gone' | 'refused'> {
+  if (command.pid === undefined || command.created === undefined) return 'refused'
+  const calls = await windowsProcesses()
+  if (calls?.terminate === undefined) return 'refused'
+  return calls.terminate(command.pid, command.created)
 }
 
 /** What a window's forget came to: the recorded folders it was about, and what could not be taken back. */
@@ -493,43 +600,61 @@ export class WindowsProjectAccess {
   #closed = false
   /** Problems of the last grant or refresh, by folder: doctor's "worth a look". */
   readonly #problems = new Map<string, CheckFinding>()
+  /** The root session of each session seen to start (a subagent's is its parent's): whose commands are whose. */
+  readonly #roots = new Map<string, string>()
+  /** The sessions seen in each folder (SESSIONS_SEEN_NAME), read when first needed. */
+  #seen: Promise<Map<string, string[]>> | undefined
 
   constructor(options: WindowsProjectAccessOptions) {
     this.#options = options
   }
 
-  /** Read the record, and mark every folder stale: while the supervisor was not running, anything may have changed. */
+  /**
+   * Read the record, and mark every folder stale: while the supervisor was not running, anything may have changed. A
+   * folder with held generations is looked at again on its timer (what the panel says, their entries taken off once no
+   * command of theirs runs).
+   */
   async open(): Promise<void> {
     this.#record = await readAccessRecord(accessRecordFile(this.#options.stateDir))
     for (const project of this.#record.projects) await this.#mark(project.real, 'stale').catch(() => undefined)
+    for (const project of this.#record.projects) if ((project.held ?? []).length > 0) this.#watchHeld(this.#state(project.real), 0)
   }
 
   /**
    * A session (or subagent) began to run in a folder, as dsh gives it: look it through before its commands run. The
-   * folder is taken as Windows names it (links followed), as dsh hands it to the runner, whose marker it reads.
+   * folder is taken as Windows names it (links followed), as dsh hands it to the runner, whose marker it reads. `root`:
+   * the session it belongs to (a subagent's parent's), where known.
    */
-  started(folder: string, sessionId: string): Promise<void> {
+  started(folder: string, sessionId: string, { root }: { readonly root?: string | undefined } = {}): Promise<void> {
+    const family = root ?? sessionId
+    this.#roots.set(sessionId, family)
     return this.#real(folder).then(async (real) => {
       const state = this.#state(real)
       state.running.add(sessionId)
       await this.#queue(state, async () => {
         await this.#mark(real, 'pending')
-        // The first session there since this supervisor started: a new generation, where no command of the folder
-        // runs (looked for once the folder is pending, so that none starts unseen). Later ones keep the folder's; but
-        // a new generation begun and not finished is finished first, whatever session this is (an older one is never
-        // given back: what was moved out before would be writable again), and the folder waits while a command of it
-        // from before still runs.
+        // A session not seen in this folder before, where the person asked that it stop the folder's commands of
+        // earlier generations (config.json; off by default).
+        const fresh = await this.#seenFirst(real, family)
+        const stopOlder = fresh && (await this.#stopOlderSetting())
+        // A new generation at the first session there since this supervisor started, and to finish one begun and not
+        // finished (an older one is never given back: what was moved out before would be writable again), whatever
+        // runs: a command of an earlier generation keeps its generation's entries on the folder (held) until it ends,
+        // and every command started from now on has the new one alone. Later sessions keep the folder's.
         const unfinished = this.#find(real)?.pendingProjectSid !== undefined
-        const due = !state.checked || unfinished
-        const running = due && (await this.#commandsRunning(real))
-        state.checked = true
-        if (unfinished && running) {
-          await this.#failed(real, 'a new generation of its permissions was begun and not finished while a command of the folder from before still runs: Fieldbook finishes it once that command has ended')
-          this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
-          return
+        let due = !state.checked || unfinished
+        // The setting: commands of this generation that another session (not in a running turn) left running are made
+        // an earlier generation's, to be stopped below; not while another session runs a turn here.
+        if (stopOlder && !due && ![...state.running].some((id) => (this.#roots.get(id) ?? id) !== family)) {
+          const current = this.#find(real)?.generation
+          const running = await this.#runningCommands(real)
+          due = running !== 'unknown' && running.some((command) => command.generation === current && this.#stoppable(command, family))
         }
-        const done = await this.#prepare(folder, real, { rotate: due && !running, after: 'ready' })
-        if (!done && due && !running) this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
+        state.checked = true
+        const done = await this.#prepare(folder, real, { rotate: due, after: 'ready' })
+        if (!done && due) this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
+        if (done && stopOlder) await this.#stopOlder(state, (command) => this.#stoppable(command, family), true)
+        this.#watchHeld(state)
       })
     })
   }
@@ -558,12 +683,34 @@ export class WindowsProjectAccess {
     await Promise.all([...this.#folders.values()].map((state) => this.#queue(state, () => this.#rotateIdle(state))))
   }
 
+  /** Look at every folder's held generations now (#checkHeld), as their timer would: for tests. */
+  async checkHeld(): Promise<void> {
+    await Promise.all([...this.#folders.values()].map((state) => this.#queue(state, () => this.#checkHeld(state))))
+  }
+
+  /**
+   * End a folder's commands of earlier generations (the panel's Stop): each runner, by its process ID and creation
+   * time, whose job ends what the command started. Those of the folder's present generation are left.
+   * @returns what was stopped, and what could not be.
+   */
+  async stopOlder(folder: string): Promise<StopOutcome> {
+    const real = await this.#real(folder)
+    const state = this.#state(real)
+    let outcome: StopOutcome = { stopped: [], failed: [] }
+    await this.#queue(state, async () => {
+      outcome = await this.#stopOlder(state, () => true, false)
+    })
+    return outcome
+  }
+
   /** The supervisor stops: no new generation is begun from now on (its timers go). */
   close(): void {
     this.#closed = true
     for (const state of this.#folders.values()) {
       if (state.timer !== undefined) clearTimeout(state.timer)
+      if (state.heldTimer !== undefined) clearTimeout(state.heldTimer)
       state.timer = undefined
+      state.heldTimer = undefined
     }
   }
 
@@ -580,46 +727,148 @@ export class WindowsProjectAccess {
   }
 
   /**
-   * A new generation for an idle folder (F-R3-SEC3-1): no session runs there, its last new generation is
-   * ROTATE_EVERY_MS old or more, and no command of the folder runs (a background one too: its run file). Marked pending
-   * first, so that a command that starts meanwhile waits (and one whose run file came first is seen); stale again
-   * after. Where a command of the folder still runs, nothing changes, and it is tried again in a while: the old SID
-   * stays the folder's until every command that has it has ended.
+   * A new generation for an idle folder (F-R3-SEC3-1): no session runs there, and its last new generation is
+   * ROTATE_EVERY_MS old or more. Marked pending first, so that a command that starts meanwhile waits (and one whose run
+   * file came first is seen, and its generation held); stale again after. A command of the folder that still runs does
+   * not keep it from being given: its generation's entries stay on the folder (held) until it ends, and no command
+   * started from now on has its SID. Not due yet: its held generations are looked at (#checkHeld).
    */
   async #rotateIdle(state: FolderState): Promise<void> {
     if (this.#closed || this.#options.stopped?.() === true || state.running.size > 0) return
     const every = this.#options.rotateEveryMs ?? ROTATE_EVERY_MS
     if (this.#now() - state.rotatedAt < every) {
+      await this.#checkHeld(state)
       this.#scheduleRotation(state)
       return
     }
     const record = this.#find(state.real)
     if (record === undefined) return
     await this.#mark(state.real, 'pending')
-    if (await this.#commandsRunning(state.real)) {
-      await this.#mark(state.real, 'stale')
-      this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
-      // Waiting long (a command that never ends): said to the person, once it is over LONG_WAIT_MS.
-      state.waitingSince ??= this.#now()
-      if (this.#now() - state.waitingSince >= LONG_WAIT_MS && !this.#problems.has(`${keyOf(state.real)}:old`)) {
-        this.#problems.set(`${keyOf(state.real)}:old`, { code: WINDOWS_ACCESS_CODES.oldGeneration, message: windowsOldGenerationMessage(state.real, Math.floor((this.#now() - state.waitingSince) / 60_000)), warning: true })
-        this.#options.log(`windows access: ${state.real}: a command of the folder has run for over an hour, so its permissions have not been renewed`)
-        this.#options.onFindings?.(this.findings())
-      }
-      return
-    }
     // A new generation that fails (a write refused, the lock not had) is tried again, and the folder is not ready
     // meanwhile: its record says it was begun (pendingProjectSid), which the next session finishes first.
     if (!(await this.#prepare(record.folder, state.real, { rotate: true, after: 'stale' }))) this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
+    this.#watchHeld(state)
   }
 
-  /** Whether a command of the folder runs now (its run file, fieldbook-sandbox.mjs holdFolders); any doubt says yes. */
-  async #commandsRunning(real: string): Promise<boolean> {
+  /** The next look at a folder's held generations, where it has some (HELD_CHECK_MS, or `delayMs`). */
+  #watchHeld(state: FolderState, delayMs?: number): void {
+    if (this.#closed || state.heldTimer !== undefined || (this.#find(state.real)?.held ?? []).length === 0) return
+    state.heldTimer = setTimeout(() => {
+      state.heldTimer = undefined
+      void this.#queue(state, () => this.#checkHeld(state)).then(() => this.#watchHeld(state))
+    }, delayMs ?? this.#options.heldCheckMs ?? HELD_CHECK_MS)
+    state.heldTimer.unref?.()
+  }
+
+  /**
+   * A folder's held generations, looked at: what the panel says of their commands now; and, where the folder is idle
+   * (no session there: one that runs takes them off at its next start) and no command of one of them runs any more,
+   * that one's entries taken off the folder (#prepare, keeping its generation).
+   */
+  async #checkHeld(state: FolderState): Promise<void> {
+    const record = this.#find(state.real)
+    const running = await this.#runningCommands(state.real)
+    this.#noteOlder(state.real, record, running)
+    if (record === undefined || (record.held ?? []).length === 0 || running === 'unknown') return
+    if (this.#closed || this.#options.stopped?.() === true || state.running.size > 0 || record.pendingProjectSid !== undefined) return
+    if (!(record.held ?? []).some((entry) => !running.some((command) => command.generation === entry.generation))) return
+    await this.#prepare(record.folder, state.real, { rotate: false, after: 'stale' })
+  }
+
+  /** The commands of a folder that run now (runningCommands, its run files); `unknown` where that cannot be told. */
+  async #runningCommands(real: string): Promise<readonly RunningCommand[] | 'unknown'> {
     try {
-      return await (this.#options.commandsRunning ?? ((folder) => commandsRunning(accessMarkersDir(this.#options.stateDir), folder)))(real)
+      return await (this.#options.runningCommands ?? ((folder) => runningCommands(accessMarkersDir(this.#options.stateDir), folder)))(real)
     } catch {
-      return true
+      return 'unknown'
     }
+  }
+
+  /** What the panel says of a folder's commands of earlier generations: those whose run file names another than its own. */
+  #noteOlder(real: string, record: ProjectRecord | undefined, running: readonly RunningCommand[] | 'unknown'): void {
+    if (running === 'unknown') return
+    const current = record?.generation
+    const older = record === undefined ? [] : running.filter((command) => command.generation !== undefined && command.generation !== current)
+    this.#options.notes?.setOlder(real, older.map(olderCommandOf))
+  }
+
+  /**
+   * Whether the setting may stop a command when a session of `family` begins: not one of a session in a running turn
+   * (another session's work under way), nor one whose session dsh did not say (it could be one), nor one of the
+   * beginning session's own.
+   */
+  #stoppable(command: RunningCommand, family: string): boolean {
+    if (command.session === undefined) return false
+    const owner = this.#roots.get(command.session) ?? command.session
+    if (owner === family) return false
+    for (const state of this.#folders.values()) {
+      for (const id of state.running) if (id === command.session || (this.#roots.get(id) ?? id) === owner) return false
+    }
+    return true
+  }
+
+  /**
+   * End a folder's commands of earlier generations that `pick` picks: each runner (stopCommand), then the note again.
+   * `told`: the setting did it, so the panel says what was stopped, and why.
+   */
+  async #stopOlder(state: FolderState, pick: (command: RunningCommand) => boolean, told: boolean): Promise<StopOutcome> {
+    const record = this.#find(state.real)
+    const running = await this.#runningCommands(state.real)
+    if (record === undefined || running === 'unknown') return { stopped: [], failed: running === 'unknown' ? [`the commands running in ${state.real} could not be told`] : [] }
+    const older = running.filter((command) => command.generation !== undefined && command.generation !== record.generation && pick(command))
+    const stopped: OlderCommand[] = []
+    const failed: string[] = []
+    for (const command of older) {
+      const outcome = await (this.#options.stopCommand ?? stopRunner)(command).catch(() => 'refused' as const)
+      if (outcome === 'refused') failed.push(`${command.command ?? command.file}: it could not be ended (Task Manager ends it${command.pid === undefined ? '' : `: process ${String(command.pid)}`})`)
+      else stopped.push(olderCommandOf(command))
+    }
+    if (stopped.length > 0) {
+      this.#options.log(`windows access: ${state.real}: ${told ? 'a new session began, so ' : ''}${String(stopped.length)} command${stopped.length === 1 ? '' : 's'} from before the folder's permissions were renewed stopped (${stopped.map((command) => command.command ?? command.id).join('; ').slice(0, 500)})`)
+      if (told) this.#options.notes?.addStopped(state.real, stopped)
+    }
+    for (const line of failed) this.#options.log(`windows access: ${state.real}: ${line}`)
+    // Gone once their runners have closed their run files (at once, as a rule).
+    for (let wait = 0; wait < 20 && stopped.length > 0; wait += 1) {
+      const now = await this.#runningCommands(state.real)
+      if (now !== 'unknown' && !now.some((command) => stopped.some((each) => each.id === command.file))) break
+      await sleep(250)
+    }
+    this.#noteOlder(state.real, record, await this.#runningCommands(state.real))
+    return { stopped, failed }
+  }
+
+  /** The setting, as config.json says now: off where it cannot be read. */
+  async #stopOlderSetting(): Promise<boolean> {
+    try {
+      return (await this.#options.stopOlderOnNewSession?.()) === true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Whether a session (by its root) begins in a folder for the first time: recorded either way (whatever the setting
+   * says, so that turning it on later does not take every earlier session for a new one). A record that cannot be read
+   * or written is taken as empty: every session is then new.
+   */
+  async #seenFirst(real: string, family: string): Promise<boolean> {
+    const file = join(this.#options.stateDir, SESSIONS_SEEN_NAME)
+    this.#seen ??= readFile(file, 'utf8').then(
+      (text) => {
+        const value = JSON.parse(text) as { readonly v?: unknown; readonly folders?: unknown }
+        const folders = value.v === 1 && typeof value.folders === 'object' && value.folders !== null ? (value.folders as Record<string, unknown>) : {}
+        return new Map(Object.entries(folders).map(([key, ids]) => [key, Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : []]))
+      },
+      () => new Map<string, string[]>(),
+    )
+    const seen = await this.#seen
+    const key = projectMarkerName(real)
+    const ids = seen.get(key) ?? []
+    if (ids.includes(family)) return false
+    seen.set(key, [...ids, family].slice(-SESSIONS_KEPT))
+    await writeFileAtomic(file, `${JSON.stringify({ v: 1, folders: Object.fromEntries(seen) })}\n`, { mode: 0o600, dirMode: 0o700 }).catch((error: unknown) => this.#options.log(`windows access: the record of sessions seen could not be written: ${messageOf(error)}`))
+    return true
   }
 
   #now(): number {
@@ -837,13 +1086,21 @@ export class WindowsProjectAccess {
       const earlier = this.#find(real)
       // A new generation begun and not finished is never given up for the one before it (what was moved out meanwhile
       // would be writable again): it is begun anew, or nothing is done.
-      if (earlier?.pendingProjectSid !== undefined && !rotate) throw new Error('a new generation of its permissions was begun and not finished: Fieldbook finishes it once no command of the folder runs')
+      if (earlier?.pendingProjectSid !== undefined && !rotate) throw new Error('a new generation of its permissions was begun and not finished: Fieldbook finishes it at the next session there, or on its timer')
       // Kept, unless a new one is asked for, or the record has none (from before generations).
       const kept = earlier !== undefined && !rotate && isGeneration(earlier.generation) && projectWriteSid(real, earlier.generation) === earlier.ids.projectSid ? earlier.generation : undefined
       const generation = kept ?? newGeneration()
       // The SID the runner gives the command's token is worked out from the folder dsh lets it write in, which is the
       // folder as Windows names it, and the generation its marker names.
       const ids: AccessIds = { groupSid: group.groupSid, personSid: group.personSid, projectSid: projectWriteSid(real, generation) }
+      // The folder's generations a command of which still runs (its run files, looked for once the folder is marked
+      // pending, so that none starts unseen): those but the one it is to have are held, their entries kept on the
+      // folder for those commands; held ones none of whose commands runs any more go. Any doubt holds them all.
+      const running = await this.#runningCommands(real)
+      const live = (entry: HeldGeneration): boolean => running === 'unknown' || running.some((command) => command.generation === entry.generation)
+      const known: HeldGeneration[] = [...(earlier !== undefined && isGeneration(earlier.generation) && projectWriteSid(real, earlier.generation) === earlier.ids.projectSid ? [{ generation: earlier.generation, sid: earlier.ids.projectSid, since: now }] : []), ...(earlier?.held ?? [])]
+      const held = [...new Map(known.filter((entry) => entry.sid !== ids.projectSid && live(entry)).map((entry) => [entry.sid, earlier?.held?.find((each) => each.sid === entry.sid) ?? entry])).values()]
+      const released = (earlier?.held ?? []).filter((entry) => !held.some((each) => each.sid === entry.sid)).map((entry) => entry.sid)
       const first = earlier === undefined || earlier.pendingProjectSid !== undefined || earlier.ids.groupSid !== ids.groupSid || earlier.ids.personSid !== ids.personSid || earlier.ids.projectSid !== ids.projectSid
       const accountSids = group.accountSids ?? []
       // What the grant is about to add (the new SID's entry among it), and what the folder's DACL was where it is to be
@@ -857,7 +1114,7 @@ export class WindowsProjectAccess {
         const provisional: ProjectRecord =
           earlier === undefined
             ? { folder, real, ids, generation, root: planned.root, label: planned.label, protected: [], grantedAt: now, refreshedAt: 0, rootBefore }
-            : { ...earlier, root: [...new Set([...earlier.root, ...planned.root])], label: earlier.label ?? planned.label, pendingGroupSid: ids.groupSid, pendingProjectSid: ids.projectSid === earlier.ids.projectSid ? earlier.pendingProjectSid : ids.projectSid, rootBefore }
+            : { ...earlier, root: [...new Set([...earlier.root, ...planned.root])], label: earlier.label ?? planned.label, pendingGroupSid: ids.groupSid, pendingProjectSid: ids.projectSid === earlier.ids.projectSid ? earlier.pendingProjectSid : ids.projectSid, rootBefore, held: withHeld(earlier.held, held) }
         await this.#commit((latest) => withProject(latest, provisional))
         basis = provisional
       } else if (earlier.rootBefore === undefined && rootBefore !== undefined) {
@@ -868,8 +1125,8 @@ export class WindowsProjectAccess {
       const look = this.#options.scan === undefined && this.#options.linked === undefined ? oneLook(real) : { scan: this.#options.scan, linked: this.#options.linked, relook: this.#options.relook, objects: this.#options.objects }
       const outcome =
         first || earlier === undefined
-          ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, rootBefore, relook: look.relook, objects: look.objects, recordInner: (inner) => this.#commit((latest) => { const now = latest.projects.find((project) => keyOf(project.real) === keyOf(real)); return now === undefined ? latest : withProject(latest, { ...now, inner }) }) })
-          : await refreshProject(this.#options.backend, { ...earlier, rootBefore }, { now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, relook: look.relook })
+          ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, rootBefore, relook: look.relook, objects: look.objects, held, recordInner: (inner) => this.#commit((latest) => { const now = latest.projects.find((project) => keyOf(project.real) === keyOf(real)); return now === undefined ? latest : withProject(latest, { ...now, inner }) }) })
+          : await refreshProject(this.#options.backend, { ...earlier, rootBefore }, { now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, relook: look.relook, release: released })
       // Never over another generation's record (a second writer's): what it wrote stays, and this start fails.
       await this.#commit((latest) => {
         const there = latest.projects.find((project) => keyOf(project.real) === keyOf(real))
@@ -878,13 +1135,10 @@ export class WindowsProjectAccess {
       })
       const way = await this.#grantWay(real, ids.groupSid)
       const renewed = outcome.record.ids.projectSid === ids.projectSid && ids.projectSid !== earlier?.ids.projectSid
-      if (renewed) {
-        const state = this.#state(real)
-        state.rotatedAt = now
-        state.waitingSince = undefined
-        this.#problems.delete(`${keyOf(real)}:old`)
-      }
-      const what = earlier === undefined ? 'granted to the sandbox' : renewed ? 'granted under a new generation (no command of it running)' : first ? 'granted again' : 'looked through again'
+      if (renewed) this.#state(real).rotatedAt = now
+      const keptFor = outcome.record.held ?? []
+      const what = earlier === undefined ? 'granted to the sandbox' : renewed ? `granted under a new generation${keptFor.length === 0 ? '' : ` (${String(keptFor.length)} earlier generation${keptFor.length === 1 ? "'s" : "s'"} entries kept while a command of ${keptFor.length === 1 ? 'it' : 'them'} still runs)`}` : first ? 'granted again' : 'looked through again'
+      this.#noteOlder(real, outcome.record, running)
       for (const note of outcome.notes ?? []) this.#options.log(`windows access: ${real}: ${note}`)
       this.#options.log(`windows access: ${real}: ${what} in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths, ${String(outcome.record.linked?.length ?? 0)} hard-linked files kept from being changed)`)
       if (outcome.failed.length > 0) {
@@ -1013,6 +1267,17 @@ export class WindowsProjectAccess {
     await writeFileAtomic(this.#markerFile(real), markerText(state), { mode: 0o600, dirMode: 0o700 })
     if (folder !== undefined) folder.ready = typeof state === 'object' && 'ready' in state
   }
+}
+
+/** Held generations recorded before a write: those recorded already, and those this write is to hold. */
+function withHeld(earlier: readonly HeldGeneration[] | undefined, held: readonly HeldGeneration[]): readonly HeldGeneration[] | undefined {
+  const all = [...new Map([...(earlier ?? []), ...held].map((entry) => [entry.sid, entry])).values()]
+  return all.length === 0 ? undefined : all
+}
+
+/** A running command as the panel is told of it. */
+function olderCommandOf(command: RunningCommand): OlderCommand {
+  return { id: command.file, ...(command.command === undefined ? {} : { command: command.command }), ...(command.session === undefined ? {} : { session: command.session }), ...(command.at === undefined ? {} : { since: command.at }), ...(command.pid === undefined ? {} : { pid: command.pid }) }
 }
 
 /** A record with this project's record in place of any of the same folder (as Windows names it). */

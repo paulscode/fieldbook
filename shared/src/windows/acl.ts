@@ -11,10 +11,13 @@
 //   folder. A file or folder moved out of the project keeps the entries it inherited there, this one's and the Low
 //   label's (measured on Server 2019: a command of the folder's then wrote it by its path, and through a hard link, a
 //   junction or a symbolic link back into the project, F-R3-SEC3-1). So the folder gets a new generation, a new SID,
-//   from time to time, never while a command of it runs (project-access.ts says when, and how long what was moved out
-//   stays writable meanwhile), the old SID's entry taken off in the same write as the new one's is added
-//   (grantProject, writeRoot): Windows works out again what everything in the folder inherits, and what was moved out
-//   keeps only an SID that no command's token carries any more. At a new generation, each thing in the folder is
+//   from time to time (project-access.ts says when, and how long what was moved out stays writable meanwhile), the
+//   old SID's entry taken off in the same write as the new one's is added (grantProject, writeRoot): Windows works out
+//   again what everything in the folder inherits, and what was moved out keeps only an SID that no command started
+//   since carries. Where a command of the old generation still runs, its SID's entry is kept on the folder (held:
+//   ProjectRecord.held, recorded before that write) so that the command keeps working there, and taken off once no
+//   command of it runs (refreshProject's `release`, which looks for hard links first as any write that carries entries
+//   down); what was moved out stays writable by that command alone until then. At a new generation, each thing in the folder is
 //   looked at too (settleObjects): what a command made that has entries of its own inherits only, and what another
 //   owner's own entries would pass a write in (as below) is rewritten as the folder is, and put back at Forget;
 // - READ_CONTROL alone for OWNER RIGHTS (S-1-3-4): what a sandbox account makes there belongs to it, and an owner may
@@ -1110,11 +1113,38 @@ export interface ProjectRecord {
   readonly rootWritten?: string | undefined
   /** This folder's earlier generations' SIDs (the last of them): what a command named of them is taken off at Forget. */
   readonly earlierSids?: readonly string[] | undefined
+  /**
+   * Earlier generations whose entries are kept on the folder alongside this one's, because a command started under one
+   * still runs (its run file, project-access.ts): those commands keep working in the project, and no command started
+   * since carries their SID. Recorded before the write that keeps them (a new generation's), taken off the folder once
+   * no command of theirs runs, and at Forget and uninstall with the rest.
+   */
+  readonly held?: readonly HeldGeneration[] | undefined
   /** What in the folder Fieldbook rewrote as it does the folder (settleObjects), to put back at Forget. */
   readonly inner?: readonly InnerRecord[] | undefined
   /** When it was granted, and last refreshed (ms). */
   readonly grantedAt: number
   readonly refreshedAt: number
+}
+
+/** An earlier generation of a folder's permissions whose entry stays on the folder while a command of it runs. */
+export interface HeldGeneration {
+  /** The generation (runner.ts newGeneration), as its commands' run files name it. */
+  readonly generation: string
+  /** Its project SID (projectWriteSid of the folder and it): the entry kept on the folder. */
+  readonly sid: string
+  /** When the folder's next generation began while a command of this one still ran (ms). */
+  readonly since: number
+}
+
+/** The entry a held generation keeps on the project's folder: its SID's, as projectAces gives a generation's. */
+export function heldAce(sid: string): Ace {
+  return ace('A', INHERIT, RIGHTS.modify, sid)
+}
+
+/** Every SID of a folder's own that its record names: its generation's, one cut short, earlier ones, and held ones. */
+export function ownProjectSids(record: ProjectRecord): string[] {
+  return unique([record.ids.projectSid, ...(record.pendingProjectSid === undefined ? [] : [record.pendingProjectSid]), ...(record.held ?? []).map((entry) => entry.sid), ...(record.earlierSids ?? [])])
 }
 
 /** Everything Fieldbook added to permissions on this computer, kept in the state folder (windows-access.json). */
@@ -1648,8 +1678,12 @@ export interface GrantOutcome {
  * the person may change its permissions only through the entry this grant gives them (measured on the test machine:
  * taking that entry off first left the person unable to give such a file its new entries).
  */
-export async function grantProject(backend: AclBackend, { folder, real, ids, earlier, generation = earlier?.generation, now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles, knownOriginal, keep, projectRoots = [real], accountSids = [], rootBefore = earlier?.rootBefore, relook, objects, recordInner }: { folder: string; real: string; ids: AccessIds; earlier?: ProjectRecord | undefined; generation?: string | undefined; now?: number; scan?: (path: string) => Promise<ProjectScan>; recordInner?: ((inner: InnerRecord[]) => Promise<void>) | undefined } & LinkedOptions & RootOptions): Promise<GrantOutcome> {
+export async function grantProject(backend: AclBackend, { folder, real, ids, earlier, generation = earlier?.generation, now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles, knownOriginal, keep, projectRoots = [real], accountSids = [], rootBefore = earlier?.rootBefore, relook, objects, recordInner, held = earlier?.held ?? [] }: { folder: string; real: string; ids: AccessIds; earlier?: ProjectRecord | undefined; generation?: string | undefined; now?: number; scan?: (path: string) => Promise<ProjectScan>; recordInner?: ((inner: InnerRecord[]) => Promise<void>) | undefined; held?: readonly HeldGeneration[] } & LinkedOptions & RootOptions): Promise<GrantOutcome> {
   const wanted = projectAces(ids)
+  // Earlier generations a command of which still runs: their entries stay on the folder (never this one's own SID).
+  const holding = held.filter((entry) => normalSid(entry.sid) !== normalSid(ids.projectSid))
+  const heldSids = new Set(holding.map((entry) => normalSid(entry.sid)))
+  const isHeld = (text: string): boolean => heldSids.has(parseAce(text).sid)
   const changed = earlier !== undefined && !sameIds(earlier.ids, ids)
   const regrouped = earlier !== undefined && (earlier.ids.groupSid !== ids.groupSid || earlier.ids.personSid !== ids.personSid)
   // The hard-linked files first: the folder's entries are carried down to everything in it as soon as it has them.
@@ -1666,7 +1700,9 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
   // person are the same (an earlier project SID's, a grant cut short's), after the new grant is on where not.
   const earlierRoot = earlier?.root ?? []
   const keptRoot = earlierRoot.filter((text) => wanted.some((entry) => sameAce(entry, parseAce(text))))
-  const dropNow = regrouped ? [] : earlierRoot.filter((text) => !keptRoot.includes(text))
+  // A held generation's entry is neither dropped now nor after: it goes once no command of it runs (refreshProject).
+  const heldRoot = unique([...earlierRoot.filter((text) => !keptRoot.includes(text) && isHeld(text)), ...holding.map((entry) => heldAce(entry.sid).raw)])
+  const dropNow = regrouped ? [] : earlierRoot.filter((text) => !keptRoot.includes(text) && !isHeld(text))
   const rewrite: RootRewrite = { personSid: ids.personSid, accountSids, groupSids, ours: oursOnRoot(earlierRoot, groupSids), before: rootBefore }
   // Hard links made since the look (the person's own install meanwhile) are kept from commands too, just before the
   // write that carries the folder's entries down, and once more just after it (E).
@@ -1702,8 +1738,9 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
     rootIdentity: rootIsRewritten ? (earlier?.rootIdentity ?? root.identity) : undefined,
     rootWritten: rootIsRewritten ? (root.written ?? earlier?.rootWritten) : undefined,
     earlierSids: earlier === undefined || earlier.ids.projectSid === ids.projectSid ? earlier?.earlierSids : unique([...(earlier.earlierSids ?? []), earlier.ids.projectSid, ...(earlier.pendingProjectSid === undefined || earlier.pendingProjectSid === ids.projectSid ? [] : [earlier.pendingProjectSid])]).slice(-EARLIER_SIDS_KEPT),
+    held: holding.length === 0 ? undefined : holding,
     inner: settled?.inner ?? earlier?.inner,
-    root: unique([...keptRoot, ...root.added, ...(regrouped ? earlierRoot.filter((text) => !keptRoot.includes(text)) : [])]),
+    root: unique([...keptRoot, ...heldRoot, ...root.added, ...(regrouped ? earlierRoot.filter((text) => !keptRoot.includes(text) && !isHeld(text)) : [])]),
     label,
     protected: regrouped ? [] : (earlier?.protected ?? []),
     linked: linkedNow,
@@ -1723,7 +1760,7 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
       failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
-  const gone = earlierRoot.filter((text) => !keptRoot.includes(text))
+  const gone = earlierRoot.filter((text) => !keptRoot.includes(text) && !isHeld(text))
   try {
     await removeFromPath(backend, real, gone, [], undefined, { root: real })
     // A rewritten folder: what Fieldbook wrote is now this, which Forget compares with before putting it back.
@@ -1758,8 +1795,14 @@ export async function plannedGrant(backend: AclBackend, real: string, ids: Acces
  * not found now has its entries taken off where it still is (it was renamed, or is no longer a repository), and stays
  * in the record where that fails or the folder could not be looked through whole.
  */
-export async function refreshProject(backend: AclBackend, record: ProjectRecord, { now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles, knownOriginal, keep, projectRoots = [record.real], looked, accountSids = [], rootBefore: plannedBefore, relook }: { now?: number; scan?: (path: string) => Promise<ProjectScan>; looked?: LinkedOutcome | undefined } & LinkedOptions & RootOptions = {}): Promise<GrantOutcome> {
+export async function refreshProject(backend: AclBackend, record: ProjectRecord, { now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles, knownOriginal, keep, projectRoots = [record.real], looked, accountSids = [], rootBefore: plannedBefore, relook, release = [] }: { now?: number; scan?: (path: string) => Promise<ProjectScan>; looked?: LinkedOutcome | undefined; release?: readonly string[] } & LinkedOptions & RootOptions = {}): Promise<GrantOutcome> {
   const failed: string[] = []
+  // Held generations no command of which runs any more (`release`, their SIDs): their entries go in the folder's write
+  // (after the look for hard links, as any write that carries entries down), and from the record once written.
+  const releasing = new Set(release.map(normalSid).filter((sid) => sid !== normalSid(record.ids.projectSid)))
+  const released = (text: string): boolean => releasing.has(parseAce(text).sid)
+  const drop = releasing.size === 0 ? [] : unique([...record.root.filter(released), ...[...releasing].map((sid) => heldAce(sid).raw)])
+  let held = record.held
   let root = record.root
   let label = record.label
   let rootBefore = record.rootBefore ?? plannedBefore
@@ -1802,13 +1845,18 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
       notes.push(`${String(since.files.length)} hard-linked files made ${when} looked after`)
       if (!caught.whole) throw new Error(`hard links made ${when} could not all be kept from commands (${caught.failed.slice(0, 3).join('; ')})`)
     }
-    const again = await writeRoot(backend, record.real, { wanted: projectAces(record.ids), label: projectLabel(), rewrite: { personSid: record.ids.personSid, accountSids, groupSids: [record.ids.groupSid], ours: oursOnRoot(record.root, [record.ids.groupSid]), before: rootBefore }, before: () => linkedSince('since the folder was looked through') })
+    const again = await writeRoot(backend, record.real, { wanted: projectAces(record.ids), drop, label: projectLabel(), rewrite: { personSid: record.ids.personSid, accountSids, groupSids: [record.ids.groupSid], ours: oursOnRoot(record.root, [record.ids.groupSid]), before: rootBefore }, before: () => linkedSince('since the folder was looked through') })
     if (again.written !== undefined || again.labelSet) await linkedSince("while the folder's permissions were written")
     if (again.written !== undefined && (rootBefore ?? again.rootBefore) !== undefined) {
       rootWritten = again.written
       rootIdentity ??= again.identity
     }
-    root = unique([...root, ...again.added])
+    root = unique([...root.filter((text) => !released(text)), ...again.added])
+    if (releasing.size > 0) {
+      const left = (held ?? []).filter((entry) => !releasing.has(normalSid(entry.sid)))
+      held = left.length === 0 ? undefined : left
+      notes.push(`${String(releasing.size)} earlier generation${releasing.size === 1 ? "'s" : "s'"} entries taken off (no command of ${releasing.size === 1 ? 'it' : 'them'} runs any more)`)
+    }
     rootBefore ??= again.rootBefore
     if (again.labelSet) label = { set: projectLabel().raw, before: label?.before ?? again.labelBefore }
   } catch (error) {
@@ -1845,7 +1893,7 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
       failed.push(`${earlier.path}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
-  return { record: { ...record, root, label, rootBefore, rootWritten, rootIdentity, protected: paths, linked, linkedAgain, refreshedAt: now }, failed: unique(failed), scan: found, notes }
+  return { record: { ...record, root, held, label, rootBefore, rootWritten, rootIdentity, protected: paths, linked, linkedAgain, refreshedAt: now }, failed: unique(failed), scan: found, notes }
 }
 
 /**
@@ -1938,9 +1986,9 @@ export async function removeProjectAccess(backend: AclBackend, record: ProjectRe
   const failed: string[] = []
   const notes: string[] = []
   const inner = record.inner ?? []
-  // This folder's own SIDs (its generation's, one cut short, its earlier ones'), never another project's: one nested
-  // in it keeps what names its own.
-  const projectSids = unique([record.ids.projectSid, ...(record.pendingProjectSid === undefined ? [] : [record.pendingProjectSid]), ...(record.earlierSids ?? [])])
+  // This folder's own SIDs (its generation's, one cut short, held ones, its earlier ones'), never another project's:
+  // one nested in it keeps what names its own.
+  const projectSids = ownProjectSids(record)
   if (owners.length > 0) failed.push(...(await returnOwnership(backend, record.real, owners, record.ids.personSid, { strip: [...groupSids, ...projectSids] })).failed)
   // Taking entries back carries the folder's entries down again: hard links made since the grant are protected (and
   // recorded) first, so that they too are put back as they were, never left with entries worked out from the project.

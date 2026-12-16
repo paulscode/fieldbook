@@ -52,6 +52,8 @@ export declare function waitForAccess(
   facts?: { read?: (file: string) => string | undefined; sleep?: (ms: number) => void; now?: () => number; notice?: (line: string) => void; waitMs?: number; missingWaitMs?: number },
 ): string[]
 export declare function runFilePrefix(folder: string): string
+export declare function runFileCommand(command: readonly string[]): string
+export declare function runFileText(facts: { pid: number; created?: string | undefined; session?: string | undefined; command: readonly string[]; at: number }): string
 export declare function holdFolders<H>(
   dir: string,
   writable: readonly string[],

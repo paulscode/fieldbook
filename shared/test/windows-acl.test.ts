@@ -247,6 +247,39 @@ describe('granting, refreshing and taking back', () => {
     for (const path of [git.path, holder.path, nested.path]) expect(backend.state.get(path)).toBe(inherited)
   })
 
+  it("keeps a held generation's entry through a new generation and a group change, takes it off once released (after looking for hard links), and at Forget even past the earlier SIDs kept", async () => {
+    const OLD = 'S-1-4-111-222-2'
+    const NEW = 'S-1-4-333-444-2'
+    const backend = memoryBackend({ [real]: ROOT_BEFORE, [git.path]: inherited })
+    const first = await grantProject(backend, { folder: real, real, ids: { ...IDS, projectSid: OLD }, now: 1, scan: scanOf([git]) })
+    const held = [{ generation: 'a'.repeat(32), sid: OLD, since: 2 }]
+    // The next generation, holding the old one: both on the folder, in one write.
+    const writes = backend.writes.length
+    const second = await grantProject(backend, { folder: real, real, ids: { ...IDS, projectSid: NEW }, earlier: first.record, now: 2, scan: scanOf([git]), held })
+    expect(backend.writes.slice(writes).filter((path) => path === real)).toHaveLength(1)
+    expect(backend.state.get(real)).toContain(`(A;OICI;0x1301bf;;;${OLD})`)
+    expect(backend.state.get(real)).toContain(`(A;OICI;0x1301bf;;;${NEW})`)
+    expect(second.record.held).toEqual(held)
+    expect(second.record.root).toContain(`(A;OICI;0x1301bf;;;${OLD})`)
+    // A group change (setup made the group anew) keeps it.
+    const regrouped = await grantProject(backend, { folder: real, real, ids: { ...IDS, groupSid: NEW_GROUP, projectSid: NEW }, earlier: second.record, now: 3, scan: scanOf([git]) })
+    expect(backend.state.get(real)).toContain(`(A;OICI;0x1301bf;;;${OLD})`)
+    expect(regrouped.record.held).toEqual(held)
+    // Released: its entry goes in the refresh's write, after the look for hard links; from the record once written.
+    const looked: string[] = []
+    const released = await refreshProject(backend, regrouped.record, { now: 4, scan: scanOf([git]), linked: async () => (looked.push('look'), { files: [], count: 0, partial: false, unreadable: [] }), release: [OLD] })
+    expect(looked).toEqual(['look'])
+    expect(backend.state.get(real)).not.toContain(OLD)
+    expect(released.record.held).toBeUndefined()
+    expect(released.record.root.some((text) => text.includes(OLD))).toBe(false)
+    // Forget takes a held SID back even where the record's earlier SIDs no longer name it.
+    const again = await grantProject(backend, { folder: real, real, ids: { ...IDS, groupSid: NEW_GROUP, projectSid: OLD }, earlier: released.record, now: 5, scan: scanOf([git]), held: [{ generation: 'b'.repeat(32), sid: NEW, since: 5 }] })
+    expect(backend.state.get(real)).toContain(`(A;OICI;0x1301bf;;;${NEW})`)
+    expect((await removeProjectAccess(backend, { ...again.record, earlierSids: [], root: again.record.root.filter((text) => !text.includes(NEW)) }, [GROUP, NEW_GROUP])).failed).toEqual([])
+    expect(backend.state.get(real)).not.toContain(NEW)
+    expect(backend.state.get(real)).not.toContain(OLD)
+  })
+
   it("puts back a label the folder had, leaves entries that were there before, and a label the person set since", async () => {
     const withMine = `D:AI(A;OICI;0x1301bf;;;${GROUP})${inherited.slice(4)}S:(ML;OICI;NW;;;S-1-16-8192)`
     const backend = memoryBackend({ [real]: withMine })
