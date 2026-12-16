@@ -196,6 +196,7 @@ const PUBLIC_API: string[] = [
   'readStopOlderSetting',
   'writeStopOlderSetting',
   'WINDOWS_SETTINGS_NAME',
+  'SESSIONS_SEEN_NAME',
   'checkWindowsSessionFolder',
   'judgeWindowsSecurity',
   'useWindowsSecurity',

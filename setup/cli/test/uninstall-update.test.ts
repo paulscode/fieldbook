@@ -167,6 +167,8 @@ describe('fieldbook uninstall', () => {
     writeFileSync(join(paths.dataDir, 'proxy', 'session-1'), '')
     // The folder of the commands' own temp folders, as macOS's sandbox script leaves it.
     mkdirSync(join(paths.dataDir, 'tmp'), { recursive: true })
+    // Windows' supervisor's record of the sessions seen in each folder, and the setting the extension writes for it.
+    for (const name of ['windows-sessions.json', 'windows-settings.json']) writeFileSync(join(paths.stateDir, name), '{"v":1}')
     const out = io()
     expect(await main(['uninstall', '--keep-token', '--yes'], out)).toBe(EXIT.ok)
     expect(readdirSync(join(root, 'fb'))).toEqual(['data'])

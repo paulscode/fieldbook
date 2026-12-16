@@ -584,7 +584,7 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
     let running: RunningCommand[] = []
     const ended: string[] = []
     const notes = new WindowsCommandNotes()
-    const { access, stateDir, logs } = keeper(backend, { runningCommands: async () => running, notes, heldCheckMs: 60_000_000, stopOlderOnNewSession: async () => true, stopCommand: async (each) => {
+    const { access, stateDir, logs, marker } = keeper(backend, { runningCommands: async () => running, notes, heldCheckMs: 60_000_000, stopOlderOnNewSession: async () => true, stopCommand: async (each) => {
       ended.push(String(each.session))
       running = running.filter((other) => other.file !== each.file)
       return 'stopped'
@@ -606,10 +606,15 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
     await access.stopped(PROJECT, 'mine')
     // A new session (a subagent of it counts as it): renewed, so that they are of an earlier generation, and the idle
     // session's stopped; the busy session's and the unnamed one's left, held.
+    const began = Date.now()
     await access.started(PROJECT, 'fresh')
     const two = access.record.projects[0]?.generation
     expect(two).not.toBe(one)
     expect(ended).toEqual(['old-session'])
+    // Its commands run at once: the folder is ready under the new generation once its start is done (no wait for the
+    // stopped command's run file inside the folder's queue).
+    expect(marker(PROJECT)).toBe(`ready ${String(two)}\n`)
+    expect(Date.now() - began).toBeLessThan(2000)
     expect(access.record.projects[0]?.held?.map((entry) => entry.generation)).toEqual([one])
     expect(notes.stopped).toEqual([expect.objectContaining({ folder: PROJECT, commands: [expect.objectContaining({ command: 'npm run dev', session: 'old-session' })] })])
     expect(logs.some((line) => line.includes("a new session began, so 1 command from before the folder's permissions were renewed stopped (npm run dev)"))).toBe(true)

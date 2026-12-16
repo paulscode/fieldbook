@@ -939,6 +939,8 @@ export class WindowsProjectAccess {
 
   /** Keep the record of sessions seen (capped: the last folders, sessions and roots seen). */
   async #saveSeen(): Promise<void> {
+    // Never once the supervisor stops (uninstall empties the state folder after it has stopped the agent).
+    if (this.#closed || this.#options.stopped?.() === true) return
     const seen = await this.#seenRecord()
     while (seen.folders.size > SESSION_FOLDERS_KEPT) seen.folders.delete(seen.folders.keys().next().value as string)
     while (seen.roots.size > ROOTS_KEPT) seen.roots.delete(seen.roots.keys().next().value as string)

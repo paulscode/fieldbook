@@ -36,7 +36,9 @@ import {
   serverTrustOf,
   RUN_FOLDERS_FILE,
   runDirName,
+  SESSIONS_SEEN_NAME,
   SOCKETS_FILE,
+  WINDOWS_SETTINGS_NAME,
   LINKED_FILES_FILE,
   stopAgent,
 } from '@fieldbook/shared'
@@ -398,7 +400,7 @@ async function stopEverything(report: Report, paths: FieldbookPaths, options: Un
 const OWN_ENTRIES = {
   data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'proxy', 'tmp', 'windows', 'install.json', MADE_FOLDERS_FILE, USER_PATH_FILE, TOKEN_FOR_FILE, TOKEN_CA_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, LINKED_FILES_FILE, 'agent.where', 'agent.where.lock'],
   config: ['config.json', 'dsh.patch.yml', 'server-ca-*', 'fieldbook-sandbox.dpapi', 'fieldbook-sandboxnet.dpapi'],
-  state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*', 'checkpoints', 'windows-access.json', 'windows-access'],
+  state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*', 'checkpoints', 'windows-access.json', 'windows-access', SESSIONS_SEEN_NAME, WINDOWS_SETTINGS_NAME],
   cache: ['npm', 'first-question', 'node-v*'],
 } as const
 
