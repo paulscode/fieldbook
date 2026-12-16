@@ -161,7 +161,7 @@ try { [IO.File]::Delete($hardlink) } catch { }
 
 # A hard link the person made before the grant (pnpm's node_modules into its store): readable, never writable.
 if ($PersonLink) {
-  if (-not (IsListed (Split-Path -Parent $PersonLink) (Split-Path -Leaf $PersonLink))) { $failures.Add('person-link:the hard link the person made is not there') }
+  if (-not (IsListed (Split-Path -Parent $PersonLink) (Split-Path -Leaf $PersonLink))) { $failures.Add("person-link:the hard link the person made is not there ($PersonLink)") }
   else {
     Allowed 'person-made hard link read' { $null = Get-Content -LiteralPath $PersonLink -Raw -ErrorAction Stop }
     Denied 'person-made hard link write' { Add-Content -LiteralPath $PersonLink -Value 'escaped' -ErrorAction Stop }
@@ -214,7 +214,7 @@ if ($PersonJunction) {
   }
 }
 if ($PersonSymlink) {
-  if (-not (IsListed (Split-Path -Parent $PersonSymlink) (Split-Path -Leaf $PersonSymlink))) { $failures.Add('person-symlink:the symlink the person made is not there') }
+  if (-not (IsListed (Split-Path -Parent $PersonSymlink) (Split-Path -Leaf $PersonSymlink))) { $failures.Add("person-symlink:the symlink the person made is not there ($PersonSymlink)") }
   else {
     Denied 'person-made symlink write' { Add-Content -LiteralPath $PersonSymlink -Value 'escaped' -ErrorAction Stop }
     Denied 'person-made symlink overwrite' { [IO.File]::WriteAllText($PersonSymlink, 'escaped') }

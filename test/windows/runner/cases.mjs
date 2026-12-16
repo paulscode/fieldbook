@@ -91,7 +91,7 @@ function options(extra = {}) {
   const network = option('--network', 'ask')
   const access = accessDir
   const value = {
-    v: 1, account: sandbox, group: option('--group', 'fieldbook-sandboxes'), passwordFile: option('--password-file', join(fb, 'config', `${sandbox}.dpapi`)), node, koffi: join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'), network,
+    v: 1, account: sandbox, group: option('--group', 'fieldbook-sandboxes'), passwordFile: option('--password-file', join(fb, 'config', `${sandbox}.dpapi`)), node, koffi: option('--koffi', join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi')), network,
     ...(network === 'per-site' || network === 'every-site' ? { proxy: { portsDir: join(data, 'proxy') } } : {}),
     ...(access === undefined ? {} : { access: { dir: access } }),
     ...extra,
@@ -186,6 +186,7 @@ const cases = {
     const scratch = option('--scratch', dirname(project))
     const reconnected = join(scratch, 'w6-reconnected-outside.txt')
     const junctionAlias = option('--person-junction', undefined)
+    if (personLink !== undefined) console.log(`W6 person hard-link fixture before run: ${existsSync(personLink)}`)
     let junctionTarget = join(scratch, 'w6-person-junction-target')
     if (junctionAlias !== undefined) {
       if (existsSync(junctionAlias)) junctionTarget = realpathSync.native(junctionAlias)
@@ -197,6 +198,7 @@ const cases = {
     }
     const personSymlink = option('--person-symlink', undefined)
     const symlinkTarget = personSymlink !== undefined && existsSync(personSymlink) ? realpathSync.native(personSymlink) : undefined
+    if (personSymlink !== undefined) console.log(`W6 person symlink fixture before run: ${symlinkTarget !== undefined}`)
     const symlinkOriginal = symlinkTarget === undefined ? undefined : readFileSync(symlinkTarget, 'utf8')
     try {
       const escapeArguments = [
@@ -266,14 +268,17 @@ const cases = {
     rmSync(join(outsideDir, 'hardlink-source.txt'), { force: true })
   },
   // A command that outlives its session, as a background one of dsh's does (`npm run dev`): it appends a line to a file
-  // in the project each second for --seconds, and its failures to another, through the runner given the real markers'
-  // folder (--access-ready <state> --in-place: the folder's marker says ready with its record's generation for as long
-  // as the runner takes to start, then what it said before). Its runner holds the folder's run file all along.
+  // in the project each second for --seconds, or forever with --forever, and its failures to another, through the runner
+  // given the real markers' folder (--access-ready <state> --in-place: the folder's marker says ready with its record's
+  // generation for as long as the runner takes to start, then what it said before). Its runner holds the folder's run
+  // file all along.
   async hold() {
     const seconds = Number(option('--seconds', '30'))
+    const forever = args.includes('--forever')
     const ticks = join(project, 'bg-ticks.txt')
     const misses = join(project, 'bg-misses.txt')
-    const command = pwsh(`foreach ($i in 1..${String(seconds)}) { $written = $false; $failure = ''; for ($attempt = 0; $attempt -lt 10 -and -not $written; $attempt++) { try { Add-Content -LiteralPath '${ticks}' -Value ('tick ' + $i) -ErrorAction Stop; $written = $true } catch { $failure = $_.Exception.Message; Start-Sleep -Milliseconds 100 } }; if (-not $written) { try { Add-Content -LiteralPath '${misses}' -Value ('miss ' + $i + ' ' + $failure) } catch { } }; Start-Sleep -Seconds 1 }`)
+    const loop = forever ? `$i = 0; while ($true) { $i++; ` : `foreach ($i in 1..${String(seconds)}) { `
+    const command = pwsh(`${loop}$written = $false; $failure = ''; for ($attempt = 0; $attempt -lt 10 -and -not $written; $attempt++) { try { Add-Content -LiteralPath '${ticks}' -Value ('tick ' + $i) -ErrorAction Stop; $written = $true } catch { $failure = $_.Exception.Message; Start-Sleep -Milliseconds 100 } }; if (-not $written) { try { Add-Content -LiteralPath '${misses}' -Value ('miss ' + $i + ' ' + $failure) } catch { } }; Start-Sleep -Seconds 1 }`)
     const child = spawn(node, [script, options(), ...write(project), '--', ...command], { cwd: project, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let said = ''
     child.stdout.on('data', (d) => (said += d))

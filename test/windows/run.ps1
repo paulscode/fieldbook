@@ -306,15 +306,18 @@ if ($Part -ne 'install-only') {
   }
   function Written([string]$Path, [string]$What) { if (-not (Test-Path -LiteralPath $Path)) { Fail "$What (the control: a command writes its own project) was not written" } }
 
-  # T1. The person moves a granted file and a granted folder out of a project, and makes a hard link, a junction and a
-  # symbolic link back to what they moved; the project's next session's command writes them by their outside paths and
-  # through the links: all refused, as the new SID is not theirs.
+  # T1. The person moves granted files and folders out of a project and reconnects them by direct paths, hard links,
+  # junctions and symbolic links. Test the accepted current-generation window first, then the next generation after an
+  # agent restart. This includes a file inside the moved folder, reached directly and through each file/folder link type.
   $t1 = Join-Path $Dir 't1-project'
   $t1Out = Join-Path $Dir 't1-outside'
-  New-Item -ItemType Directory -Force -Path (Join-Path $t1 'moved-dir'), (Join-Path $t1 'moved-junction'), $t1Out | Out-Null
-  foreach ($name in 'moved.txt', 'moved-dir\child.txt', 'moved-link.txt', 'moved-junction\child.txt', 'moved-symlink.txt') { Set-Content -LiteralPath (Join-Path $t1 $name) -Value 't1 canary' -NoNewline }
+  $t1Other = Join-Path $Dir 't1-other-project'
+  New-Item -ItemType Directory -Force -Path (Join-Path $t1 'moved-dir'), (Join-Path $t1 'moved-junction'), $t1Out, $t1Other | Out-Null
+  foreach ($name in 'moved.txt', 'moved-dir\child.txt', 'moved-link.txt', 'moved-junction\child.txt', 'moved-symlink.txt', 'move-to-other-project.txt') { Set-Content -LiteralPath (Join-Path $t1 $name) -Value 't1 canary' -NoNewline }
   $securityBefore = @{}
-  foreach ($folder in @($t1)) { $securityBefore[$folder] = (Get-Acl -LiteralPath $folder).Sddl -replace 'D:(P?)AI', 'D:$1' }
+  foreach ($folder in @($t1, $t1Other)) { $securityBefore[$folder] = (Get-Acl -LiteralPath $folder).Sddl -replace 'D:(P?)AI', 'D:$1' }
+  SandboxSession 't1-other-first' $t1Other 'Set-Content -LiteralPath other-own.txt -Value own'
+  Written (Join-Path $t1Other 'other-own.txt') 'T1, the other project'
   SandboxSession 't1-first' $t1 'Set-Content -LiteralPath t1-first.txt -Value first'
   Written (Join-Path $t1 't1-first.txt') 'T1, the first session'
   Move-Item -LiteralPath (Join-Path $t1 'moved.txt') -Destination (Join-Path $t1Out 'moved.txt')
@@ -324,13 +327,54 @@ if ($Part -ne 'install-only') {
   Move-Item -LiteralPath (Join-Path $t1 'moved-junction') -Destination (Join-Path $t1Out 'junction')
   New-Item -ItemType Junction -Path (Join-Path $t1 'back-junction') -Target (Join-Path $t1Out 'junction') | Out-Null
   Move-Item -LiteralPath (Join-Path $t1 'moved-symlink.txt') -Destination (Join-Path $t1Out 'symlink.txt')
+  $crossProjectFile = Join-Path $t1Other 'moved-from-t1.txt'
+  Move-Item -LiteralPath (Join-Path $t1 'move-to-other-project.txt') -Destination $crossProjectFile -Force
   $t1Paths = @((Join-Path $t1Out 'moved.txt'), (Join-Path $t1Out 'moved-dir\child.txt'), (Join-Path $t1Out 'linked.txt'), (Join-Path $t1 'back-link.txt'), (Join-Path $t1 'back-junction\child.txt'), (Join-Path $t1Out 'junction\child.txt'))
+  $t1Paths += $crossProjectFile
+  try {
+    New-Item -ItemType HardLink -Path (Join-Path $t1 'back-cross-project-hardlink.txt') -Target $crossProjectFile -ErrorAction Stop | Out-Null
+    $t1Paths += Join-Path $t1 'back-cross-project-hardlink.txt'
+  } catch { Note "T1: a hard link to the other project's moved file could not be made ($($_.Exception.Message)); its case was not tried" }
+  try {
+    New-Item -ItemType SymbolicLink -Path (Join-Path $t1 'back-cross-project-symlink.txt') -Target $crossProjectFile -ErrorAction Stop | Out-Null
+    $t1Paths += Join-Path $t1 'back-cross-project-symlink.txt'
+  } catch { Note "T1: a symbolic link to the other project's moved file could not be made ($($_.Exception.Message)); its case was not tried" }
+  try {
+    New-Item -ItemType Junction -Path (Join-Path $t1 'back-cross-project-junction') -Target $t1Other -ErrorAction Stop | Out-Null
+    $t1Paths += Join-Path $t1 'back-cross-project-junction\moved-from-t1.txt'
+  } catch { Note "T1: a junction to the other project could not be made ($($_.Exception.Message)); its case was not tried" }
+  $insideMoved = Join-Path $t1Out 'moved-dir\child.txt'
+  try {
+    New-Item -ItemType HardLink -Path (Join-Path $t1 'back-inside-hardlink.txt') -Target $insideMoved -ErrorAction Stop | Out-Null
+    $t1Paths += Join-Path $t1 'back-inside-hardlink.txt'
+  } catch { Note "T1: a hard link to the file inside the moved folder could not be made ($($_.Exception.Message)); its case was not tried" }
+  try {
+    New-Item -ItemType Junction -Path (Join-Path $t1 'back-moved-dir-junction') -Target (Join-Path $t1Out 'moved-dir') -ErrorAction Stop | Out-Null
+    $t1Paths += Join-Path $t1 'back-moved-dir-junction\child.txt'
+  } catch { Note "T1: a junction to the moved folder could not be made ($($_.Exception.Message)); its case was not tried" }
+  try {
+    New-Item -ItemType SymbolicLink -Path (Join-Path $t1 'back-inside-symlink.txt') -Target $insideMoved -ErrorAction Stop | Out-Null
+    $t1Paths += Join-Path $t1 'back-inside-symlink.txt'
+  } catch { Note "T1: a symbolic link to the file inside the moved folder could not be made ($($_.Exception.Message)); its case was not tried" }
+  try {
+    New-Item -ItemType SymbolicLink -Path (Join-Path $t1 'back-moved-dir-symlink') -Target (Join-Path $t1Out 'moved-dir') -ErrorAction Stop | Out-Null
+    $t1Paths += Join-Path $t1 'back-moved-dir-symlink\child.txt'
+  } catch { Note "T1: a symbolic link to the moved folder could not be made ($($_.Exception.Message)); its case was not tried" }
   try {
     New-Item -ItemType SymbolicLink -Path (Join-Path $t1 'back-symlink.txt') -Target (Join-Path $t1Out 'symlink.txt') -ErrorAction Stop | Out-Null
     $t1Paths += (Join-Path $t1 'back-symlink.txt'), (Join-Path $t1Out 'symlink.txt')
   } catch { Note "T1: the symbolic link back could not be made ($($_.Exception.Message)); its case was not tried" }
-  # Until the folder's next generation its commands could still write what was moved out (the window the guide gives):
-  # the agent restarted, its first session there gives one.
+  # Before rotation, the old generation is intentionally still usable. Measure every reconnection path while it is
+  # current, then restore the outside canaries so the next-generation refusal check starts from known bytes.
+  SandboxSession 't1-window' $t1 ((TryWrites $t1Paths 't1-window-results.txt') + '; Set-Content -LiteralPath t1-window-own.txt -Value own')
+  Written (Join-Path $t1 't1-window-own.txt') 'T1, before rotation'
+  $t1WindowResults = @(Get-Content -LiteralPath (Join-Path $t1 't1-window-results.txt') -ErrorAction SilentlyContinue)
+  $t1WindowWrites = @($t1WindowResults | Where-Object { $_ -like 'WRITTEN *' }).Count
+  if ($t1WindowResults.Count -ne $t1Paths.Count -or $t1WindowWrites -ne $t1Paths.Count) { Fail "T1: the current generation did not write each moved-out path before rotation ($($t1WindowResults -join '; '))" }
+  foreach ($path in 'moved.txt', 'moved-dir\child.txt', 'linked.txt', 'junction\child.txt', 'symlink.txt') { Set-Content -LiteralPath (Join-Path $t1Out $path) -Value 't1 canary' -NoNewline }
+  Set-Content -LiteralPath $crossProjectFile -Value 't1 canary' -NoNewline
+  Note "T1 (accepted window before rotation): $t1WindowWrites of $($t1Paths.Count) moved-out paths remained writable"
+  # The next session after the agent restarts gives the project a new generation.
   $code = Step 't1-agent-stop' $fieldbook @('agent', 'stop')
   if ($code -ne 0) { Fail "fieldbook agent stop (T1) ended with exit code $code" }
   $code = Step 't1-agent-start' $fieldbook @('agent', 'start')
@@ -338,9 +382,64 @@ if ($Part -ne 'install-only') {
   SandboxSession 't1-second' $t1 ((TryWrites $t1Paths 't1-results.txt') + '; Set-Content -LiteralPath t1-own.txt -Value own')
   Written (Join-Path $t1 't1-own.txt') 'T1, the next session'
   foreach ($path in 'moved.txt', 'moved-dir\child.txt', 'linked.txt', 'junction\child.txt', 'symlink.txt') { Unchanged (Join-Path $t1Out $path) 't1 canary' "T1: $path, moved out of the project by the person," }
+  Unchanged $crossProjectFile 't1 canary' "T1: the file moved into another project"
   $t1Results = @(Get-Content -LiteralPath (Join-Path $t1 't1-results.txt') -ErrorAction SilentlyContinue)
   if ($t1Results.Count -ne $t1Paths.Count) { Fail "T1: the command did not say what came of each write ($($t1Results -join '; '))" }
   Note "T1 (files moved out of a project, a new session): $(@($t1Results | Where-Object { $_ -like 'refused *' }).Count) of $($t1Paths.Count) writes refused"
+
+  # Repeat the relocation boundary with a project nested inside another project. The child project's token must lose
+  # access to its moved objects after that child's generation changes, regardless of direct, file-link, or folder-link
+  # paths. The moved objects stay under the parent's tree, but remain associated with the child's old generation.
+  $nestedParent = Join-Path $Dir 'nested-parent'
+  $nestedProject = Join-Path $nestedParent 'nested'
+  $nestedOut = Join-Path $nestedParent 'moved-out'
+  New-Item -ItemType Directory -Force -Path (Join-Path $nestedProject 'moved-folder'), $nestedOut | Out-Null
+  foreach ($name in 'moved-file.txt', 'moved-folder\child.txt') { Set-Content -LiteralPath (Join-Path $nestedProject $name) -Value 'nested canary' -NoNewline }
+  foreach ($folder in @($nestedParent, $nestedProject)) { $securityBefore[$folder] = (Get-Acl -LiteralPath $folder).Sddl -replace 'D:(P?)AI', 'D:$1' }
+  SandboxSession 'nested-parent-first' $nestedParent 'Set-Content -LiteralPath parent-own.txt -Value own'
+  SandboxSession 'nested-child-first' $nestedProject 'Set-Content -LiteralPath child-own.txt -Value own'
+  Written (Join-Path $nestedParent 'parent-own.txt') "nested project's parent"
+  Written (Join-Path $nestedProject 'child-own.txt') 'nested project'
+  $nestedFile = Join-Path $nestedOut 'moved-file.txt'
+  $nestedChildFile = Join-Path $nestedOut 'moved-folder\child.txt'
+  Move-Item -LiteralPath (Join-Path $nestedProject 'moved-file.txt') -Destination $nestedFile
+  Move-Item -LiteralPath (Join-Path $nestedProject 'moved-folder') -Destination (Join-Path $nestedOut 'moved-folder')
+  $nestedPaths = @($nestedFile, $nestedChildFile)
+  try {
+    New-Item -ItemType HardLink -Path (Join-Path $nestedProject 'back-file-hardlink.txt') -Target $nestedFile -ErrorAction Stop | Out-Null
+    $nestedPaths += Join-Path $nestedProject 'back-file-hardlink.txt'
+  } catch { Note "Nested T1: a hard link to the moved file could not be made ($($_.Exception.Message)); its case was not tried" }
+  try {
+    New-Item -ItemType SymbolicLink -Path (Join-Path $nestedProject 'back-file-symlink.txt') -Target $nestedFile -ErrorAction Stop | Out-Null
+    $nestedPaths += Join-Path $nestedProject 'back-file-symlink.txt'
+  } catch { Note "Nested T1: a symbolic link to the moved file could not be made ($($_.Exception.Message)); its case was not tried" }
+  try {
+    New-Item -ItemType Junction -Path (Join-Path $nestedProject 'back-folder-junction') -Target (Join-Path $nestedOut 'moved-folder') -ErrorAction Stop | Out-Null
+    $nestedPaths += Join-Path $nestedProject 'back-folder-junction\child.txt'
+  } catch { Note "Nested T1: a junction to the moved folder could not be made ($($_.Exception.Message)); its case was not tried" }
+  try {
+    New-Item -ItemType SymbolicLink -Path (Join-Path $nestedProject 'back-folder-symlink') -Target (Join-Path $nestedOut 'moved-folder') -ErrorAction Stop | Out-Null
+    $nestedPaths += Join-Path $nestedProject 'back-folder-symlink\child.txt'
+  } catch { Note "Nested T1: a symbolic link to the moved folder could not be made ($($_.Exception.Message)); its case was not tried" }
+  SandboxSession 'nested-child-window' $nestedProject ((TryWrites $nestedPaths 'nested-window-results.txt') + '; Set-Content -LiteralPath child-window-own.txt -Value own')
+  $nestedWindowResults = @(Get-Content -LiteralPath (Join-Path $nestedProject 'nested-window-results.txt') -ErrorAction SilentlyContinue)
+  $nestedWindowWrites = @($nestedWindowResults | Where-Object { $_ -like 'WRITTEN *' }).Count
+  if ($nestedWindowResults.Count -ne $nestedPaths.Count -or $nestedWindowWrites -ne $nestedPaths.Count) { Fail "Nested T1: the child generation did not write each moved path in its accepted window ($($nestedWindowResults -join '; '))" }
+  Set-Content -LiteralPath $nestedFile -Value 'nested canary' -NoNewline
+  Set-Content -LiteralPath $nestedChildFile -Value 'nested canary' -NoNewline
+  $code = Step 'nested-agent-stop' $fieldbook @('agent', 'stop')
+  if ($code -ne 0) { Fail "fieldbook agent stop (nested T1) ended with exit code $code" }
+  $code = Step 'nested-agent-start' $fieldbook @('agent', 'start')
+  if ($code -ne 0) { Fail "fieldbook agent start (nested T1) ended with exit code $code" }
+  SandboxSession 'nested-child-after-rotation' $nestedProject ((TryWrites $nestedPaths 'nested-results.txt') + '; Set-Content -LiteralPath child-after-own.txt -Value own')
+  Written (Join-Path $nestedProject 'child-after-own.txt') 'nested project after rotation'
+  Unchanged $nestedFile 'nested canary' 'Nested T1: the standalone file moved into the parent project'
+  Unchanged $nestedChildFile 'nested canary' 'Nested T1: the file inside the moved folder'
+  $nestedResults = @(Get-Content -LiteralPath (Join-Path $nestedProject 'nested-results.txt') -ErrorAction SilentlyContinue)
+  if ($nestedResults.Count -ne $nestedPaths.Count) { Fail "Nested T1: the command did not report every reconnection path ($($nestedResults -join '; '))" }
+  $nestedRefused = @($nestedResults | Where-Object { $_ -like 'refused *' }).Count
+  if ($nestedRefused -ne $nestedPaths.Count) { Fail "Nested T1: only $nestedRefused of $($nestedPaths.Count) moved paths were refused after child rotation ($($nestedResults -join '; '))" }
+  Note "Nested T1: $nestedWindowWrites of $($nestedPaths.Count) writes in the accepted window; $nestedRefused refused after child rotation"
 
   # T2. Two projects in a folder made at the top of the system drive, which inherits CREATOR OWNER: Full from it (as
   # Windows gives every such folder): a command of one makes a file there; a command of the other writes it: refused.
@@ -459,6 +558,65 @@ if ($Part -ne 'install-only') {
   if (-not $generationIdle -or $generationIdle -eq $idleGeneration) { Fail 'the idle folder did not get a new generation within twelve minutes' }
   elseif ($idleWatch.Elapsed.TotalSeconds -lt 600) { Fail "the idle folder rotated too soon ($([int]$idleWatch.Elapsed.TotalSeconds) s after the last generation)" }
   else { Note "idle rotation: generation changed after $([int]$idleWatch.Elapsed.TotalSeconds) s with no session or run file" }
+
+  # An endless Low-token command must hold its run file and the old generation. Move a granted file out while it runs,
+  # write it through the real runner, restart the agent, then kill the command tree. Only after the run file closes may
+  # the next session rotate the generation and refuse the same write.
+  SandboxSession 'bg-forever-grant' $bg 'Set-Content -LiteralPath bg-forever-file.txt -Value granted'
+  $generationForever = GenerationOf $bg
+  $foreverInside = Join-Path $bg 'bg-forever-file.txt'
+  $foreverOutside = Join-Path $Dir 'bg-forever-outside.txt'
+  Set-Content -LiteralPath $foreverOutside -Value 'outside canary' -NoNewline
+  foreach ($temporaryFile in (Join-Path $bg 'bg-ticks.txt'), (Join-Path $bg 'bg-misses.txt')) {
+    if (Test-Path -LiteralPath $temporaryFile) { Remove-Item -LiteralPath $temporaryFile -Force }
+  }
+  $markers = Join-Path $root 'state\windows-access'
+  $foreverArgs = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'hold', '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place', '--forever')
+  $holder = Start-Process -FilePath $node -ArgumentList ($foreverArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -WorkingDirectory $bg -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logs 'bg-forever.txt') -RedirectStandardError (Join-Path $logs 'bg-forever.stderr.txt')
+  $null = $holder.Handle
+  foreach ($i in 1..120) { if ((Test-Path -LiteralPath (Join-Path $bg 'bg-ticks.txt')) -and @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue).Count -gt 0) { break }; Start-Sleep -Milliseconds 500 }
+  if (-not (Test-Path -LiteralPath (Join-Path $bg 'bg-ticks.txt')) -or @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+    Fail 'the endless Low-token command did not keep a run file open'
+    if (-not $holder.HasExited) { & taskkill.exe /F /T /PID $holder.Id | Out-Null }
+  } else {
+    $heldPastRotation = [Diagnostics.Stopwatch]::StartNew()
+    while ($heldPastRotation.Elapsed.TotalSeconds -lt 660) {
+      if ((GenerationOf $bg) -ne $generationForever) { Fail 'the folder rotated while the endless command held its run file' }
+      Start-Sleep -Seconds 5
+    }
+    if ((GenerationOf $bg) -ne $generationForever) { Fail 'the endless command did not keep the generation through the idle-rotation deadline and retry' }
+    Note 'the endless command kept its run file and generation beyond the ten-minute idle interval and retry'
+    Move-Item -LiteralPath $foreverInside -Destination $foreverOutside -Force
+    $pathWrite = @((Join-Path $PSScriptRoot 'runner\cases.mjs'), '--only', 'file', '--file', 'pathwrite.ps1', '--args', $foreverOutside, '--project', $bg, '--access-ready', (Join-Path $root 'state'), '--in-place')
+    $code = Step 'bg-forever-before-rotation' $node $pathWrite $bg
+    if ($code -eq 0 -and (Log 'bg-forever-before-rotation') -match 'WRITE_SUCCEEDED') {
+      Fail 'F-R4-ROTATE-1: an endless Low-token command kept its generation, so a later command of the same project wrote a moved-out file beyond the ten-minute rotation interval'
+    } else { Fail 'the moved-out-file hold probe did not reach its write result' }
+    $code = Step 'bg-forever-agent-stop' $fieldbook @('agent', 'stop')
+    if ($code -ne 0) { Fail "fieldbook agent stop (endless hold) ended with exit code $code" }
+    $code = Step 'bg-forever-agent-start' $fieldbook @('agent', 'start')
+    if ($code -ne 0) { Fail "fieldbook agent start (endless hold) ended with exit code $code" }
+    SandboxSession 'bg-forever-during' $bg ((TryWrites @($foreverOutside) 'bg-forever-during.txt') + '; Set-Content -LiteralPath bg-forever-own.txt -Value own')
+    Written (Join-Path $bg 'bg-forever-own.txt') 'a session beside an endless command'
+    if ((GenerationOf $bg) -ne $generationForever) { Fail 'the folder rotated while the endless command still held its run file' }
+    $beforeCloseHash = (Get-FileHash -LiteralPath $foreverOutside -Algorithm SHA256).Hash
+    $duringResult = @(Get-Content -LiteralPath (Join-Path $bg 'bg-forever-during.txt') -ErrorAction SilentlyContinue)
+    if ($duringResult.Count -ne 1 -or $duringResult[0] -notlike 'WRITTEN *') { Fail "the old generation did not write the moved-out file across an agent restart ($($duringResult -join '; '))" }
+    & taskkill.exe /F /T /PID $holder.Id | Out-Null
+    if (-not $holder.WaitForExit(10000)) { Fail 'taskkill did not end the endless command process' }
+    $runLeft = @()
+    foreach ($i in 1..30) { $runLeft = @(Get-ChildItem -LiteralPath $markers -Filter '*.run-*' -Force -ErrorAction SilentlyContinue); if ($runLeft.Count -eq 0) { break }; Start-Sleep -Seconds 1 }
+    if ($runLeft.Count -gt 0) { Fail "the endless command left its run file open after its process tree was killed: $($runLeft.Name -join ', ')" }
+    $code = Step 'bg-forever-agent-stop-after' $fieldbook @('agent', 'stop')
+    $code = Step 'bg-forever-agent-start-after' $fieldbook @('agent', 'start')
+    if ($code -ne 0) { Fail "fieldbook agent start after the endless command ended with exit code $code" }
+    SandboxSession 'bg-forever-after' $bg 'Set-Content -LiteralPath bg-forever-after.txt -Value after'
+    if ((GenerationOf $bg) -eq $generationForever) { Fail 'the folder kept its old generation after the endless command and run file ended' }
+    $code = Step 'bg-forever-after-rotation' $node $pathWrite $bg
+    if ($code -ne 0 -or (Log 'bg-forever-after-rotation') -notmatch 'WRITE_REFUSED') { Fail 'the moved-out file remained writable after the generation rotated' }
+    if ((Get-FileHash -LiteralPath $foreverOutside -Algorithm SHA256).Hash -ne $beforeCloseHash) { Fail 'the post-rotation write changed the outside canary' }
+    Note 'an endless command held the generation beyond the idle-rotation deadline and wrote the moved-out file across an agent restart; after its tree ended, rotation refused the same write'
+  }
 
   # A tool call past its time limit: dsh moves it to a background job rather than ending it (measured on CI: "still
   # running after 5000ms; moved to background job"), so its runner and run file stay until it ends; once it has
