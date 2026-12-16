@@ -15,7 +15,7 @@
 import { Buffer } from 'node:buffer'
 import { spawn, spawnSync } from 'node:child_process'
 import console from 'node:console'
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createSocket } from 'node:dgram'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
@@ -319,7 +319,7 @@ const cases = {
     const pidFile = join(project, 'kill-pids.txt')
     rmSync(pidFile, { force: true })
     const pidPath = pidFile.replace(/'/g, "''")
-    const command = pwsh(`$c = Start-Process powershell.exe -ArgumentList '-NoLogo','-NoProfile','-Command','Start-Sleep -Seconds 300' -PassThru -WindowStyle Hidden; Set-Content -LiteralPath '${pidPath}' -Value "$PID $($c.Id)"; Write-Output ('pids ' + $PID + ' ' + $c.Id); Start-Sleep 300`)
+    const command = probe('job-lifetime.ps1', '-PidFile', pidPath)
     const child = spawn(node, [script, options(), ...write(project), '--', ...command], { cwd: project, windowsHide: true })
     let out = ''
     let err = ''
@@ -330,7 +330,7 @@ const cases = {
     const pids = await new Promise((resolve) => {
       const started = Date.now()
       const timer = setInterval(() => {
-        const match = /pids (\d+) (\d+)/.exec(out)
+        const match = /pids (\d+) (\d+) (\d+)/.exec(out)
         if (match || ended || Date.now() - started > 30000) {
           clearInterval(timer)
           resolve(match ? match.slice(1).map(Number) : undefined)
@@ -352,13 +352,27 @@ const cases = {
     await new Promise((resolve) => setTimeout(resolve, 1000))
     const alive = (pid) => pid > 0 && new RegExp(`^\\s*[^\\r\\n]*\\s+${String(pid)}\\s`, 'm').test(spawnSync('tasklist', ['/FI', `PID eq ${String(pid)}`, '/NH'], { encoding: 'utf8' }).stdout ?? '')
     const before = pids.map(alive)
-    console.log(`=== kill: before, command ${String(before[0])}, child ${String(before[1])}`)
-    if (!before[0] || !before[1]) process.exitCode = 1
+    const breakawayStarted = /BREAKAWAY_STARTED/.test(out)
+    console.log(`=== kill: breakaway probe ${(/BREAKAWAY_(?:STARTED|REFUSED|UNAVAILABLE)[^\r\n]*/.exec(out) ?? ['unreported'])[0]}`)
+    console.log(`=== kill: before, command ${String(before[0])}, child ${String(before[1])}, breakaway ${String(before[2])}`)
+    // The probe must have tried (job-lifetime.ps1 asks Windows for a process out of the runner's job): one that could
+    // not ask proves nothing either way.
+    if (!/BREAKAWAY_(?:STARTED|REFUSED)/.test(out)) {
+      console.log('=== kill: the breakaway probe could not ask Windows for a process out of the job')
+      process.exitCode = 1
+    }
+    if (!before[0] || !before[1] || (breakawayStarted && !before[2])) process.exitCode = 1
     child.kill()
     await new Promise((resolve) => setTimeout(resolve, 2000))
-    const survivors = pids.filter((pid) => alive(pid))
-    console.log(`=== kill: 2 s after the runner was killed, command ${String(alive(pids[0]))}, child ${String(alive(pids[1]))}`)
-    if (survivors.length > 0) process.exitCode = 1
+    const survivors = pids.filter((pid) => pid > 0 && alive(pid))
+    const runnerModule = await import(pathToFileURL(script).href)
+    const runPrefix = `${runnerModule.runFilePrefix(project)}${accessGeneration}-`
+    const runFileRemains = accessDir !== undefined && readdirSync(accessDir).some((name) => name.startsWith(runPrefix))
+    console.log(`=== kill: 2 s after the runner was killed, command ${String(alive(pids[0]))}, child ${String(alive(pids[1]))}, breakaway ${String(alive(pids[2]))}, run file ${String(runFileRemains)}`)
+    if (survivors.length > 0) {
+      process.exitCode = 1
+      if (breakawayStarted && alive(pids[2]) && !runFileRemains) console.log('F-R5-JOB-1: a breakaway command outlived its runner after the run file disappeared')
+    }
     for (const pid of survivors) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
     rmSync(pidFile, { force: true })
   },
