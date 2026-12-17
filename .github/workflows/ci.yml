@@ -797,6 +797,24 @@ jobs:
           FIELDBOOK_TEST_KOFFI=$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi-w5c")
           export FIELDBOOK_TEST_KOFFI
           npx vitest run shared/test/nested-git-held.test.ts shared/test/windows-processes.test.ts shared/test/windows-acl.test.ts
+      # What a ReFS Dev Drive (as developers make for their projects) reports to the folder watch: its notes' file IDs
+      # against the files' 128-bit IDs, and lookups by the 64-bit ones (shared/test/windows-acl.test.ts says it in the
+      # log). The watch refuses ReFS (each turn there renews first); this measures what supporting it would take.
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.part != 'renewal' }}
+        id: devdrive
+        uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
+        with:
+          drive-size: 1GB
+          drive-format: ReFS
+          drive-type: Dynamic
+      - if: ${{ !cancelled() && steps.devdrive.outcome == 'success' && matrix.part != 'renewal' }}
+        name: What a ReFS Dev Drive reports to the folder watch
+        shell: bash
+        run: |
+          FIELDBOOK_TEST_KOFFI=$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi-refs")
+          FIELDBOOK_TEST_DEV_DRIVE="$DEV_DRIVE"
+          export FIELDBOOK_TEST_KOFFI FIELDBOOK_TEST_DEV_DRIVE
+          npx vitest run shared/test/windows-acl.test.ts -t "ReFS Dev Drive"
       - if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.changes.outputs.e2e == 'true' }}
         name: The setup folder, as the release bundle and the extension carry it
         shell: bash

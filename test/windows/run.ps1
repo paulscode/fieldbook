@@ -128,7 +128,7 @@ function RemoveLeftover([string]$Path) {
   } else { [IO.File]::Delete($item.FullName) }
 }
 # Every name this script makes in -Dir (and T2's folders at the top of the system drive, fbw6-co-*), and nothing else.
-foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-dir-outside', 'bg-idle-moved.txt') {
+foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 't5-project', 't5-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-dir-outside', 'bg-idle-moved.txt') {
   RemoveLeftover (Join-Path $Dir $name)
 }
 New-Item -ItemType Directory -Force -Path $logs, $project | Out-Null
@@ -589,7 +589,8 @@ if ($live) {
   if ($code -ne 0) { Fail "fieldbook agent start (T4) ended with exit code $code" }
   $t4 = Join-Path $Dir 't4-project'
   $t4Out = Join-Path $Dir 't4-outside'
-  New-Item -ItemType Directory -Force -Path (Join-Path $t4 'moved-dir'), $t4Out | Out-Null
+  New-Item -ItemType Directory -Force -Path (Join-Path $t4 'moved-dir'), (Join-Path $t4 '.git\hooks'), (Join-Path $t4 'scripts'), $t4Out | Out-Null
+  Set-Content -LiteralPath (Join-Path $t4 'scripts\hook.ps1') -Value 't4 canary' -NoNewline
   foreach ($name in 'after-session.txt', 'after-renewal.txt', 'moved-dir\child.txt') { Set-Content -LiteralPath (Join-Path $t4 $name) -Value 't4 canary' -NoNewline }
   $securityBefore[$t4] = (Get-Acl -LiteralPath $t4).Sddl -replace 'D:(P?)AI', 'D:$1'
   SandboxSession 't4-first' $t4 'Set-Content -LiteralPath t4-first.txt -Value first'
@@ -647,7 +648,53 @@ if ($live) {
   if ($t4TurnResult.Count -ne 1 -or $t4TurnResult[0] -notlike 'refused *') { Fail "T4: the next session's command was not refused a file moved out during the turn before ($($t4TurnResult -join '; '))" }
   $t4TurnLog = Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue
   if ($t4TurnLog -notmatch [regex]::Escape("$t4") + ': during-turn\.txt was moved out of it, so its permissions are renewed once the session there ends') { Fail 'T4: the supervisor did not say it saw the move out during the turn' }
+  if ($t4During -eq $t4Before) { Fail 'T4: the folder was not renewed after the turn during which a file was moved out of it' }
   Note "T4 (moved out during a turn): $(if ($t4During -ne $t4Before) { 'renewed after the turn ended' } else { 'NOT renewed after the turn' }); the next session's command $($t4TurnResult -join '; ')"
+  # Moved inside the folder into a protected path while idle (a project file into .git\hooks keeps the project's
+  # write and has no deny): the watch looks at what comes under a protected path, the folder is renewed (Windows then
+  # works out again what it inherits, the deny among it), and the next session's command is refused it.
+  $t4Hooked = GenerationOf $t4
+  Move-Item -LiteralPath (Join-Path $t4 'scripts\hook.ps1') -Destination (Join-Path $t4 '.git\hooks\pre-commit')
+  $t4HookGeneration = WaitGeneration $t4 $t4Hooked 60
+  if ($t4HookGeneration -eq $t4Hooked) { Fail 'T4: a project file moved into .git\hooks did not get the folder renewed' }
+  SandboxSession 't4-hook' $t4 ((TryWrites @((Join-Path $t4 '.git\hooks\pre-commit')) 't4-hook-results.txt') + '; Set-Content -LiteralPath t4-hook-own.txt -Value own')
+  Written (Join-Path $t4 't4-hook-own.txt') 'T4, the session after a file moved into .git\hooks'
+  Unchanged (Join-Path $t4 '.git\hooks\pre-commit') 't4 canary' 'T4: a project file moved into .git\hooks'
+  $t4HookResult = @(Get-Content -LiteralPath (Join-Path $t4 't4-hook-results.txt') -ErrorAction SilentlyContinue)
+  if ($t4HookResult.Count -ne 1 -or $t4HookResult[0] -notlike 'refused *') { Fail "T4: a command could write a file moved into .git\hooks ($($t4HookResult -join '; '))" }
+  Note "T4 (moved into .git\hooks while idle): $(if ($t4HookGeneration -ne $t4Hooked) { 'renewed' } else { 'NOT renewed' }); the next session's command $($t4HookResult -join '; ')"
+  # T5. A move out while a renewal of a big folder (20,000 files) runs: told then, and the folder renewed again after
+  # it (what Windows carried the new SID to before the move keeps it), and refused to the next session.
+  $t5 = Join-Path $Dir 't5-project'
+  $t5Out = Join-Path $Dir 't5-outside'
+  New-Item -ItemType Directory -Force -Path $t5, $t5Out | Out-Null
+  & $node -e "const fs=require('node:fs'),p=require('node:path');for(let d=0;d<200;d++){const f=p.join(process.argv[1],'d'+d);fs.mkdirSync(f,{recursive:true});for(let i=0;i<100;i++)fs.writeFileSync(p.join(f,'f'+i+'.txt'),'x')}" $t5
+  foreach ($name in 'first-out.txt', 'during-renewal.txt') { Set-Content -LiteralPath (Join-Path $t5 $name) -Value 't5 canary' -NoNewline }
+  $securityBefore[$t5] = (Get-Acl -LiteralPath $t5).Sddl -replace 'D:(P?)AI', 'D:$1'
+  SandboxSession 't5-first' $t5 'Set-Content -LiteralPath t5-first.txt -Value first'
+  $t5One = GenerationOf $t5
+  Move-Item -LiteralPath (Join-Path $t5 'first-out.txt') -Destination (Join-Path $t5Out 'first-out.txt')
+  # The renewal for it begun (the record names the new SID before it is written: pendingProjectSid): the next move.
+  $pendingSeen = $false
+  foreach ($i in 1..600) {
+    $kept = Get-Content -LiteralPath (Join-Path $root 'state\windows-access.json') -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    $entry = @($kept.projects | Where-Object { $_.real -eq $t5 }) | Select-Object -First 1
+    if ($null -ne $entry -and $entry.PSObject.Properties['pendingProjectSid'] -and $entry.pendingProjectSid) { $pendingSeen = $true; break }
+    Start-Sleep -Milliseconds 100
+  }
+  Move-Item -LiteralPath (Join-Path $t5 'during-renewal.txt') -Destination (Join-Path $t5Out 'during-renewal.txt')
+  $t5Two = WaitGeneration $t5 $t5One 120
+  $t5Three = WaitGeneration $t5 $t5Two ($rotateSeconds + 120)
+  SandboxSession 't5-after' $t5 ((TryWrites @((Join-Path $t5Out 'during-renewal.txt'), (Join-Path $t5Out 'first-out.txt')) 't5-results.txt') + '; Set-Content -LiteralPath t5-own.txt -Value own')
+  Written (Join-Path $t5 't5-own.txt') 'T5, the next session'
+  $t5Results = @(Get-Content -LiteralPath (Join-Path $t5 't5-results.txt') -ErrorAction SilentlyContinue)
+  if (-not $pendingSeen) { Fail 'T5: the renewal of the big folder was not seen under way (its record never named a pending SID)' }
+  if ($t5Two -eq $t5One) { Fail 'T5: the big folder was not renewed after the first move out' }
+  if ($t5Three -eq $t5Two -and ($t5Results.Count -ne 2 -or @($t5Results | Where-Object { $_ -notlike 'refused *' }).Count -gt 0)) { Fail 'T5: a move out while the renewal ran was neither covered by it nor renewed after it' }
+  elseif ($t5Three -eq $t5Two) { Fail 'T5: the folder was not renewed again for the move out told while its renewal ran' }
+  if ($t5Results.Count -ne 2 -or @($t5Results | Where-Object { $_ -notlike 'refused *' }).Count -gt 0) { Fail "T5: the next session's command was not refused what was moved out ($($t5Results -join '; '))" }
+  $t5Grant = @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue | Where-Object { $_ -like "*$t5*granted under a new generation*" } | Select-Object -Last 1)
+  Note "T5 (a move out while a big folder's renewal ran): renewed $(if ($t5Two -ne $t5One) { 'for the first move' } else { 'NOT' }), then $(if ($t5Three -ne $t5Two) { 'again for the move during it' } else { 'NOT again' }); the next session's command: $($t5Results -join '; '); last grant: $($t5Grant -join '')"
   # Back to a supervisor with Fieldbook's own timers for the checks after.
   $code = Step 't4-agent-stop-after' $fieldbook @('agent', 'stop')
   $code = Step 't4-agent-start-after' $fieldbook @('agent', 'start')
