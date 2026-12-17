@@ -22,8 +22,9 @@ export const WINDOWS_ACCESS_CODES = {
    */
   olderCommands: 'windows-older-commands',
   /**
-   * A folder cannot be watched for what is moved out of it (not NTFS, a share): each session there after a pause
-   * renews its permissions first, which a big folder makes wait. A note.
+   * A folder cannot be watched for what is moved out of it (not NTFS on this computer: a share, FAT, a ReFS Dev
+   * Drive): renewed before commands run at the first turn after an idle spell, or after each turn
+   * (fieldbook.windows.unwatchedFolders). A note.
    */
   unwatched: 'windows-access-unwatched',
 } as const
@@ -69,7 +70,7 @@ export function windowsStoppedCommandsMessage(folder: string, commands: readonly
   return `Stopped ${one ? '1 background command' : `${String(commands.length)} background commands`} from an earlier session in ${folder} (${named(commands)}): files moved out of the folder could still be written through ${one ? 'it' : 'them'}. (The setting fieldbook.windows.stopOlderCommandsOnNewSession is on.)`
 }
 
-type Kind = 'failed' | 'incomplete' | 'left' | 'unwatched'
+type Kind = 'failed' | 'incomplete' | 'left' | 'unwatched' | 'unwatchedAfterTurns'
 
 /** A finding's message about a folder's permissions. */
 export function windowsAccessMessage(kind: Kind, { folder, detail }: { folder: string; detail: string }): string {
@@ -79,7 +80,9 @@ export function windowsAccessMessage(kind: Kind, { folder, detail }: { folder: s
     case 'incomplete':
       return `In ${folder}, Fieldbook could not protect or look through everything: ${detail}. Commands are kept from changing each .git and ${topNames()} that Fieldbook could reach; anything it names here may not be.`
     case 'unwatched':
-      return `Fieldbook cannot watch ${folder} for files and folders moved out of it (${detail}), so it renews that folder's permissions before the agent's commands run there at every turn after a pause: that walks the whole folder, about 0.4 ms a file (some 40 seconds for 100,000 files on a small Windows Server), and the turn waits for it.`
+      return `Fieldbook cannot watch ${folder} for files and folders moved out of it (${detail}). With fieldbook.windows.unwatchedFolders at renewBeforeCommands (the default), it renews that folder's permissions before the agent's commands run there at the first turn after an idle spell (one that joins a turn already running there shares that turn's), and that turn waits for it: it walks the whole folder, about 0.4 ms a file, some 40 seconds for 100,000 files on a small Windows Server. Nothing moved out of the folder between turns stays writable by a later turn's commands. To have turns not wait, set it to renewAfterTurns (what is moved out between turns then stays writable by the next turn); for both, keep the project on an NTFS drive of this computer.`
+    case 'unwatchedAfterTurns':
+      return `Fieldbook cannot watch ${folder} for files and folders moved out of it (${detail}). With fieldbook.windows.unwatchedFolders at renewAfterTurns, it renews that folder's permissions in the background once each turn there ends (about 0.4 ms a file, some 40 seconds for 100,000 files on a small Windows Server), so turns do not wait; but what is moved out of the folder after that renewal, between turns, stays writable by the next turn's commands until the folder is renewed again (after that turn, or by the renewal every four hours while the agent runs). For full protection set it to renewBeforeCommands, or keep the project on an NTFS drive of this computer.`
     case 'left':
       return `Uninstall could not take back all of Fieldbook's permissions on your folders: ${detail}. They only let Fieldbook's sandbox accounts (gone after uninstall) in, and a Low label; Fieldbook's record of them is kept in its state folder, and fieldbook uninstall tries again.`
   }

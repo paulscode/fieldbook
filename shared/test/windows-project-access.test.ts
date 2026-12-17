@@ -52,7 +52,7 @@ function memoryBackend(initial: Record<string, string>, { failOn }: { failOn?: s
  * watched folder (or could not be told) is told to its watch; `fail` makes one stop working; `refuse` makes the next
  * opens throw.
  */
-function fakeWatches(): { readonly open: NonNullable<WindowsProjectAccessOptions['watchMoves']>; readonly move: (folder: string, path: string) => void; readonly arrive: (folder: string, path: string) => void; readonly events: (folder: string) => MoveEvents | undefined; readonly unknown: (folder: string) => void; readonly fail: (folder: string) => void; readonly isOpen: (folder: string) => boolean; refuse: boolean; readonly opened: string[] } {
+function fakeWatches(): { readonly open: NonNullable<WindowsProjectAccessOptions['watchMoves']>; readonly move: (folder: string, path: string) => void; readonly arrive: (folder: string, path: string, protectedHere?: boolean) => void; readonly events: (folder: string) => MoveEvents | undefined; readonly unknown: (folder: string) => void; readonly fail: (folder: string) => void; readonly isOpen: (folder: string) => boolean; refuse: boolean; readonly opened: string[] } {
   const live = new Map<string, MoveEvents>()
   const watches = {
     refuse: false,
@@ -69,9 +69,9 @@ function fakeWatches(): { readonly open: NonNullable<WindowsProjectAccessOptions
       const events = live.get(folder)
       if (events !== undefined && events.wanted?.() !== false) events.moved(path)
     },
-    arrive: (folder: string, path: string) => {
+    arrive: (folder: string, path: string, protectedHere?: boolean) => {
       const events = live.get(folder)
-      if (events !== undefined && events.wanted?.() !== false) events.arrived?.(path)
+      if (events !== undefined && events.wanted?.() !== false) events.arrived?.(path, protectedHere)
     },
     events: (folder: string) => live.get(folder),
     unknown: (folder: string) => live.get(folder)?.unknown("more changed in it at once than Windows' notes could hold"),
@@ -1125,16 +1125,22 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(asked).toEqual(['.git\\hooks\\pre-commit', '.git\\index.lock'])
   })
 
+  it('an object that comes to what may be a short (8.3) name is looked at too: what it is, its own names say', () => {
+    const asked: string[] = []
+    classifyChanges([change(FILE_ACTION.renamedNew, 50, 'GIT~1\\hooks\\pre-commit', NOW)], { exists: () => ({ state: 'gone' }), inside: () => true, budget: { left: 10 }, arrival: (_id, name) => (asked.push(name), 'inherits'), nowMs: NOW })
+    expect(asked).toEqual(['GIT~1\\hooks\\pre-commit'])
+  })
+
   it("tells a DACL as the folder gives it: the project's SID inherited, and under a protected path the group's deny inherited", () => {
     const project = 'S-1-4-1-2-3'
     const group = 'S-1-5-21-1-2-3-1010'
-    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})(A;ID;FA;;;SY)`, { projectSid: project, groupSid: group, protectedHere: false })).toBe(true)
-    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;S-1-4-9-9-9)(A;ID;FA;;;SY)`, { projectSid: project, groupSid: group, protectedHere: false })).toBe(false)
-    expect(inheritsHere(`D:AI(A;;0x1301bf;;;${project})`, { projectSid: project, groupSid: group, protectedHere: false })).toBe(false)
-    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})`, { projectSid: project, groupSid: group, protectedHere: true })).toBe(false)
-    expect(inheritsHere(`D:AI(D;ID;DCLCRPDTCRSD;;;${group})(A;ID;0x1301bf;;;${project})`, { projectSid: project, groupSid: group, protectedHere: true })).toBe(true)
+    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})(A;ID;FA;;;SY)`, { projectSids: [project], groupSid: group, protectedHere: false })).toBe(true)
+    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;S-1-4-9-9-9)(A;ID;FA;;;SY)`, { projectSids: [project], groupSid: group, protectedHere: false })).toBe(false)
+    expect(inheritsHere(`D:AI(A;;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: false })).toBe(false)
+    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: true })).toBe(false)
+    expect(inheritsHere(`D:AI(D;ID;DCLCRPDTCRSD;;;${group})(A;ID;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: true })).toBe(true)
     // The root's own deny (WRITE_DAC, WRITE_OWNER), which everything in the project inherits, is not a protected path's.
-    expect(inheritsHere(`D:AI(D;ID;WDWO;;;${group})(A;ID;0x1301bf;;;${project})`, { projectSid: project, groupSid: group, protectedHere: true })).toBe(false)
+    expect(inheritsHere(`D:AI(D;ID;WDWO;;;${group})(A;ID;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: true })).toBe(false)
   })
 })
 
@@ -1324,7 +1330,7 @@ describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)
     const one = generation(access)
     // What the watch asks to tell an arrival by: the folder's project SID and group, and the protected names.
     const events = watches.events(PROJECT)
-    expect(events?.expected?.()).toEqual({ projectSid: projectWriteSid(PROJECT, one), groupSid: GROUP })
+    expect(events?.expected?.()).toEqual({ projectSids: [projectWriteSid(PROJECT, one)], groupSid: GROUP })
     expect(['.git\\hooks\\pre-commit', '.husky\\x', 'sub\\.GIT\\config', 'App.code-workspace'].map((name) => events?.protectedName?.(name))).toEqual([true, true, true, true])
     expect(['src\\a.ts', 'sub\\.husky\\x'].map((name) => events?.protectedName?.(name))).toEqual([false, false])
     await access.stopped(PROJECT, 's1')
@@ -1406,6 +1412,157 @@ describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)
     expect(heldBackoffMs(30_000, 3)).toBe(240_000)
     expect(heldBackoffMs(30_000, 10)).toBe(HELD_BACKOFF_MOST_MS)
     expect(HELD_BACKOFF_MOST_MS).toBe(10 * 60_000)
+  })
+
+  it('a renewal whose marker cannot be written (or that throws) leaves what it was to cover due, and tries again', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let clock = 1_000_000
+    const { access, watches, stateDir } = keeper(backend, { now: () => clock, runningCommands: async () => [], retryMs: 60_000_000 })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    await access.stopped(PROJECT, 's1')
+    watches.move(PROJECT, 'moved.txt')
+    // The marker's name taken by a folder: its write fails (as a file held by another program would).
+    const marker = join(accessMarkersDir(stateDir), projectWriteSid(PROJECT))
+    rmSync(marker, { force: true })
+    mkdirSync(marker)
+    writeFileSync(join(marker, 'x'), 'x')
+    clock += MOVE_SETTLE_MS
+    await access.rotateIdle()
+    expect(generation(access)).toBe(one)
+    rmSync(marker, { recursive: true, force: true })
+    clock += MOVE_SETTLE_MS
+    await access.rotateIdle()
+    expect(generation(access)).not.toBe(one)
+    access.close()
+  })
+
+  it('a session that joins while another session runs a turn in the folder does not renew it mid-turn; it is renewed once that turn ends', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let clock = 1_000_000
+    const { access, watches, logs } = keeper(backend, { now: () => clock, runningCommands: async () => [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    watches.move(PROJECT, 'moved-during.txt')
+    // A subagent, or a second session, begins while s1's turn runs.
+    await access.started(PROJECT, 'sub')
+    expect(generation(access)).toBe(one)
+    expect(logs.some((line) => line.includes("not renewed now, as another session's turn runs there: renewed once it ends"))).toBe(true)
+    await access.stopped(PROJECT, 'sub')
+    await access.stopped(PROJECT, 's1')
+    clock += MOVE_SETTLE_MS
+    await access.rotateIdle()
+    expect(generation(access)).not.toBe(one)
+    access.close()
+  })
+
+  it('tells the watch every SID a thing may inherit while a renewal runs or a command of an older generation is held: the generation\'s, the pending one, the held ones', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let clock = 1_000_000
+    let running: RunningCommand[] = []
+    const { access, watches } = keeper(backend, { now: () => clock, runningCommands: async () => running, heldCheckMs: 60_000_000 })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = String(generation(access))
+    await access.stopped(PROJECT, 's1')
+    running = [{ file: `${projectMarkerName(PROJECT)}.run-${one}-x`, generation: one }]
+    let during: readonly string[] | undefined
+    const events = watches.events(PROJECT)
+    watches.move(PROJECT, 'moved.txt')
+    clock += MOVE_SETTLE_MS
+    const original = backend.write
+    backend.write = async (path, change) => {
+      if (path === PROJECT && during === undefined) during = events?.expected?.()?.projectSids
+      return original(path, change)
+    }
+    await access.rotateIdle()
+    const two = String(generation(access))
+    expect(during).toEqual(expect.arrayContaining([projectWriteSid(PROJECT, one), access.record.projects[0]?.ids.projectSid ?? '']))
+    expect(events?.expected?.()?.projectSids).toEqual([projectWriteSid(PROJECT, two), projectWriteSid(PROJECT, one)])
+    access.close()
+  })
+
+  it('no renewal while a session in Full access runs a turn in the folder, nor a backstop where the folder is not watched', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let clock = 1_000_000
+    const { access, watches } = keeper(backend, { now: () => clock, runningCommands: async () => [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    await access.stopped(PROJECT, 's1')
+    await access.unsandboxedStarted(PROJECT, 'full')
+    watches.move(PROJECT, 'moved.txt')
+    clock += MOVE_SETTLE_MS
+    await access.rotateIdle()
+    expect(generation(access)).toBe(one)
+    await access.stopped(PROJECT, 'full')
+    await access.rotateIdle()
+    const two = generation(access)
+    expect(two).not.toBe(one)
+    // Its watch failed: the next session renews it first, so no backstop meanwhile.
+    watches.fail(PROJECT)
+    clock += BACKSTOP_MS + BACKSTOP_IDLE_MS
+    await access.rotateIdle()
+    expect(generation(access)).toBe(two)
+    access.close()
+  })
+
+  it('gives what came under a protected name its deny at once (recorded, for Forget), not through a link', async () => {
+    const hook = `${PROJECT}\\.git\\hooks\\pre-commit`
+    const linked = `${PROJECT}\\.envrc`
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [hook]: `D:AI(A;ID;0x1301bf;;;S-1-4-1-2-3)`, [linked]: BEFORE })
+    const { access, watches, logs } = keeper(backend, { runningCommands: async () => [], kindOf: async (path) => (path === linked ? 'link' : 'file') })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.stopped(PROJECT, 's1')
+    watches.arrive(PROJECT, '.git\\hooks\\pre-commit', true)
+    watches.arrive(PROJECT, '.envrc', true)
+    await access.settled()
+    expect(backend.state.get(hook)).toMatch(new RegExp(`\\(D;;[^;]*;;;${GROUP}\\)`))
+    expect(access.record.projects[0]?.protected.some((entry) => entry.path === hook)).toBe(true)
+    expect(backend.state.get(linked)).toBe(BEFORE)
+    expect(logs.some((line) => line.includes('came under a protected name: denied to the sandbox now'))).toBe(true)
+    expect((await removeAllAccess(backend, access.record)).failed).toEqual([])
+    expect(backend.state.get(hook)).not.toContain(GROUP)
+    access.close()
+  })
+
+  it("where a folder cannot be watched: by default each first turn after an idle spell renews it first (not one that joins a running turn), and doctor says so; at renewAfterTurns no turn waits, and it is renewed once each turn ends", async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let clock = 1_000_000
+    let mode: 'renewBeforeCommands' | 'renewAfterTurns' = 'renewBeforeCommands'
+    const watches = fakeWatches()
+    watches.refuse = true
+    const { access } = keeper(backend, { now: () => clock, runningCommands: async () => [], watches, unwatchedFolders: async () => mode })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    expect(access.findings().find((finding) => finding.code === 'windows-access-unwatched')?.message).toMatch(/renewBeforeCommands \(the default\).*0\.4 ms a file.*NTFS/)
+    await access.started(PROJECT, 'sub')
+    expect(generation(access)).toBe(one)
+    await access.stopped(PROJECT, 'sub')
+    await access.stopped(PROJECT, 's1')
+    clock += 60_000
+    await access.started(PROJECT, 's2')
+    const two = generation(access)
+    expect(two).not.toBe(one)
+    await access.stopped(PROJECT, 's2')
+    mode = 'renewAfterTurns'
+    clock += 60_000
+    await access.started(PROJECT, 's3')
+    expect(generation(access)).toBe(two)
+    expect(access.findings().find((finding) => finding.code === 'windows-access-unwatched')?.message).toMatch(/renewAfterTurns.*stays writable by the next turn/)
+    await access.stopped(PROJECT, 's3')
+    clock += MOVE_SETTLE_MS
+    await access.rotateIdle()
+    const three = generation(access)
+    expect(three).not.toBe(two)
+    clock += 60_000
+    await access.started(PROJECT, 's4')
+    expect(generation(access)).toBe(three)
+    access.close()
   })
 
   it('watches a folder from its first session on, through its sessions, one watch; closed once idle an hour (the next session renews first, watched again), at Forget and when the supervisor stops', async () => {

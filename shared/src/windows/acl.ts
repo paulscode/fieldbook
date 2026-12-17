@@ -583,7 +583,7 @@ function sameDacl(a: string, b: string): boolean {
  * project (`objects`, full paths, links not among them) looked at for entries of its own that would keep it writable by
  * other projects' commands, or once moved out by this one's whatever its generation:
  * - one a sandbox account owns (a command made it), with entries of its own or a protected DACL, inherits only from
- *   now on (its own entries go, but Fieldbook's group's: a `.git` a command made keeps its deny). Commands cannot give
+ *   now on (its own entries go, but Fieldbook's group's denies: a `.git` a command made keeps its deny). Commands cannot give
  *   what they make a DACL of its own (measured on Server 2019: refused at creation and after), so this is for what
  *   came some other way;
  * - one anyone else owns (the person: an archive unpacked, a folder they protected) whose own entries pass a write in
@@ -636,7 +636,9 @@ export async function settleObjects(backend: AclBackend, real: string, objects: 
             const owner = both !== undefined ? normalSid(both.owner) : target.owner === undefined ? undefined : normalSid(await target.owner())
             const own = dacl.aces.filter(isExplicit)
             if (owner !== undefined && accounts.has(owner)) {
-              const kept = own.filter((entry) => groups.has(entry.sid))
+              // Fieldbook's group's denies alone (a `.git` a command made keeps its deny): an allow of its own for the
+              // group would come before an inherited deny, so it goes too.
+              const kept = own.filter((entry) => groups.has(entry.sid) && entry.type === 'D')
               if (!dacl.flags.includes('P') && kept.length === own.length) continue
               const flags = dacl.flags.replace('P', '')
               planned.push({ path, read: text, write: aclText('D', { flags: flags.includes('AI') ? flags : `${flags}AI`, aces: kept }), reset: true })

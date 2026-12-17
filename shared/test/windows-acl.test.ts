@@ -1011,6 +1011,27 @@ describe('a project under a folder that passes writes in (T2, T3)', () => {
   })
 })
 
+describe("settleObjects on what a sandbox account made", () => {
+  it("keeps only the group's own denies of it, never an allow of its own for the group (which would come before an inherited deny)", async () => {
+    const real = 'C:\\Users\\you\\proj'
+    const path = `${real}\\made`
+    const account = 'S-1-5-21-4075944786-3062019446-399701093-2001'
+    const written: string[] = []
+    const target: AclTarget = {
+      read: async () => `D:AI(A;;FA;;;${GROUP})(D;;0x10156;;;${GROUP})(A;ID;0x1301bf;;;${PROJECT_SID})`,
+      readWithOwner: async () => ({ security: `D:AI(A;;FA;;;${GROUP})(D;;0x10156;;;${GROUP})(A;ID;0x1301bf;;;${PROJECT_SID})`, owner: account }),
+      write: async (change) => void written.push(change.dacl ?? ''),
+      close: () => undefined,
+    }
+    const backend: AclBackend = { read: async () => '', write: async () => undefined, open: async () => target }
+    const outcome = await settleObjects(backend, real, [path], { accountSids: [account], personSid: PERSON, groupSids: [GROUP], skip: new Set() })
+    expect(outcome.failed).toEqual([])
+    expect(written).toHaveLength(1)
+    expect(written[0]).toContain(`(D;;0x10156;;;${GROUP})`)
+    expect(written[0]).not.toContain(`(A;;FA;;;${GROUP})`)
+  })
+})
+
 describe('settleObjects with the one read of owner and DACL', () => {
   it('passes over a thing with no DACL whose owner cannot be read, as it did with two reads (the one read failing falls back to them)', async () => {
     const real = 'C:\\Users\\you\\proj'
@@ -2299,6 +2320,11 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     file('link-c.txt')
     linkSync(join(project, 'link-c.txt'), join(outside, 'link-d.txt'))
     await scenario("a hard link's name removed, its other name outside", () => rmSync(join(project, 'link-c.txt')), 'moved')
+    file('many-names.txt')
+    for (let at = 0; at < 70; at += 1) linkSync(join(project, 'many-names.txt'), join(project, 'stays', `many-${String(at)}.txt`))
+    await scenario('a name removed of a file with more than 64 names (all inside): not looked at one by one, counted as moved', () => rmSync(join(project, 'many-names.txt')), 'moved')
+    for (let at = 0; at < 70; at += 1) rmSync(join(project, 'stays', `many-${String(at)}.txt`))
+    watch.check()
     // Links moved out: judged as themselves (opened not through them), not as what they lead to (here, in the folder).
     symlinkSync(join(project, 'stays'), join(project, 'junction-out'), 'junction')
     await scenario('a junction (to a folder inside) moved out', () => renameSync(join(project, 'junction-out'), join(outside, 'junction-out')), 'moved')
@@ -2355,7 +2381,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect(project.length).toBeGreaterThan(260)
     const arrived: string[] = []
     const moved: string[] = []
-    const watch = watchMoves(koffi, project, { moved: (path) => void moved.push(path), arrived: (path) => void arrived.push(path), unknown: () => undefined, failed: () => undefined, expected: () => ({ projectSid: 'S-1-4-111-222-3', groupSid: 'S-1-5-21-999999999-888888888-777777777-5555' }), protectedName: (path) => path.toLowerCase().split('\\').includes('.git') }, { pollMs: 50 })
+    const watch = watchMoves(koffi, project, { moved: (path) => void moved.push(path), arrived: (path) => void arrived.push(path), unknown: () => undefined, failed: () => undefined, expected: () => ({ projectSids: ['S-1-4-111-222-3'], groupSid: 'S-1-5-21-999999999-888888888-777777777-5555' }), protectedName: (path) => path.toLowerCase().split('\\').includes('.git') }, { pollMs: 50 })
     const old = join(outside, 'hook.ps1')
     writeFileSync(old, 'x')
     // Made long ago (a file the person had elsewhere).

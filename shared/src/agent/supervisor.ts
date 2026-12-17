@@ -89,7 +89,7 @@ import { isSeatbeltRunner } from '../seatbelt-runner.ts'
 import { currentUserSid, localAccountSid, localGroupSid, nativeAclBackend, watchMoves } from '../windows/acl-native.ts'
 import { openUnderAccessLock, SHORTER_TIMERS_VARIABLE, shorterTimers, WINDOWS_FORGET_REQUEST, WindowsProjectAccess } from '../windows/project-access.ts'
 import { windowsForgetHandler } from '../windows/forget.ts'
-import { readStopOlderSetting, WindowsCommandNotes } from '../windows/older-commands.ts'
+import { readStopOlderSetting, readUnwatchedSetting, WindowsCommandNotes } from '../windows/older-commands.ts'
 import { readWindowsProxyPort } from '../windows/proxy-port.ts'
 import { isWindowsRunner, WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT } from '../windows/runner.ts'
 import { PROXY_PORT_UNKNOWN_MESSAGE, proxyPortTakenMessage } from '../windows/wording.ts'
@@ -1027,6 +1027,8 @@ class Supervisor {
       // The person's choice (the state folder's windows-settings.json, which the VS Code setting writes), read as each
       // session starts.
       stopOlderOnNewSession: () => readStopOlderSetting(this.#options.paths.stateDir),
+      // What to do in a folder that cannot be watched (fieldbook.windows.unwatchedFolders), read as each turn starts and ends.
+      unwatchedFolders: () => readUnwatchedSetting(this.#options.paths.stateDir),
       // A folder watched for what is moved out of it (F-R5-ROTATE-1: renewed for it, before the next session's
       // commands run at the latest; deletes never).
       watchMoves: (real, events) => watchMoves(koffi, real, events),

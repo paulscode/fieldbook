@@ -59,8 +59,13 @@
 // cannot tell (Windows' notes overflowed, more than LOOKUPS_PER_MINUTE objects to look at, one that cannot be opened,
 // whose names cannot all be read, or an error) counts as moved out: the folder is renewed once its session ends.
 // Where the folder cannot be watched (not NTFS on this computer, whose file IDs name one object for good: a share,
-// FAT, a ReFS Dev Drive) doctor says so, and each session there after a pause renews it first; a watch that fails,
-// too (blind). The watch is one per folder, closed when the folder has been idle WATCH_IDLE_MS (an hour: it keeps the
+// FAT, a ReFS Dev Drive: Windows gives no notes with file IDs there) doctor says so, and fieldbook.windows.
+// unwatchedFolders says when it is renewed: before the commands of the first turn after an idle spell (the default,
+// renewBeforeCommands), or in the background once each turn ends (renewAfterTurns: what is moved out between turns
+// stays writable by the next turn's commands until then). A watch that fails, or was closed, makes the first turn
+// after it renew first (blind). Never renewed while a turn runs there: a session or subagent that begins while
+// another's turn runs shares its state, and what is due waits for that turn's end; what comes under a protected name
+// is given its deny at once all the same (#protectArrival). The watch is one per folder, closed when the folder has been idle WATCH_IDLE_MS (an hour: it keeps the
 // folders above it from being renamed or moved), when it is forgotten and when the supervisor stops; the next session
 // there renews first and watches it again. A folder whose generation is BACKSTOP_MS old is renewed anyway once idle
 // BACKSTOP_IDLE_MS, never during a session (for what the watch cannot see: a copy keeping the permissions made to
@@ -99,12 +104,12 @@ import { dirname, join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
 import { LockTimeoutError, withLock } from '../agent/lock.ts'
-import { EMPTY_RECORD, grantProject, isProtectedAtTop, grantReads, isTooManyInner, oneLook, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
+import { addToPath, EMPTY_RECORD, grantProject, isProtectedAtTop, protectedAces, grantReads, isTooManyInner, oneLook, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
 import type { AccessIds, AccessRecord, AclBackend, HeldGeneration, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import type { LinkedFiles } from '../linked-files.ts'
 import { isGeneration, newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NAME, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
 import { commandLabel, WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
-import type { OlderCommand, StopOutcome, WindowsCommandNotes } from './older-commands.ts'
+import type { OlderCommand, StopOutcome, UnwatchedFolders, WindowsCommandNotes } from './older-commands.ts'
 import type { MoveEvents, MoveWatch } from './acl-native.ts'
 import { parseWindowsCommandLine, windowsProcesses } from '../agent/windows-processes.ts'
 
@@ -145,6 +150,10 @@ export const BACKSTOP_MS = 4 * 60 * 60_000
 
 /** How long a folder is idle before its backstop renewal (BACKSTOP_MS) is given: not while the person is between turns. */
 export const BACKSTOP_IDLE_MS = 60_000
+
+/** How often, and how long apart, a marker refused for a moment (EPERM, EBUSY) is written again. */
+const MARK_RETRIES = 10
+const MARK_RETRY_MS = 50
 
 /** The longest between two looks at a folder's held generations after taking one off failed (doubling up to it). */
 export const HELD_BACKOFF_MOST_MS = 10 * 60_000
@@ -647,6 +656,13 @@ export interface WindowsProjectAccessOptions {
   readonly stopCommand?: (command: RunningCommand) => Promise<'stopped' | 'gone' | 'refused'>
   /** Whether a new session in a folder stops its commands of earlier generations (config.json; off by default). */
   readonly stopOlderOnNewSession?: () => Promise<boolean>
+  /**
+   * What to do in a folder that cannot be watched (windows-settings.json, which fieldbook.windows.unwatchedFolders
+   * writes; older-commands.ts readUnwatchedSetting): renew before commands run (the default) or after each turn.
+   */
+  readonly unwatchedFolders?: () => Promise<UnwatchedFolders>
+  /** What is at a path, not following a link (node:fs's lstat by default; tests give their own). */
+  readonly kindOf?: ((path: string) => Promise<'file' | 'directory' | 'link' | undefined>) | undefined
   /** Where the panel is told of commands of earlier generations, and of those stopped. */
   readonly notes?: WindowsCommandNotes
   /**
@@ -703,6 +719,11 @@ interface FolderState {
    * then is not known: its next session renews it first.
    */
   blind?: boolean
+  /** Its watch could not be opened at all (not NTFS on this computer): fieldbook.windows.unwatchedFolders applies. */
+  unwatchable?: boolean
+  /** Why, and the mode doctor was last told of. */
+  unwatchedWhy?: string
+  unwatchedSaidMode?: UnwatchedFolders
 }
 
 /**
@@ -815,8 +836,9 @@ export class WindowsProjectAccess {
       if (state.watchTimer !== undefined) clearTimeout(state.watchTimer)
       state.watchTimer = undefined
       this.#watch(state)
-      state.watch?.check()
       await this.#queue(state, async () => {
+        // All its watch has been told until now, decided (in slices: the event loop is let go between them).
+        await this.#drain(state)
         await this.#mark(real, 'pending')
         await this.#rememberRoot(sessionId, family)
         // A session not seen in this folder before, where the person asked that it stop the folder's commands of
@@ -831,9 +853,19 @@ export class WindowsProjectAccess {
         // Renewed first where something was moved out of it that no new generation covers yet (or its watch could not
         // tell), or it was not watched for a while: so that what was moved out before this session is never writable by
         // its commands (F-R5-ROTATE-1). Deletes and renames inside it never make it due.
-        const moved = state.checked && (state.moved !== undefined || state.blind === true)
+        // Not renewed while another session (or a subagent) of the folder runs a turn there: its turn's state applies to
+        // this one too, and the folder is renewed once that turn ends. A folder that cannot be watched is renewed here
+        // only with fieldbook.windows.unwatchedFolders at renewBeforeCommands (the default); at renewAfterTurns, once
+        // each turn ends instead.
+        const othersRunning = state.running.size > 1 || [...this.#unsandboxed.values()].some((session) => keyOf(session.real) === keyOf(real))
+        const mode = state.unwatchable === true ? await this.#unwatchedMode() : 'renewBeforeCommands'
+        if (state.unwatchable === true) this.#sayUnwatched(state, mode)
+        const blindDue = state.blind === true && !(state.unwatchable === true && mode === 'renewAfterTurns')
+        const wanted = state.checked && (state.moved !== undefined || blindDue)
+        const moved = wanted && !othersRunning
         let due = !state.checked || unfinished || moved
-        if (moved && !unfinished) this.#options.log(`windows access: ${real}: renewed before this session's commands run: ${state.moved !== undefined ? state.moved.what : 'it was not watched for a while'}`)
+        if (moved && !unfinished) this.#options.log(`windows access: ${real}: renewed before this session's commands run: ${state.moved !== undefined ? state.moved.what : state.unwatchable === true ? 'it cannot be watched' : 'it was not watched for a while'}`)
+        else if (wanted && !unfinished && state.checked) this.#options.log(`windows access: ${real}: not renewed now, as another session's turn runs there: renewed once it ends`)
         // The setting: commands of this generation that another session (not in a running turn) left running are made
         // an earlier generation's, to be stopped below; not while another session runs a turn here.
         if (stopOlder && !due && !(await this.#othersRunIn(state, family))) {
@@ -842,9 +874,14 @@ export class WindowsProjectAccess {
           due = running !== 'unknown' && (await this.#anyStoppable(running.filter((command) => command.generation === current), family))
         }
         state.checked = true
-        const covering = due ? this.#beginCovering(state) : undefined
-        const done = await this.#prepare(folder, real, { rotate: due, after: 'ready' })
-        if (covering !== undefined) this.#endCovering(state, covering, done, 'its renewal at a session\'s start did not finish')
+        const covering = due ? await this.#beginCovering(state) : undefined
+        let done = false
+        try {
+          done = await this.#prepare(folder, real, { rotate: due, after: 'ready' })
+        } finally {
+          // Whatever happened (a marker that could not be written too), what this renewal was to cover stays due unless it was given.
+          if (covering !== undefined) await this.#endCovering(state, covering, done, 'its renewal at a session\'s start did not finish')
+        }
         if (!done && due) this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
         // Seen only once its start went through: one that failed is still new at its next turn.
         if (done) await this.#rememberSeen(real, family)
@@ -873,14 +910,23 @@ export class WindowsProjectAccess {
     this.#unsandboxed.delete(sessionId)
     return this.#real(folder).then(async (real) => {
       const state = this.#state(real)
-      if (!state.running.delete(sessionId)) return state.work
+      // A Full access session's end: what waited for its turn to end may come now.
+      if (!state.running.delete(sessionId)) {
+        if (state.running.size === 0) this.#scheduleRotation(state)
+        return state.work
+      }
       await this.#queue(state, async () => {
         if (state.running.size > 0) return
         await this.#mark(real, 'stale')
         // Idle from now: renewed soon where something was moved out during the session; watched for an hour more.
         state.idleSince = this.#now()
         state.idleRenewals = 0
-        state.watch?.check()
+        await this.#drain(state)
+        // A folder that cannot be watched, at renewAfterTurns: renewed now that the turn has ended, in the background.
+        if (state.unwatchable === true && state.moved === undefined && (await this.#unwatchedMode()) === 'renewAfterTurns') {
+          const now = this.#now()
+          state.moved = { since: now, last: now, what: 'it cannot be watched, and is renewed after each turn (fieldbook.windows.unwatchedFolders)' }
+        }
         if (this.#find(real) !== undefined) this.#options.log(`windows access: ${real}: no session runs there now${state.moved !== undefined ? `: renewed soon (${state.moved.what})` : ''}`)
         this.#closeWatchLater(state)
         this.#scheduleRotation(state)
@@ -952,7 +998,8 @@ export class WindowsProjectAccess {
   #idleDueAt(state: FolderState): number | undefined {
     if (state.running.size > 0 || state.idleSince === undefined) return undefined
     // Nothing moved out: only the backstop, once the generation is BACKSTOP_MS old and the folder idle a while.
-    if (state.moved === undefined) return Number.isFinite(state.rotatedAt) ? Math.max(state.idleSince + BACKSTOP_IDLE_MS, state.rotatedAt + BACKSTOP_MS) : undefined
+    // Not where it is not watched (closed after an hour, or failed): its next session renews it first anyway.
+    if (state.moved === undefined) return Number.isFinite(state.rotatedAt) && state.blind !== true ? Math.max(state.idleSince + BACKSTOP_IDLE_MS, state.rotatedAt + BACKSTOP_MS) : undefined
     const settle = this.#options.moveSettleMs ?? MOVE_SETTLE_MS
     const renewals = state.idleRenewals ?? 0
     const settled = Math.min(state.moved.last + settle, state.moved.since + Math.max(settle, MOVE_SETTLE_MOST_MS))
@@ -991,8 +1038,10 @@ export class WindowsProjectAccess {
    */
   async #rotateIdle(state: FolderState): Promise<void> {
     if (this.#closed || this.#options.stopped?.() === true || state.running.size > 0) return
+    // Nor during a turn in Full access there (its end schedules it again: stopped).
+    if ([...this.#unsandboxed.values()].some((session) => keyOf(session.real) === keyOf(state.real))) return
     // What its watch has told so far, taken first.
-    state.watch?.check()
+    await this.#drain(state)
     const at = this.#idleDueAt(state)
     if (at === undefined || this.#now() < at) {
       await this.#checkHeld(state)
@@ -1004,16 +1053,22 @@ export class WindowsProjectAccess {
       this.#unwatch(state)
       return
     }
-    const covering = this.#beginCovering(state)
-    await this.#mark(state.real, 'pending')
-    // A new generation that fails (a write refused, the lock not had) is tried again, and the folder is not ready
-    // meanwhile: its record says it was begun (pendingProjectSid), which the next session finishes first.
-    const done = await this.#prepare(record.folder, state.real, { rotate: true, after: 'stale', recorded: true })
-    this.#endCovering(state, covering, done, 'its renewal did not finish')
+    const covering = await this.#beginCovering(state)
+    let done = false
+    try {
+      await this.#mark(state.real, 'pending')
+      // A new generation that fails (a write refused, the lock not had) is tried again, and the folder is not ready
+      // meanwhile: its record says it was begun (pendingProjectSid), which the next session finishes first.
+      done = await this.#prepare(record.folder, state.real, { rotate: true, after: 'stale', recorded: true })
+    } finally {
+      // A marker that could not be written, or anything thrown: what was due stays due, and is tried again.
+      await this.#endCovering(state, covering, done, 'its renewal did not finish')
+      if (!done) this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
+    }
     if (done) {
       state.idleRenewals = (state.idleRenewals ?? 0) + 1
       this.#scheduleRotation(state)
-    } else this.#scheduleRotation(state, this.#options.retryMs ?? ROTATE_RETRY_MS)
+    }
     this.#watchHeld(state)
   }
 
@@ -1022,12 +1077,8 @@ export class WindowsProjectAccess {
    * what this one covers; from now the watch looks at what leaves again (what leaves while Windows carries the new SID
    * down may have the new one: the next renewal's).
    */
-  #beginCovering(state: FolderState): { readonly covering: FolderState['moved']; readonly failures: number; readonly watched: boolean } {
-    try {
-      state.watch?.check()
-    } catch {
-      // The watch says itself when it fails.
-    }
+  async #beginCovering(state: FolderState): Promise<{ readonly covering: FolderState['moved']; readonly failures: number; readonly watched: boolean }> {
+    await this.#drain(state)
     const token = { covering: state.moved, failures: state.failures ?? 0, watched: state.watch !== undefined }
     state.moved = undefined
     return token
@@ -1037,12 +1088,8 @@ export class WindowsProjectAccess {
    * The new generation begun with `token` ended: given, what it covered is done (and, where the folder was watched all
    * along, what went unseen before); not given, it is due again. Moves out told of since stay due either way.
    */
-  #endCovering(state: FolderState, token: { readonly covering: FolderState['moved']; readonly failures: number; readonly watched: boolean }, done: boolean, why: string): void {
-    try {
-      state.watch?.check()
-    } catch {
-      // The watch says itself when it fails.
-    }
+  async #endCovering(state: FolderState, token: { readonly covering: FolderState['moved']; readonly failures: number; readonly watched: boolean }, done: boolean, why: string): Promise<void> {
+    await this.#drain(state).catch(() => undefined)
     if (!done) {
       if (state.moved === undefined) {
         const now = this.#now()
@@ -1068,26 +1115,91 @@ export class WindowsProjectAccess {
     try {
       state.watch = open(state.real, {
         moved: (path) => this.#moved(state, path, `${path.slice(0, 200)} was moved out of it`),
-        arrived: (path) => this.#moved(state, path, `${path.slice(0, 200)} came into it with permissions of its own (moved in from elsewhere)`),
+        arrived: (path, protectedHere) => {
+          this.#moved(state, path, `${path.slice(0, 200)} came into it with permissions of its own (moved in from elsewhere)`)
+          // Under a protected name (an editor's save by rename of .envrc, a file moved into .git\hooks): its deny now.
+          if (protectedHere === true) void this.#queue(state, () => this.#protectArrival(state, path))
+        },
         unknown: (why) => this.#moved(state, undefined, why),
         failed: (why) => this.#watchFailed(state, why),
         // Nothing looked at while a renewal is due and none runs (one begun takes what is due: #beginCovering).
         wanted: () => state.moved === undefined,
+        // The folder's SIDs a thing in it may inherit now: the generation's, the one being given (while Windows
+        // carries it down, what is made meanwhile may have either), and those held for older commands.
         expected: () => {
           const record = this.#find(state.real)
-          return record === undefined ? undefined : { projectSid: record.ids.projectSid, groupSid: record.ids.groupSid }
+          return record === undefined ? undefined : { projectSids: [record.ids.projectSid, ...(record.pendingProjectSid === undefined ? [] : [record.pendingProjectSid]), ...(record.held ?? []).map((entry) => entry.sid)], groupSid: record.ids.groupSid }
         },
         protectedName: protectedInProject,
       })
       state.unwatchedSaid = false
+      state.unwatchable = false
       if (this.#problems.delete(`${keyOf(state.real)}:watch`)) this.#options.onFindings?.(this.findings())
       return true
     } catch (error) {
-      if (state.unwatchedSaid !== true) this.#options.log(`windows access: ${state.real}: could not be watched for what is moved out of it (${messageOf(error)}), so each session there after a pause renews its permissions first`)
+      if (state.unwatchedSaid !== true) this.#options.log(`windows access: ${state.real}: could not be watched for what is moved out of it (${messageOf(error)}): fieldbook.windows.unwatchedFolders says when it is renewed`)
       state.unwatchedSaid = true
-      this.#problems.set(`${keyOf(state.real)}:watch`, { code: WINDOWS_ACCESS_CODES.unwatched, message: windowsAccessMessage('unwatched', { folder: state.real, detail: messageOf(error) }), warning: true })
-      this.#options.onFindings?.(this.findings())
+      state.unwatchable = true
+      state.unwatchedWhy = messageOf(error)
       return false
+    }
+  }
+
+  /** All the folder's watch has been told, decided (MoveWatch.drain: in slices), errors said by the watch itself. */
+  async #drain(state: FolderState): Promise<void> {
+    const watch = state.watch
+    if (watch === undefined) return
+    try {
+      if (watch.drain !== undefined) await watch.drain()
+      else watch.check()
+    } catch {
+      // The watch says itself when it fails.
+    }
+  }
+
+  /** The person's choice for folders that cannot be watched; the default where it cannot be read. */
+  async #unwatchedMode(): Promise<UnwatchedFolders> {
+    try {
+      return (await this.#options.unwatchedFolders?.()) ?? 'renewBeforeCommands'
+    } catch {
+      return 'renewBeforeCommands'
+    }
+  }
+
+  /** Doctor's finding for a folder that cannot be watched, saying the mode in force (said again when it changes). */
+  #sayUnwatched(state: FolderState, mode: UnwatchedFolders): void {
+    if (state.unwatchedSaidMode === mode && this.#problems.has(`${keyOf(state.real)}:watch`)) return
+    state.unwatchedSaidMode = mode
+    this.#problems.set(`${keyOf(state.real)}:watch`, { code: WINDOWS_ACCESS_CODES.unwatched, message: windowsAccessMessage(mode === 'renewAfterTurns' ? 'unwatchedAfterTurns' : 'unwatched', { folder: state.real, detail: state.unwatchedWhy ?? 'not NTFS' }), warning: true })
+    this.#options.onFindings?.(this.findings())
+  }
+
+  /**
+   * An object came to a name under a protected path with permissions other than the folder gives (a project file moved
+   * into .git\hooks, .envrc saved by an editor's rename): that path's deny given to it now, recorded first (taken back
+   * at Forget), through the folder (never through a link). The renewal it made due follows too.
+   */
+  async #protectArrival(state: FolderState, relative: string): Promise<void> {
+    const record = this.#find(state.real)
+    if (record === undefined) return
+    const path = win32.join(state.real, relative)
+    const kind = await (this.#options.kindOf ?? defaultKindOf)(path).catch(() => undefined)
+    if (kind === undefined || kind === 'link') return
+    const directory = kind === 'directory'
+    const aces = protectedAces({ path, kind: 'git', directory }, record.ids.groupSid)
+    try {
+      const planned = aces.map((entry) => entry.raw)
+      await this.#commit((latest) => {
+        const now = latest.projects.find((project) => keyOf(project.real) === keyOf(state.real))
+        if (now === undefined) return latest
+        const kept = now.protected.find((entry) => entry.path.toLowerCase() === path.toLowerCase())
+        const protectedNow = [...now.protected.filter((entry) => entry !== kept), { path, added: [...new Set([...(kept?.added ?? []), ...planned])] }]
+        return withProject(latest, { ...now, protected: protectedNow })
+      })
+      await addToPath(this.#options.backend, path, aces, undefined, { root: state.real })
+      this.#options.log(`windows access: ${state.real}: ${relative.slice(0, 200)} came under a protected name: denied to the sandbox now`)
+    } catch (error) {
+      this.#options.log(`windows access: ${state.real}: ${relative.slice(0, 200)} came under a protected name and could not be denied now (${messageOf(error)}): the renewal due covers it`)
     }
   }
 
@@ -1768,7 +1880,17 @@ export class WindowsProjectAccess {
     const folder = this.#folders.get(keyOf(real))
     // Not ready from the moment anything else is to be written (a write that fails leaves it so).
     if (folder !== undefined) folder.ready = false
-    await writeFileAtomic(this.#markerFile(real), markerText(state), { mode: 0o600, dirMode: 0o700 })
+    // Tried again for a moment where Windows refuses it (EPERM, EBUSY: another program, an antivirus, has it open).
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await writeFileAtomic(this.#markerFile(real), markerText(state), { mode: 0o600, dirMode: 0o700 })
+        break
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (attempt >= MARK_RETRIES || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error
+        await sleep(MARK_RETRY_MS)
+      }
+    }
     if (folder !== undefined) folder.ready = typeof state === 'object' && 'ready' in state
   }
 }
@@ -1811,6 +1933,12 @@ function withReadsOf(reads: readonly PathRecord[], granted: readonly PathRecord[
 /** Whether two lists of reads say the same (paths and entries, in order). */
 function sameReads(a: readonly PathRecord[], b: readonly PathRecord[]): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
+}
+
+async function defaultKindOf(path: string): Promise<'file' | 'directory' | 'link' | undefined> {
+  const { lstat } = await import('node:fs/promises')
+  const found = await lstat(path)
+  return found.isSymbolicLink() ? 'link' : found.isDirectory() ? 'directory' : 'file'
 }
 
 async function defaultRealFolder(folder: string): Promise<string> {

@@ -1036,23 +1036,33 @@ export function readOwnerAndDacl(koffiFolder: string, path: string): string {
 export interface MoveEvents {
   /** An object whose name left the folder (relative to it) is still on the volume under a name outside it. */
   moved(path: string): void
-  /** An object made elsewhere came into the folder (relative to it) with permissions other than the folder gives. */
-  arrived?(path: string): void
+  /**
+   * An object came into the folder (relative to it) with permissions other than the folder gives: made elsewhere, or
+   * to a name under a protected path (`protectedHere`, by the object's own names: its deny to be given now).
+   */
+  arrived?(path: string, protectedHere?: boolean): void
   /** Names left the folder and what became of them cannot be told (Windows' notes overflowed, too many at once). */
   unknown(why: string): void
   /** The watch stopped working (the folder gone, a drive unplugged): nothing more is told; it is closed. */
   failed(why: string): void
   /** Whether anything is to be looked at now: false while a renewal is due and none runs (the notes are only read). */
   wanted?(): boolean
-  /** The folder's project SID and the group's now, to tell an arrival's permissions by; none: arrivals not looked at. */
-  expected?(): { readonly projectSid: string; readonly groupSid: string } | undefined
+  /**
+   * The folder's project SIDs a thing in it may inherit now (its generation's, one being given, held ones) and the
+   * group's, to tell an arrival's permissions by; none: arrivals not looked at.
+   */
+  expected?(): { readonly projectSids: readonly string[]; readonly groupSid: string } | undefined
   /** Whether a name in the folder (relative to it) is, or is in, a path Fieldbook protects (a `.git`, `.husky`). */
   protectedName?(path: string): boolean
 }
 
-/** A folder's watch: `check` reads all that Windows has told so far, at once; `close` ends it. */
+/**
+ * A folder's watch: `check` reads what Windows has told so far, for a slice of time at most (the rest on the next
+ * tick); `drain` reads all of it, slice after slice, letting the event loop go between them; `close` ends it.
+ */
 export interface MoveWatch {
   check(): void
+  drain?(): Promise<void>
   close(): void
   /** What it has cost so far: objects looked at by ID, notes read, and the time spent reading and looking (ms). */
   readonly cost: { readonly lookups: number; readonly busyMs: number; readonly notes: number }
@@ -1085,6 +1095,10 @@ const WATCH_POLL_MS = 500
 const READS_PER_CHECK = 256
 /** The most a file's list of names is read into (FileHardLinkInformation); a longer one is not read whole. */
 const LINKS_MOST = 1024 * 1024
+/** The most names of one object looked at (each its folder opened): more is "cannot tell" (a renewal), not seconds of work. */
+const NAMES_LOOKED_MOST = 64
+/** The longest one check() reads and looks for (ms): the rest waits for the next tick. */
+const CHECK_SLICE_MS = 50
 /** FILE_NOTIFY_EXTENDED_INFORMATION: where its creation time, its file ID, its name's length and its name are. */
 const EXTENDED_CREATED = 8
 const EXTENDED_FILE_ID = 64
@@ -1141,6 +1155,8 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     return found === 0xffffffffffffffffn || found === 0n ? (native.GetLastError() as number) : found
   }
   const missing = (error: number): boolean => error === ERROR_FILE_NOT_FOUND || error === ERROR_PATH_NOT_FOUND || error === ERROR_INVALID_PARAMETER
+  /** Each name's folder's path by its ID, for one batch (a folder of many files opened once). */
+  let folders = new Map<bigint, string>()
   /** Every name of an opened object, read from it (no path is followed); throws where they cannot all be read. */
   const namesOf = (object: bigint): string[] => {
     if ((ops.tag(object).attributes & FILE_ATTRIBUTE_DIRECTORY) !== 0) {
@@ -1154,20 +1170,30 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
       if (status === STATUS_BUFFER_OVERFLOW || (status === STATUS_SUCCESS && out.readUInt32LE(0) > size)) continue
       if (status !== STATUS_SUCCESS) throw new WindowsCallError('NtQueryInformationFile (its names)', ntToDos(native, status))
       const entries = out.readUInt32LE(4)
+      if (entries > NAMES_LOOKED_MOST) throw new Error(`${String(entries)} names, more than Fieldbook looks at one by one`)
+      // Each name's folder opened is a lookup too, out of the same budget.
+      if (entries > budget.left) throw new Error('more names than Fieldbook looks at in a minute')
+      budget.left -= entries
+      cost.lookups += entries
       const names: string[] = []
       for (let at = 8, index = 0; index < entries; index += 1) {
         const parentId = out.readBigInt64LE(at + 8)
         const length = out.readUInt32LE(at + 16)
         const name = out.toString('utf16le', at + 20, at + 20 + length * 2)
-        const parent = openById(parentId, FILE_READ_ATTRIBUTES)
-        if (typeof parent === 'number') throw new WindowsCallError(`OpenFileById (the folder of ${name})`, parent)
-        try {
-          const path = ops.finalPath(parent)
-          if (typeof path !== 'string') throw new Error(`the folder of ${name} could not be read`)
-          names.push(win32.join(path, name))
-        } finally {
-          native.CloseHandle(parent)
+        let path = folders.get(parentId)
+        if (path === undefined) {
+          const parent = openById(parentId, FILE_READ_ATTRIBUTES)
+          if (typeof parent === 'number') throw new WindowsCallError(`OpenFileById (the folder of ${name})`, parent)
+          try {
+            const found = ops.finalPath(parent)
+            if (typeof found !== 'string') throw new Error(`the folder of ${name} could not be read`)
+            path = found
+            folders.set(parentId, path)
+          } finally {
+            native.CloseHandle(parent)
+          }
         }
+        names.push(win32.join(path, name))
         const next = out.readUInt32LE(at)
         if (next === 0) break
         at += next
@@ -1197,8 +1223,12 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
       const found = openById(fileId, READ_CONTROL | FILE_READ_ATTRIBUTES)
       if (typeof found === 'number') return missing(found) ? 'gone' : 'unknown'
       try {
+        // Under a protected path by its own names (a short name in the note is no guide), each relative to the folder.
+        const relative = (path: string): string => path.replace(/^\\\\\?\\/, '').slice(win32.normalize(final as string).replace(/^\\\\\?\\/, '').length).replace(/^\\+/, '')
+        const names = namesOf(found)
+        const protectedHere = names.filter((each) => insideFolder(final as string, each)).some((each) => events.protectedName?.(relative(each)) === true) || events.protectedName?.(name) === true
         const security = (ops.readSecurityAndOwner as NonNullable<HandleSecurityOps['readSecurityAndOwner']>)(found).security
-        return inheritsHere(security, { ...expected, protectedHere: events.protectedName?.(name) === true }) ? 'inherits' : 'own'
+        return inheritsHere(security, { ...expected, protectedHere }) ? 'inherits' : protectedHere ? 'ownProtected' : 'own'
       } finally {
         native.CloseHandle(found)
       }
@@ -1222,6 +1252,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     closed = true
     clearInterval(timer)
     clearInterval(refill)
+    if (later !== undefined) clearImmediate(later)
     if (pending) {
       native.CancelIoEx(handle, base)
       // Waited for (at once, once cancelled): Windows must be done with the buffer before it is let go.
@@ -1268,10 +1299,11 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         // The folder's path as it is now (the person may have renamed it).
         const now = ops.finalPath(handle)
         if (typeof now === 'string') final = now
+        folders = new Map()
         const outcome = classifyChanges(changes, { exists, inside: (path) => insideFolder(final as string, path), budget, arrival, ...(events.protectedName === undefined ? {} : { protectedName: events.protectedName }) })
         cost.lookups += outcome.lookups
         for (const path of outcome.moved) events.moved(path)
-        for (const path of outcome.arrived) events.arrived?.(path)
+        for (const path of outcome.arrived) events.arrived?.(path, outcome.protectedArrivals?.includes(path) === true)
         if (outcome.unknown !== undefined) events.unknown(outcome.unknown)
       } catch (error) {
         events.unknown(`what left it could not be looked at (${error instanceof Error ? error.message : String(error)})`)
@@ -1283,16 +1315,35 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     }
     return true
   }
-  const check = (): void => {
+  /** One slice: reads until Windows has nothing more finished, or CHECK_SLICE_MS have gone. @returns whether more is left. */
+  const slice = (): boolean => {
     const started = performance.now()
+    let more = false
     try {
-      for (let reads = 0; reads < READS_PER_CHECK && take(); reads += 1) {
-        // On until Windows has nothing more finished.
+      for (let reads = 0; reads < READS_PER_CHECK; reads += 1) {
+        if (!take()) break
+        if (performance.now() - started > CHECK_SLICE_MS) {
+          more = !closed && pending && memory.readUInt32LE(0) !== STATUS_PENDING
+          break
+        }
       }
     } catch (error) {
       fail(error instanceof Error ? error.message : String(error))
     }
     cost.busyMs += performance.now() - started
+    return more
+  }
+  let later: ReturnType<typeof setImmediate> | undefined
+  const check = (): void => {
+    if (slice() && later === undefined && !closed) {
+      later = setImmediate(() => {
+        later = undefined
+        check()
+      })
+    }
+  }
+  const drain = async (): Promise<void> => {
+    while (slice()) await new Promise((resolve) => setImmediate(resolve))
   }
   const timer = setInterval(check, pollMs)
   timer.unref()
@@ -1304,7 +1355,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     native.CloseHandle(handle)
     throw new WindowsCallError(`ReadDirectoryChangesExW (${folder})`, error)
   }
-  return { check, close: end, cost }
+  return { check, drain, close: end, cost }
 }
 
 /** A file's 128-bit ID and its volume's serial (FILE_ID_INFO), as hex: for the tests of what a file system's notes say. */

@@ -42,8 +42,11 @@ export type Existence =
   /** It could not be told (refused, deleted but still held open, its names not read whole, an error): taken as moved out. */
   | { readonly state: 'unknown'; readonly why: string }
 
-/** What looking at an object that came in found: its permissions as the folder gives them, or not. */
-export type Arrival = 'inherits' | 'own' | 'gone' | 'unknown'
+/**
+ * What looking at an object that came in found: its permissions as the folder gives them, or not (`ownProtected`: not,
+ * and one of its names, read from the object, is under a protected path).
+ */
+export type Arrival = 'inherits' | 'own' | 'ownProtected' | 'gone' | 'unknown'
 
 /**
  * The most objects looked at by their IDs in one minute: past it, the rest count as moved out (a renewal). Each costs
@@ -59,6 +62,8 @@ export const ARRIVAL_AGE_MS = 60_000
 export interface Classified {
   readonly moved: readonly string[]
   readonly arrived: readonly string[]
+  /** Of those, the ones that came under a protected path (their deny to be given at once). */
+  readonly protectedArrivals?: readonly string[]
   readonly unknown?: string | undefined
   /** How many objects were looked at by ID (OpenFileById). */
   readonly lookups: number
@@ -82,7 +87,9 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
   for (const change of changes) {
     if (change.action === FILE_ACTION.removed || change.action === FILE_ACTION.renamedOld) left.set(change.fileId, change.name)
     else if (change.action === FILE_ACTION.added || change.action === FILE_ACTION.renamedNew) {
-      if (protectedName(change.name)) {
+      // Under a protected name by the note, or by a name that may be a short (8.3) one: what it is, the object's own
+      // names say (the arrival's look).
+      if (protectedName(change.name) || /~\d/.test(change.name)) {
         came.set(change.fileId, change.name)
         guarded.add(change.fileId)
       } else if (change.created !== undefined && nowMs - filetimeMs(change.created) > ARRIVAL_AGE_MS) came.set(change.fileId, change.name)
@@ -109,11 +116,13 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
     moved.push(name)
   }
   const arrived: string[] = []
+  const protectedArrivals: string[] = []
   for (const [fileId, name] of came) {
     const found = safely<Arrival>(() => (arrival as (fileId: bigint, name: string) => Arrival)(fileId, name), () => 'unknown')
-    if (found === 'own' || found === 'unknown') arrived.push(name)
+    if (found === 'own' || found === 'unknown' || found === 'ownProtected') arrived.push(name)
+    if (found === 'ownProtected') protectedArrivals.push(name)
   }
-  return { moved, arrived, lookups: count }
+  return protectedArrivals.length === 0 ? { moved, arrived, lookups: count } : { moved, arrived, protectedArrivals, lookups: count }
 }
 
 /** What `look` gives, or what `failed` makes of its error. */
@@ -136,13 +145,14 @@ export function insideFolder(folder: string, path: string): boolean {
 const WRITE_DATA = 0x2 | 0x4
 
 /**
- * Whether a DACL (SDDL) is as the folder gives what is in it: the project's SID's entry inherited, and, under a
+ * Whether a DACL (SDDL) is as the folder gives what is in it: one of the project's SIDs' entry inherited (its
+ * generation's, the one being given while a renewal runs, or a held one), and, under a
  * protected path, the group's deny of writes inherited (not only the root's WRITE_DAC and WRITE_OWNER deny, which
  * everything in the project inherits). An object moved in keeps its old place's entries instead. Rights that cannot
  * be read count as not as the folder gives.
  */
-export function inheritsHere(dacl: string, { projectSid, groupSid, protectedHere }: { readonly projectSid: string; readonly groupSid: string; readonly protectedHere: boolean }): boolean {
+export function inheritsHere(dacl: string, { projectSids, groupSid, protectedHere }: { readonly projectSids: readonly string[]; readonly groupSid: string; readonly protectedHere: boolean }): boolean {
   const aces = parseSddl(dacl).dacl?.aces ?? []
-  const inherited = (type: 'A' | 'D', sid: string, mask: number): boolean => aces.some((entry) => entry.type === type && entry.flags.includes('ID') && normalSid(entry.sid) === normalSid(sid) && entry.mask !== undefined && (entry.mask & mask) === mask)
-  return inherited('A', projectSid, WRITE_DATA) && (!protectedHere || inherited('D', groupSid, WRITE_DATA))
+  const inherited = (type: 'A' | 'D', sids: readonly string[], mask: number): boolean => aces.some((entry) => entry.type === type && entry.flags.includes('ID') && sids.some((sid) => normalSid(entry.sid) === normalSid(sid)) && entry.mask !== undefined && (entry.mask & mask) === mask)
+  return inherited('A', projectSids, WRITE_DATA) && (!protectedHere || inherited('D', [groupSid], WRITE_DATA))
 }
