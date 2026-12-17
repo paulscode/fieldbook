@@ -19,13 +19,16 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   open are given to that account and taken back by **Forget this folder** or uninstall; a folder gets new
   permissions (a new project SID) at the first session after the agent starts, and when you move a file or folder
   out of it: I watch the folder for what leaves it and look each object up by its file ID, so a move out renews the
-  folder and a delete, a rename inside it, an editor's save or an install's churn does not; files and folders moved
-  out of a folder stay writable by that folder's commands until its permissions are next renewed: what you move out
-  while a turn works there, until that turn ends and I have renewed the folder (seconds; under a minute for a big
-  one), and what you move out while no turn runs there is renewed away before the next turn's commands run; where I
-  cannot tell what left (thousands of files at once) I renew when the turn ends, and where I cannot watch a folder (not
-  NTFS) doctor says so and each turn after a pause renews it first; the watch keeps the folders above a folder from
-  being renamed, so I stop watching a folder after an hour with no turn there (the next turn renews it first); a command of the folder still running then (a dev
+  folder and a delete, a rename inside it or an editor's save does not (a delete to the Recycle Bin is a move, a file
+  deleted while another program holds it open counts as moved, and thousands at once count as a move); files and
+  folders moved out of a folder stay writable by that folder's commands until its permissions are next renewed: what
+  you move out while a turn works there, until that turn ends and I have renewed the folder (seconds; under a minute
+  for a big one), and what you move out while no turn runs there is renewed away before the next turn's commands run;
+  what is moved in with permissions of its own, or into `.git` or another protected name, renews it too; every four
+  hours it is renewed anyway once idle a minute; where I cannot watch a folder (not NTFS on this computer: a share,
+  FAT, a ReFS Dev Drive) doctor says so and every turn after a pause renews it first, walking all of it; the watch
+  keeps the folders above a folder from being renamed, so I stop watching a folder after an hour with no turn there
+  (the next turn renews it first); a command of the folder still running then (a dev
   server left in the background) does not hold this up: it keeps its own permissions, so it goes on working, but until
   it ends what you moved out can still be written through it, by it and by later commands that change what it runs or
   reloads, and it can make files in a moved-out folder that any command can write later; the panel notes such a
