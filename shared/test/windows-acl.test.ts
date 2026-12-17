@@ -2289,6 +2289,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     console.log(`move watch: ${results.join('; ')}; looked for ${String(watch.cost.lookups)} objects by ID, ${String(watch.cost.notes)} notes, ${watch.cost.busyMs.toFixed(1)} ms`)
     watch.close()
     watch.close()
+    moved.length = 0
     renameSync(join(project, 'stays', 'travels.txt'), join(outside, 'travels.txt'))
     watch.check()
     expect(moved).toEqual([])
