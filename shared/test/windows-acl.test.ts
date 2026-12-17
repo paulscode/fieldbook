@@ -2,9 +2,10 @@
 // SDDL, on any system. What Windows does with them (the label carried down, the deny entries honoured) needs Windows:
 // test/windows/acl/, run on the Windows VM.
 import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { join, posix, win32 } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments, watchMoves } from '../src/windows/acl-native.ts'
+import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments, watchMoves, fileIdInfo } from '../src/windows/acl-native.ts'
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
   ace, aclText, addToPath, grantReads, removeReads, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectWayFolders, wayOpen, wayPlan, projectLabel,
@@ -1007,6 +1008,28 @@ describe('a project under a folder that passes writes in (T2, T3)', () => {
     expect(backend.state.get(real)).toContain('(A;OICI;FA;;;S-1-5-11)')
     // What it was: the folder's DACL then, Fieldbook's own entries out.
     expect(again.record.rootBefore).toBe('D:AI(A;OICIID;FA;;;WD)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;S-1-5-21-4075944786-3062019446-399701093-1003)')
+  })
+})
+
+describe('settleObjects with the one read of owner and DACL', () => {
+  it('passes over a thing with no DACL whose owner cannot be read, as it did with two reads (the one read failing falls back to them)', async () => {
+    const real = 'C:\\Users\\you\\proj'
+    const path = `${real}\\no-dacl`
+    const target: AclTarget = {
+      read: async () => 'D:NO_ACCESS_CONTROL',
+      write: async () => undefined,
+      owner: async () => {
+        throw new Error('GetSecurityInfo failed (Windows error 5)')
+      },
+      readWithOwner: async () => {
+        throw new Error('GetSecurityInfo failed (Windows error 5)')
+      },
+      close: () => undefined,
+    }
+    const backend: AclBackend = { read: async () => 'D:NO_ACCESS_CONTROL', write: async () => undefined, open: async () => target }
+    const outcome = await settleObjects(backend, real, [path], { accountSids: [], personSid: PERSON, groupSids: [GROUP], skip: new Set() })
+    expect(outcome.failed).toEqual([])
+    expect(outcome.notes.join(' ')).toMatch(/looked at the owner and permissions of 1 files and folders/)
   })
 })
 
@@ -2276,6 +2299,28 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     file('link-c.txt')
     linkSync(join(project, 'link-c.txt'), join(outside, 'link-d.txt'))
     await scenario("a hard link's name removed, its other name outside", () => rmSync(join(project, 'link-c.txt')), 'moved')
+    // Links moved out: judged as themselves (opened not through them), not as what they lead to (here, in the folder).
+    symlinkSync(join(project, 'stays'), join(project, 'junction-out'), 'junction')
+    await scenario('a junction (to a folder inside) moved out', () => renameSync(join(project, 'junction-out'), join(outside, 'junction-out')), 'moved')
+    file('symlink-target.txt')
+    let symlinkMade = true
+    try {
+      symlinkSync(join(project, 'symlink-target.txt'), join(project, 'symlink-out.txt'), 'file')
+    } catch {
+      symlinkMade = false
+    }
+    if (symlinkMade) await scenario('a file symbolic link (to a file inside) moved out', () => renameSync(join(project, 'symlink-out.txt'), join(outside, 'symlink-out.txt')), 'moved')
+    else results.push('a file symbolic link moved out: not tried (no right to make one)')
+    // Everything Windows kept between two reads is read at one check(): a move out after many deletes is told at once.
+    for (let at = 0; at < 400; at += 1) file(join('stays', `churn-${String(at)}.txt`))
+    file('after-churn.txt')
+    watch.check()
+    moved.length = 0
+    for (let at = 0; at < 400; at += 1) rmSync(join(project, 'stays', `churn-${String(at)}.txt`))
+    renameSync(join(project, 'after-churn.txt'), join(outside, 'after-churn.txt'))
+    watch.check()
+    results.push(`a move out after 400 deletes, at one check: ${moved.includes('after-churn.txt') ? 'told' : unknown.length > 0 ? `cannot tell (${unknown[0] ?? ''})` : 'NOT told'}`)
+    expect(moved.includes('after-churn.txt') || unknown.length > 0).toBe(true)
     expect(failures).toEqual([])
     // What a watched folder's handle keeps the person from: renaming the folders above it (the folder itself can be).
     let renamedAbove = 'renamed'
@@ -2296,6 +2341,72 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     // Nothing held: the folder above can be renamed and removed now.
     renameSync(parent, `${parent}-after`)
     rmSync(`${parent}-after`, { recursive: true })
+  }, 120_000)
+
+  it('tells an object moved in from elsewhere with permissions of its own (not those the folder gives), at any path length; one made in the folder is not looked at', async () => {
+    const koffi = KOFFI as string
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-moves-in-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    // A project at a path longer than MAX_PATH.
+    const project = join(base, ...Array.from({ length: 6 }, (_, at) => `folder-with-a-long-name-${String(at)}-${'x'.repeat(30)}`))
+    const outside = join(base, 'outside')
+    mkdirSync(join(project, '.git', 'hooks'), { recursive: true })
+    mkdirSync(outside)
+    expect(project.length).toBeGreaterThan(260)
+    const arrived: string[] = []
+    const moved: string[] = []
+    const watch = watchMoves(koffi, project, { moved: (path) => void moved.push(path), arrived: (path) => void arrived.push(path), unknown: () => undefined, failed: () => undefined, expected: () => ({ projectSid: 'S-1-4-111-222-3', groupSid: 'S-1-5-21-999999999-888888888-777777777-5555' }), protectedName: (path) => path.toLowerCase().split('\\').includes('.git') }, { pollMs: 50 })
+    const old = join(outside, 'hook.ps1')
+    writeFileSync(old, 'x')
+    // Made long ago (a file the person had elsewhere).
+    const set = spawnSync('powershell.exe', ['-NoProfile', '-Command', `(Get-Item -LiteralPath '${old.replace(/'/g, "''")}').CreationTime = '2020-01-01'`], { encoding: 'utf8' })
+    expect(set.status).toBe(0)
+    writeFileSync(join(project, 'made-here.txt'), 'x')
+    renameSync(old, join(project, '.git', 'hooks', 'pre-commit'))
+    for (let wait = 0; wait < 25; wait += 1) {
+      watch.check()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    renameSync(join(project, 'made-here.txt'), join(outside, 'made-here.txt'))
+    for (let wait = 0; wait < 25 && moved.length === 0; wait += 1) {
+      watch.check()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    console.log(`move watch: arrivals at a ${String(project.length)}-character path: ${JSON.stringify(arrived)}; moved out there: ${JSON.stringify(moved)}`)
+    expect(arrived).toEqual(['.git\\hooks\\pre-commit'])
+    expect(moved).toEqual(['made-here.txt'])
+    watch.close()
+  }, 120_000)
+
+  it.skipIf(process.env['FIELDBOOK_TEST_DEV_DRIVE'] === undefined)('on a ReFS Dev Drive: what Windows reports (file IDs in the notes against the files\' 128-bit IDs, lookups by the 64-bit ID), said in the log', async () => {
+    const koffi = KOFFI as string
+    const drive = process.env['FIELDBOOK_TEST_DEV_DRIVE'] as string
+    const base = mkdtempSync(join(drive, 'fb-refs-'))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    const outside = join(base, 'outside')
+    mkdirSync(project)
+    mkdirSync(outside)
+    let refused = ''
+    try {
+      watchMoves(koffi, project, { moved: () => undefined, unknown: () => undefined, failed: () => undefined }).close()
+    } catch (error) {
+      refused = error instanceof Error ? error.message : String(error)
+    }
+    const notes: string[] = []
+    const moved: string[] = []
+    const watch = watchMoves(koffi, project, { moved: (path) => void moved.push(path), unknown: (why) => void moved.push(`unknown: ${why}`), failed: () => undefined }, { pollMs: 50, anyFileSystem: true, raw: (changes) => notes.push(...changes.map((change) => `${String(change.action)}:${change.name}:${change.fileId.toString(16)}`)) })
+    for (const name of ['moved.txt', 'deleted.txt']) writeFileSync(join(project, name), 'x')
+    const ids = ['moved.txt', 'deleted.txt'].map((name) => `${name} ${JSON.stringify(fileIdInfo(koffi, join(project, name)))}`)
+    renameSync(join(project, 'moved.txt'), join(outside, 'moved.txt'))
+    rmSync(join(project, 'deleted.txt'))
+    for (let wait = 0; wait < 25; wait += 1) {
+      watch.check()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    watch.close()
+    console.log(`ReFS Dev Drive: watchMoves without anyFileSystem: ${refused || 'opened'}; files: ${ids.join('; ')}; notes (action:name:64-bit id): ${notes.join(', ')}; classified with the 64-bit IDs: ${JSON.stringify(moved)}`)
+    expect(refused).toMatch(/not NTFS/)
   }, 120_000)
 
   it('stays cheap while a turn removes many files (an install): what it looked for, how long it took, said in the log; past its budget it says it cannot tell', async () => {

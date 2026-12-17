@@ -79,7 +79,7 @@ export function windowsAccessMessage(kind: Kind, { folder, detail }: { folder: s
     case 'incomplete':
       return `In ${folder}, Fieldbook could not protect or look through everything: ${detail}. Commands are kept from changing each .git and ${topNames()} that Fieldbook could reach; anything it names here may not be.`
     case 'unwatched':
-      return `Fieldbook cannot watch ${folder} for files and folders moved out of it (${detail}), so it renews that folder's permissions before the agent's commands run there after each pause, which takes a few seconds in a big folder.`
+      return `Fieldbook cannot watch ${folder} for files and folders moved out of it (${detail}), so it renews that folder's permissions before the agent's commands run there at every turn after a pause: that walks the whole folder, about 0.4 ms a file (some 40 seconds for 100,000 files on a small Windows Server), and the turn waits for it.`
     case 'left':
       return `Uninstall could not take back all of Fieldbook's permissions on your folders: ${detail}. They only let Fieldbook's sandbox accounts (gone after uninstall) in, and a Low label; Fieldbook's record of them is kept in its state folder, and fieldbook uninstall tries again.`
   }

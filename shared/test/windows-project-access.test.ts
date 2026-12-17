@@ -9,9 +9,9 @@ import type { RunningCommand, WindowsProjectAccessOptions } from '../src/windows
 import { WindowsCommandNotes } from '../src/windows/older-commands.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import type { MoveEvents } from '../src/windows/acl-native.ts'
-import { classifyChanges, FILE_ACTION, insideFolder } from '../src/windows/move-watch.ts'
-import type { Existence, NameChange } from '../src/windows/move-watch.ts'
-import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MOVE_SETTLE_MS, WATCH_IDLE_MS, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
+import { ARRIVAL_AGE_MS, classifyChanges, FILE_ACTION, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE } from '../src/windows/move-watch.ts'
+import type { Arrival, Existence, NameChange } from '../src/windows/move-watch.ts'
+import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MOVE_SETTLE_MS, WATCH_IDLE_MS, MOVE_SETTLE_MOST_MS, BACKSTOP_MS, BACKSTOP_IDLE_MS, HELD_BACKOFF_MOST_MS, heldBackoffMs, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
 import { LockTimeoutError } from '../src/agent/lock.ts'
 import { readAccess, runFileText } from '../windows/fieldbook-sandbox.mjs'
@@ -52,7 +52,7 @@ function memoryBackend(initial: Record<string, string>, { failOn }: { failOn?: s
  * watched folder (or could not be told) is told to its watch; `fail` makes one stop working; `refuse` makes the next
  * opens throw.
  */
-function fakeWatches(): { readonly open: NonNullable<WindowsProjectAccessOptions['watchMoves']>; readonly move: (folder: string, path: string) => void; readonly unknown: (folder: string) => void; readonly fail: (folder: string) => void; readonly isOpen: (folder: string) => boolean; refuse: boolean; readonly opened: string[] } {
+function fakeWatches(): { readonly open: NonNullable<WindowsProjectAccessOptions['watchMoves']>; readonly move: (folder: string, path: string) => void; readonly arrive: (folder: string, path: string) => void; readonly events: (folder: string) => MoveEvents | undefined; readonly unknown: (folder: string) => void; readonly fail: (folder: string) => void; readonly isOpen: (folder: string) => boolean; refuse: boolean; readonly opened: string[] } {
   const live = new Map<string, MoveEvents>()
   const watches = {
     refuse: false,
@@ -64,7 +64,16 @@ function fakeWatches(): { readonly open: NonNullable<WindowsProjectAccessOptions
       watches.opened.push(real)
       return { check: () => undefined, close: () => void live.delete(real), cost: { lookups: 0, busyMs: 0, notes: 0 } }
     },
-    move: (folder: string, path: string) => live.get(folder)?.moved(path),
+    // As the real watch: nothing is looked at (so nothing told) while the keeper says it does not want it.
+    move: (folder: string, path: string) => {
+      const events = live.get(folder)
+      if (events !== undefined && events.wanted?.() !== false) events.moved(path)
+    },
+    arrive: (folder: string, path: string) => {
+      const events = live.get(folder)
+      if (events !== undefined && events.wanted?.() !== false) events.arrived?.(path)
+    },
+    events: (folder: string) => live.get(folder),
     unknown: (folder: string) => live.get(folder)?.unknown("more changed in it at once than Windows' notes could hold"),
     fail: (folder: string) => {
       const events = live.get(folder)
@@ -1043,49 +1052,87 @@ describe('generations of a folder (F-R3-SEC3-1)', () => {
   })
 })
 
-describe('what leaves a folder: moved out, or deleted (move-watch.ts)', () => {
+describe('what leaves a folder and what comes into it: moved out, deleted, moved in (move-watch.ts)', () => {
   const ROOT = 'C:\\Users\\you\\proj'
-  const change = (action: number, fileId: number, name: string): NameChange => ({ action, fileId: BigInt(fileId), name })
-  const classify = (changes: readonly NameChange[], found: Record<number, Existence>, budget = { left: 100 }) => classifyChanges(changes, { exists: (id) => found[Number(id)] ?? { state: 'gone' }, inside: (path) => insideFolder(ROOT, path), budget })
+  const NOW = 1_800_000_000_000
+  const filetime = (ms: number): bigint => (BigInt(ms) + 11_644_473_600_000n) * 10_000n
+  const change = (action: number, fileId: number, name: string, createdMs?: number): NameChange => ({ action, fileId: BigInt(fileId), name, ...(createdMs === undefined ? {} : { created: filetime(createdMs) }) })
+  const classify = (changes: readonly NameChange[], found: Record<number, Existence>, { budget = { left: 100 }, arrival }: { budget?: { left: number }; arrival?: (fileId: bigint, name: string) => Arrival } = {}) => classifyChanges(changes, { exists: (id) => found[Number(id)] ?? { state: 'gone' }, inside: (path) => insideFolder(ROOT, path), budget, arrival, nowMs: NOW })
 
   it('a deleted file or folder (its ID found nowhere) is nothing; one still on the volume outside the folder is moved out', () => {
     expect(classify([change(FILE_ACTION.removed, 1, 'gone.txt'), change(FILE_ACTION.removed, 2, 'dir\\gone')], {}).moved).toEqual([])
     expect(classify([change(FILE_ACTION.removed, 3, 'secret.txt')], { 3: { state: 'names', names: ['C:\\Users\\you\\outside\\secret.txt'] } }).moved).toEqual(['secret.txt'])
-    // A folder moved out (one note, for it alone).
     expect(classify([change(FILE_ACTION.renamedOld, 4, 'src')], { 4: { state: 'names', names: ['C:\\Users\\you\\elsewhere\\src'] } }).moved).toEqual(['src'])
   })
 
-  it("a rename or a move inside the folder is nothing: in one batch (not looked for), or found later with its every name inside", () => {
-    const lookups: bigint[] = []
-    const outcome = classifyChanges([change(FILE_ACTION.renamedOld, 5, 'a.txt'), change(FILE_ACTION.renamedNew, 5, 'b.txt'), change(FILE_ACTION.removed, 6, 'x\\c.txt'), change(FILE_ACTION.added, 6, 'y\\c.txt')], { exists: (id) => (lookups.push(id), { state: 'gone' }), inside: (path) => insideFolder(ROOT, path), budget: { left: 100 } })
-    expect(outcome).toEqual({ moved: [], lookups: 0 })
-    expect(lookups).toEqual([])
-    expect(classify([change(FILE_ACTION.renamedOld, 7, 'old-name')], { 7: { state: 'names', names: [`${ROOT}\\new-name`] } }).moved).toEqual([])
-    // Moved in and out again in one batch: out.
+  it('a rename or a move inside the folder is nothing: every object that left is looked for, and found with its every name inside', () => {
+    const outcome = classify([change(FILE_ACTION.renamedOld, 5, 'a.txt'), change(FILE_ACTION.renamedNew, 5, 'b.txt'), change(FILE_ACTION.removed, 6, 'x\\c.txt'), change(FILE_ACTION.added, 6, 'y\\c.txt')], { 5: { state: 'names', names: [`${ROOT}\\b.txt`] }, 6: { state: 'names', names: [`${ROOT}\\y\\c.txt`] } })
+    expect(outcome).toEqual({ moved: [], arrived: [], lookups: 2 })
     expect(classify([change(FILE_ACTION.added, 8, 'came.txt'), change(FILE_ACTION.removed, 8, 'came.txt')], { 8: { state: 'names', names: ['D:\\other\\came.txt'] } }).moved).toEqual(['came.txt'])
   })
 
-  it("an editor's save (write a temporary file, rename it over the file) is nothing: the old file is deleted, the new one is in the folder", () => {
-    const save = [change(FILE_ACTION.added, 10, 'main.ts.tmp'), change(FILE_ACTION.removed, 9, 'main.ts'), change(FILE_ACTION.renamedOld, 10, 'main.ts.tmp'), change(FILE_ACTION.renamedNew, 10, 'main.ts')]
-    expect(classify(save, { 10: { state: 'names', names: [`${ROOT}\\main.ts`] } }).moved).toEqual([])
+  it("a name added for the object in the same batch never cancels it leaving (a command's hard link or rename as the person moves it out)", () => {
+    // The person moves secret.txt out; a command renames its hard link .hl to it in the folder at the same moment.
+    const batch = [change(FILE_ACTION.removed, 20, 'secret.txt'), change(FILE_ACTION.renamedOld, 20, '.hl'), change(FILE_ACTION.renamedNew, 20, '.hl2')]
+    expect(classify(batch, { 20: { state: 'names', names: [`${ROOT}\\.hl2`, 'C:\\Users\\you\\outside\\secret.txt'] } }).moved).toEqual(['.hl'])
+    expect(classify([change(FILE_ACTION.removed, 21, 'secret.txt'), change(FILE_ACTION.added, 21, 'sub\\.git\\x')], { 21: { state: 'names', names: [`${ROOT}\\sub\\.git\\x`, 'C:\\Users\\you\\outside\\secret.txt'] } }).moved).toEqual(['secret.txt'])
   })
 
-  it("a hard link's name removed: nothing while every name it has left is in the folder; moved out where one is outside, or its names cannot be read", () => {
+  it("an editor's save (write a temporary file, rename it over the file) is nothing: the old file is deleted, the new one is in the folder", () => {
+    const save = [change(FILE_ACTION.added, 10, 'main.ts.tmp', NOW), change(FILE_ACTION.removed, 9, 'main.ts'), change(FILE_ACTION.renamedOld, 10, 'main.ts.tmp'), change(FILE_ACTION.renamedNew, 10, 'main.ts', NOW)]
+    expect(classify(save, { 10: { state: 'names', names: [`${ROOT}\\main.ts`] } }, { arrival: () => 'own' })).toEqual({ moved: [], arrived: [], lookups: 2 })
+  })
+
+  it("a hard link's name removed: nothing while every name it has left is in the folder; moved out where one is outside, or its names cannot all be read", () => {
     expect(classify([change(FILE_ACTION.removed, 11, 'link-a')], { 11: { state: 'names', names: [`${ROOT}\\link-b`] } }).moved).toEqual([])
     expect(classify([change(FILE_ACTION.removed, 12, 'link-a')], { 12: { state: 'names', names: [`${ROOT}\\link-b`, 'C:\\Users\\you\\store\\x'] } }).moved).toEqual(['link-a'])
     expect(classify([change(FILE_ACTION.removed, 13, 'link-a')], { 13: { state: 'names', names: [] } }).moved).toEqual(['link-a'])
+    expect(classify([change(FILE_ACTION.removed, 13, 'link-a')], { 13: { state: 'unknown', why: '2 of its 3 names read' } }).moved).toEqual(['link-a'])
   })
 
   it('what cannot be told (refused, deleted but still held open) counts as moved out; more than the budget at once is unknown, none looked for', () => {
     expect(classify([change(FILE_ACTION.removed, 14, 'held.txt')], { 14: { state: 'unknown', why: 'Windows error 5' } }).moved).toEqual(['held.txt'])
+    // A lookup that throws (a Windows call failing in a way not foreseen) is that too, never an error out of the batch.
+    const throwing = classifyChanges([change(FILE_ACTION.removed, 15, 'odd.txt'), change(FILE_ACTION.added, 16, 'odd-in.txt', NOW - ARRIVAL_AGE_MS - 1)], { exists: () => { throw new Error('koffi: bad handle') }, inside: () => true, budget: { left: 100 }, arrival: () => { throw new Error('koffi: bad handle') }, nowMs: NOW })
+    expect(throwing).toEqual({ moved: ['odd.txt'], arrived: ['odd-in.txt'], lookups: 2 })
     const budget = { left: 2 }
     const lookups: bigint[] = []
     const many = classifyChanges([1, 2, 3].map((id) => change(FILE_ACTION.removed, 100 + id, `f${String(id)}`)), { exists: (id) => (lookups.push(id), { state: 'gone' }), inside: () => true, budget })
-    expect(many.unknown).toMatch(/3 names left the folder at once/)
+    expect(many.unknown).toMatch(/3 names left or came into the folder at once/)
     expect(lookups).toEqual([])
     expect(budget.left).toBe(0)
+    expect(LOOKUPS_PER_MINUTE).toBeGreaterThanOrEqual(100_000)
     expect(insideFolder('C:\\a\\b', '\\\\?\\C:\\A\\B\\c')).toBe(true)
     expect(insideFolder('C:\\a\\b', 'C:\\a\\bc')).toBe(false)
+  })
+
+  it('an object made elsewhere (older than ARRIVAL_AGE_MS) that comes in is looked at: with permissions of its own it is an arrival; one made just now, or one that also left a name in the batch, is not looked at', () => {
+    const asked: string[] = []
+    const arrival = (_id: bigint, name: string): Arrival => (asked.push(name), name.startsWith('own') ? 'own' : 'inherits')
+    const old = NOW - ARRIVAL_AGE_MS - 1000
+    const outcome = classify([change(FILE_ACTION.added, 30, 'own-hook', old), change(FILE_ACTION.renamedNew, 31, 'fine.txt', old), change(FILE_ACTION.added, 32, 'own-new.txt', NOW - 10), change(FILE_ACTION.removed, 33, 'a\\moved'), change(FILE_ACTION.added, 33, 'b\\moved', old)], { 33: { state: 'names', names: [`${ROOT}\\b\\moved`] } }, { arrival })
+    expect(outcome.arrived).toEqual(['own-hook'])
+    expect(asked).toEqual(['own-hook', 'fine.txt'])
+    expect(classify([change(FILE_ACTION.added, 34, 'x', old)], {}, { arrival: () => 'unknown' }).arrived).toEqual(['x'])
+  })
+
+  it("an object that comes to a name under a protected path is looked at however new, and even when it was in the folder (a project's file moved into .git\\hooks has the project's write and no deny)", () => {
+    const asked: string[] = []
+    const protectedName = (name: string): boolean => name.toLowerCase().split('\\').includes('.git')
+    const outcome = classifyChanges([change(FILE_ACTION.renamedOld, 40, 'scripts\\hook.ps1'), change(FILE_ACTION.renamedNew, 40, '.git\\hooks\\pre-commit', NOW - 1000), change(FILE_ACTION.added, 41, '.git\\index.lock', NOW)], { exists: () => ({ state: 'names', names: [`${ROOT}\\.git\\hooks\\pre-commit`] }), inside: (path) => insideFolder(ROOT, path), budget: { left: 100 }, arrival: (_id, name) => (asked.push(name), name.endsWith('pre-commit') ? 'own' : 'inherits'), protectedName, nowMs: NOW })
+    expect(outcome.moved).toEqual([])
+    expect(outcome.arrived).toEqual(['.git\\hooks\\pre-commit'])
+    expect(asked).toEqual(['.git\\hooks\\pre-commit', '.git\\index.lock'])
+  })
+
+  it("tells a DACL as the folder gives it: the project's SID inherited, and under a protected path the group's deny inherited", () => {
+    const project = 'S-1-4-1-2-3'
+    const group = 'S-1-5-21-1-2-3-1010'
+    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})(A;ID;FA;;;SY)`, { projectSid: project, groupSid: group, protectedHere: false })).toBe(true)
+    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;S-1-4-9-9-9)(A;ID;FA;;;SY)`, { projectSid: project, groupSid: group, protectedHere: false })).toBe(false)
+    expect(inheritsHere(`D:AI(A;;0x1301bf;;;${project})`, { projectSid: project, groupSid: group, protectedHere: false })).toBe(false)
+    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})`, { projectSid: project, groupSid: group, protectedHere: true })).toBe(false)
+    expect(inheritsHere(`D:AI(D;ID;DCLCRPDTCRSD;;;${group})(A;ID;0x1301bf;;;${project})`, { projectSid: project, groupSid: group, protectedHere: true })).toBe(true)
   })
 })
 
@@ -1254,22 +1301,109 @@ describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)
     access.close()
   })
 
-  it('passes over a move out of a .git it protects (what leaves it keeps the deny), not out of one it does not', async () => {
+  it("a move out of a .git counts like any other (the note's name is not trusted for an exemption: a command can name the object there in the same batch)", async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
-    const clock = 1_000_000
-    const { access, watches } = keeper(backend, { now: () => clock, runningCommands: async () => [] })
+    const { access, watches } = keeper(backend, { runningCommands: async () => [] })
     await access.open()
     await access.started(PROJECT, 's1')
     const one = generation(access)
     await access.stopped(PROJECT, 's1')
     watches.move(PROJECT, '.git\\objects\\pack')
     await access.started(PROJECT, 's2')
-    expect(generation(access)).toBe(one)
-    await access.stopped(PROJECT, 's2')
-    watches.move(PROJECT, 'vendor\\.git\\HEAD')
-    await access.started(PROJECT, 's3')
     expect(generation(access)).not.toBe(one)
     access.close()
+  })
+
+  it('something moved in with permissions of its own (an arrival) renews the folder like a move out', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access, watches, logs } = keeper(backend, { runningCommands: async () => [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    // What the watch asks to tell an arrival by: the folder's project SID and group, and the protected names.
+    const events = watches.events(PROJECT)
+    expect(events?.expected?.()).toEqual({ projectSid: projectWriteSid(PROJECT, one), groupSid: GROUP })
+    expect(['.git\\hooks\\pre-commit', '.husky\\x', 'sub\\.GIT\\config', 'App.code-workspace'].map((name) => events?.protectedName?.(name))).toEqual([true, true, true, true])
+    expect(['src\\a.ts', 'sub\\.husky\\x'].map((name) => events?.protectedName?.(name))).toEqual([false, false])
+    await access.stopped(PROJECT, 's1')
+    watches.arrive(PROJECT, '.git\\hooks\\pre-commit')
+    expect(logs.some((line) => line.includes('.git\\hooks\\pre-commit came into it with permissions of its own'))).toBe(true)
+    await access.started(PROJECT, 's2')
+    expect(generation(access)).not.toBe(one)
+    access.close()
+  })
+
+  it("a renewal at a session's start that fails is tried again once the folder is idle (not only at the next session)", async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let refuse = false
+    const flaky: AclBackend = { ...backend, write: async (path, change) => (refuse && path === PROJECT ? Promise.reject(new Error('Access is denied')) : backend.write(path, change)) }
+    let clock = 1_000_000
+    const { access, watches } = keeper(flaky, { now: () => clock, runningCommands: async () => [], retryMs: 60_000_000 })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    await access.stopped(PROJECT, 's1')
+    // Due at the next session for no move told (its watch failed: blind), and that renewal fails.
+    watches.fail(PROJECT)
+    refuse = true
+    await access.started(PROJECT, 's2')
+    refuse = false
+    await access.stopped(PROJECT, 's2')
+    clock += MOVE_SETTLE_MOST_MS
+    await access.rotateIdle()
+    expect(generation(access)).not.toBe(one)
+    expect(access.record.projects[0]?.pendingProjectSid).toBeUndefined()
+    access.close()
+  })
+
+  it('a backstop renewal comes once the generation is four hours old and the folder has been idle a minute; never during a session', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let clock = 1_000_000
+    const { access } = keeper(backend, { now: () => clock, runningCommands: async () => [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    clock += BACKSTOP_MS
+    await access.rotateIdle()
+    expect(generation(access)).toBe(one)
+    await access.stopped(PROJECT, 's1')
+    clock += BACKSTOP_IDLE_MS - 1
+    await access.rotateIdle()
+    expect(generation(access)).toBe(one)
+    clock += 1
+    await access.rotateIdle()
+    const two = generation(access)
+    expect(two).not.toBe(one)
+    clock += BACKSTOP_MS - 1
+    await access.rotateIdle()
+    expect(generation(access)).toBe(two)
+    access.close()
+  })
+
+  it("a failed watch's later close is not said (its idle timer goes with it), and a folder that cannot be watched is said once, not at every session", async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [OTHER]: BEFORE, [`${OTHER}\\.git`]: BEFORE })
+    const watches = fakeWatches()
+    const { access, logs } = keeper(backend, { runningCommands: async () => [], watchIdleMs: 100, watches })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.stopped(PROJECT, 's1')
+    watches.fail(PROJECT)
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    expect(logs.some((line) => line.includes(`${PROJECT}: idle for`))).toBe(false)
+    watches.refuse = true
+    for (const session of ['s2', 's3', 's4']) {
+      await access.started(OTHER, session)
+      await access.stopped(OTHER, session)
+    }
+    expect(logs.filter((line) => line.includes(`${OTHER}: could not be watched`))).toHaveLength(1)
+    access.close()
+  })
+
+  it('a look at held generations backs off to ten minutes at most, whatever the move timers are', () => {
+    expect(heldBackoffMs(30_000, 0)).toBe(30_000)
+    expect(heldBackoffMs(30_000, 3)).toBe(240_000)
+    expect(heldBackoffMs(30_000, 10)).toBe(HELD_BACKOFF_MOST_MS)
+    expect(HELD_BACKOFF_MOST_MS).toBe(10 * 60_000)
   })
 
   it('watches a folder from its first session on, through its sessions, one watch; closed once idle an hour (the next session renews first, watched again), at Forget and when the supervisor stops', async () => {

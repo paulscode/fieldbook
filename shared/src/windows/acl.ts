@@ -627,7 +627,9 @@ export async function settleObjects(backend: AclBackend, real: string, objects: 
           const target = await open(path)
           try {
             looked += 1
-            const both = target.readWithOwner === undefined ? undefined : await target.readWithOwner()
+            // One read of both where it goes; where it cannot (an owner that cannot be read), the two reads as before:
+            // a thing with no DACL is then passed over without its owner read.
+            const both = target.readWithOwner === undefined ? undefined : await target.readWithOwner().catch(() => undefined)
             const text = both?.security ?? (await target.read())
             const dacl = parseSddl(text).dacl
             if (dacl === null) continue

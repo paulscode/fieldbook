@@ -11,8 +11,8 @@
 import { createRequire } from 'node:module'
 import { win32 } from 'node:path'
 import type { AclBackend, AclTarget } from './acl.ts'
-import { classifyChanges, insideFolder, LOOKUPS_PER_MINUTE } from './move-watch.ts'
-import type { Existence, NameChange } from './move-watch.ts'
+import { classifyChanges, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE } from './move-watch.ts'
+import type { Arrival, Existence, NameChange } from './move-watch.ts'
 
 const SE_FILE_OBJECT = 1
 const OWNER_SECURITY_INFORMATION = 0x1
@@ -1036,19 +1036,25 @@ export function readOwnerAndDacl(koffiFolder: string, path: string): string {
 export interface MoveEvents {
   /** An object whose name left the folder (relative to it) is still on the volume under a name outside it. */
   moved(path: string): void
+  /** An object made elsewhere came into the folder (relative to it) with permissions other than the folder gives. */
+  arrived?(path: string): void
   /** Names left the folder and what became of them cannot be told (Windows' notes overflowed, too many at once). */
   unknown(why: string): void
   /** The watch stopped working (the folder gone, a drive unplugged): nothing more is told; it is closed. */
   failed(why: string): void
-  /** Whether anything is to be looked for now: false while a renewal is due anyway (the notes are only read). */
+  /** Whether anything is to be looked at now: false while a renewal is due and none runs (the notes are only read). */
   wanted?(): boolean
+  /** The folder's project SID and the group's now, to tell an arrival's permissions by; none: arrivals not looked at. */
+  expected?(): { readonly projectSid: string; readonly groupSid: string } | undefined
+  /** Whether a name in the folder (relative to it) is, or is in, a path Fieldbook protects (a `.git`, `.husky`). */
+  protectedName?(path: string): boolean
 }
 
-/** A folder's watch: `check` reads what Windows has told so far, at once; `close` ends it. */
+/** A folder's watch: `check` reads all that Windows has told so far, at once; `close` ends it. */
 export interface MoveWatch {
   check(): void
   close(): void
-  /** What it has cost so far: objects looked for by ID, and the time spent reading and looking (ms). */
+  /** What it has cost so far: objects looked at by ID, notes read, and the time spent reading and looking (ms). */
   readonly cost: { readonly lookups: number; readonly busyMs: number; readonly notes: number }
 }
 
@@ -1056,6 +1062,7 @@ const FILE_LIST_DIRECTORY = 0x1
 const OPEN_EXISTING = 3
 const FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 const FILE_FLAG_OVERLAPPED = 0x40000000
+const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 const FILE_NOTIFY_CHANGE_FILE_NAME = 0x1
 const FILE_NOTIFY_CHANGE_DIR_NAME = 0x2
 const ReadDirectoryNotifyExtendedInformation = 2
@@ -1064,62 +1071,139 @@ const ERROR_PATH_NOT_FOUND = 3
 const ERROR_INVALID_PARAMETER = 87
 const ERROR_IO_INCOMPLETE = 996
 const ERROR_NOTIFY_ENUM_DIR = 1022
-/** Room for Windows' notes between two looks (its most for a watch over the network is 64 KB). */
+const FileHardLinkInformation = 46
+const FileFsDeviceInformation = 4
+const FILE_REMOTE_DEVICE = 0x10
+const FILE_ATTRIBUTE_DIRECTORY = 0x10
+/** Room for Windows' notes between two reads (its most for a watch over the network is 64 KB). */
 const WATCH_BUFFER = 64 * 1024
 /** OVERLAPPED's size on 64-bit Windows, at the start of the watch's one buffer. */
 const OVERLAPPED_SIZE = 32
 /** How often a watch reads what Windows has told it, by itself (check() reads at once). */
 const WATCH_POLL_MS = 500
-/** FILE_NOTIFY_EXTENDED_INFORMATION: where its file ID, its name's length and its name are. */
+/** The most reads one check() takes (each up to WATCH_BUFFER): what Windows kept between two is all read. */
+const READS_PER_CHECK = 256
+/** The most a file's list of names is read into (FileHardLinkInformation); a longer one is not read whole. */
+const LINKS_MOST = 1024 * 1024
+/** FILE_NOTIFY_EXTENDED_INFORMATION: where its creation time, its file ID, its name's length and its name are. */
+const EXTENDED_CREATED = 8
 const EXTENDED_FILE_ID = 64
 const EXTENDED_NAME_LENGTH = 80
 const EXTENDED_NAME = 84
 
+/** A path as Windows takes it whatever its length (`\\?\`). */
+function longPath(path: string): string {
+  return win32.toNamespacedPath(win32.resolve(path))
+}
+
 /**
- * Watch a folder and everything in it for objects moved out of it (move-watch.ts says how): ReadDirectoryChangesExW,
- * recursive, extended (each note with the object's file ID), for file and folder names only (a change of a file's
- * content or permissions, Fieldbook's own renewal among them, tells nothing); each object whose name left is looked
- * for by its ID (OpenFileById, relative to the folder's own handle) and, where found, its names (FindFirstFileNameW).
- * Through koffi from Fieldbook's copy of dsh, without a thread of its own: the read is overlapped, its OVERLAPPED and
- * its buffer in one buffer of Node's own (outside the JavaScript heap: never moved), read every WATCH_POLL_MS and at
- * check(). The folder is opened for listing alone, sharing everything: it can be renamed, but Windows keeps the
- * folders above it from being renamed or moved while it is watched. NTFS only (its file IDs name one object for good).
- * @throws when the folder cannot be opened or watched, or is not on NTFS.
+ * Watch a folder and everything in it for objects moved out of it, and for objects moved into it with permissions of
+ * their own (move-watch.ts says how): ReadDirectoryChangesExW, recursive, extended (each note with the object's file
+ * ID and creation time), for file and folder names only (a change of a file's content or permissions, Fieldbook's own
+ * renewal among them, tells nothing). Each object is looked at by its ID (OpenFileById relative to the folder's own
+ * handle, not following a link), and where found its names are read from it (FileHardLinkInformation: each name's
+ * folder, opened by ID too, and its name in it), or its permissions (an arrival). Through koffi from Fieldbook's copy of
+ * dsh, without a thread of its own: the read is overlapped, its OVERLAPPED and its buffer in one buffer of Node's own
+ * (outside the JavaScript heap: never moved), read every WATCH_POLL_MS and at check(), until Windows has nothing more.
+ * The folder is opened for listing alone, sharing everything: it can be renamed, but Windows keeps the folders above
+ * it from being renamed or moved while it is watched. NTFS on this computer only (its file IDs name one object for
+ * good; a share reports NTFS too, and is refused).
+ * @throws when the folder cannot be opened or watched, or is not on NTFS on this computer.
  */
-export function watchMoves(koffiFolder: string, folder: string, events: MoveEvents, { pollMs = WATCH_POLL_MS }: { pollMs?: number } = {}): MoveWatch {
+export function watchMoves(koffiFolder: string, folder: string, events: MoveEvents, { pollMs = WATCH_POLL_MS, anyFileSystem = false, raw }: { pollMs?: number; anyFileSystem?: boolean; raw?: (changes: readonly NameChange[]) => void } = {}): MoveWatch {
   requireHandleLayout()
   const native = bindings(koffiFolder)
   const ops = windowsSecurityOps(native, koffiFolder)
-  const opened = BigInt(native.CreateFileW(win32.resolve(folder), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, OPEN_EXISTING, (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED) >>> 0, null) as bigint | number)
+  const opened = BigInt(native.CreateFileW(longPath(folder), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, OPEN_EXISTING, (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED) >>> 0, null) as bigint | number)
   if (opened === 0xffffffffffffffffn || opened === 0n) throw new WindowsCallError(`CreateFileW (${folder})`, native.GetLastError() as number)
   const handle = opened
-  const system = fileSystemName(native, handle)
-  const final = ops.finalPath(handle)
-  if (system !== 'NTFS' || typeof final !== 'string') {
+  const refuse = (why: string): never => {
     native.CloseHandle(handle)
-    throw new Error(typeof final !== 'string' ? `${folder}: its path could not be read back` : `${folder} is on ${system || 'a file system Windows does not name'}, not NTFS: Fieldbook cannot tell there whether what leaves it was moved or deleted`)
+    throw new Error(why)
   }
+  const system = fileSystemName(native, handle)
+  const device = Buffer.alloc(8)
+  const remote = (native.NtQueryVolumeInformationFile(handle, Buffer.alloc(16), device, device.length, FileFsDeviceInformation) as number) >>> 0 !== STATUS_SUCCESS || (device.readUInt32LE(4) & FILE_REMOTE_DEVICE) !== 0
+  if (!anyFileSystem && remote) refuse(`${folder} is on a network share: Fieldbook cannot tell there whether what leaves it was moved or deleted`)
+  if (!anyFileSystem && system !== 'NTFS') refuse(`${folder} is on ${system || 'a file system Windows does not name'}, not NTFS: Fieldbook cannot tell there whether what leaves it was moved or deleted`)
+  let final = ops.finalPath(handle)
+  if (typeof final !== 'string') refuse(`${folder}: its path could not be read back`)
   const budget = { left: LOOKUPS_PER_MINUTE }
   const refill = setInterval(() => (budget.left = LOOKUPS_PER_MINUTE), 60_000)
   refill.unref()
   const cost = { lookups: 0, busyMs: 0, notes: 0 }
   const descriptor = Buffer.alloc(24)
   descriptor.writeUInt32LE(24, 0)
-  const exists = (fileId: bigint): Existence => {
+  /** The object of an ID, opened (not through a link), or the Windows error. */
+  const openById = (fileId: bigint, access: number): bigint | number => {
     descriptor.writeBigInt64LE(fileId, 8)
-    const found = BigInt(native.OpenFileById(handle, descriptor, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, FILE_FLAG_BACKUP_SEMANTICS) as bigint | number)
-    if (found === 0xffffffffffffffffn || found === 0n) {
-      const error = native.GetLastError() as number
-      return error === ERROR_FILE_NOT_FOUND || error === ERROR_PATH_NOT_FOUND || error === ERROR_INVALID_PARAMETER ? { state: 'gone' } : { state: 'unknown', why: `Windows error ${String(error)}` }
+    const found = BigInt(native.OpenFileById(handle, descriptor, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) >>> 0) as bigint | number)
+    return found === 0xffffffffffffffffn || found === 0n ? (native.GetLastError() as number) : found
+  }
+  const missing = (error: number): boolean => error === ERROR_FILE_NOT_FOUND || error === ERROR_PATH_NOT_FOUND || error === ERROR_INVALID_PARAMETER
+  /** Every name of an opened object, read from it (no path is followed); throws where they cannot all be read. */
+  const namesOf = (object: bigint): string[] => {
+    if ((ops.tag(object).attributes & FILE_ATTRIBUTE_DIRECTORY) !== 0) {
+      const path = ops.finalPath(object)
+      if (typeof path !== 'string') throw new Error('its path could not be read')
+      return [path]
     }
+    for (let size = 4096; size <= LINKS_MOST; size *= 4) {
+      const out = Buffer.alloc(size)
+      const status = (native.NtQueryInformationFile(object, Buffer.alloc(16), out, size, FileHardLinkInformation) as number) >>> 0
+      if (status === STATUS_BUFFER_OVERFLOW || (status === STATUS_SUCCESS && out.readUInt32LE(0) > size)) continue
+      if (status !== STATUS_SUCCESS) throw new WindowsCallError('NtQueryInformationFile (its names)', ntToDos(native, status))
+      const entries = out.readUInt32LE(4)
+      const names: string[] = []
+      for (let at = 8, index = 0; index < entries; index += 1) {
+        const parentId = out.readBigInt64LE(at + 8)
+        const length = out.readUInt32LE(at + 16)
+        const name = out.toString('utf16le', at + 20, at + 20 + length * 2)
+        const parent = openById(parentId, FILE_READ_ATTRIBUTES)
+        if (typeof parent === 'number') throw new WindowsCallError(`OpenFileById (the folder of ${name})`, parent)
+        try {
+          const path = ops.finalPath(parent)
+          if (typeof path !== 'string') throw new Error(`the folder of ${name} could not be read`)
+          names.push(win32.join(path, name))
+        } finally {
+          native.CloseHandle(parent)
+        }
+        const next = out.readUInt32LE(at)
+        if (next === 0) break
+        at += next
+      }
+      if (names.length !== entries) throw new Error(`${String(names.length)} of its ${String(entries)} names read`)
+      return names
+    }
+    throw new Error('more names than Fieldbook reads')
+  }
+  const exists = (fileId: bigint): Existence => {
     try {
-      const path = ops.finalPath(found)
-      if (typeof path !== 'string') return { state: 'names', names: [] }
-      // A folder has one name (FindFirstFileNameW lists a file's); a file's are all read.
-      if ((ops.tag(found).attributes & 0x10) !== 0) return { state: 'names', names: [path] }
-      return { state: 'names', names: ops.names?.(path) ?? [] }
-    } finally {
-      native.CloseHandle(found)
+      const found = openById(fileId, FILE_READ_ATTRIBUTES)
+      if (typeof found === 'number') return missing(found) ? { state: 'gone' } : { state: 'unknown', why: `Windows error ${String(found)}` }
+      try {
+        return { state: 'names', names: namesOf(found) }
+      } finally {
+        native.CloseHandle(found)
+      }
+    } catch (error) {
+      return { state: 'unknown', why: error instanceof Error ? error.message : String(error) }
+    }
+  }
+  const arrival = events.expected === undefined ? undefined : (fileId: bigint, name: string): Arrival => {
+    const expected = events.expected?.()
+    if (expected === undefined) return 'inherits'
+    try {
+      const found = openById(fileId, READ_CONTROL | FILE_READ_ATTRIBUTES)
+      if (typeof found === 'number') return missing(found) ? 'gone' : 'unknown'
+      try {
+        const security = (ops.readSecurityAndOwner as NonNullable<HandleSecurityOps['readSecurityAndOwner']>)(found).security
+        return inheritsHere(security, { ...expected, protectedHere: events.protectedName?.(name) === true }) ? 'inherits' : 'own'
+      } finally {
+        native.CloseHandle(found)
+      }
+    } catch {
+      return 'unknown'
     }
   }
   // The OVERLAPPED first, the notes after it (DWORD-aligned); kept referenced until the read is cancelled and done.
@@ -1150,19 +1234,19 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     end()
     events.failed(why)
   }
-  const check = (): void => {
-    if (closed || !pending) return
+  /** One read Windows has finished, taken: false where none was finished (or the watch failed). */
+  const take = (): boolean => {
+    if (closed || !pending) return false
     // OVERLAPPED.Internal: STATUS_PENDING while Windows has told nothing.
-    if (memory.readUInt32LE(0) === STATUS_PENDING) return
-    const started = performance.now()
+    if (memory.readUInt32LE(0) === STATUS_PENDING) return false
     const bytes = Buffer.alloc(4)
     const done = (native.GetOverlappedResult(handle, base, bytes, 0) as number) !== 0
     const error = done ? 0 : (native.GetLastError() as number)
-    if (!done && error === ERROR_IO_INCOMPLETE) return
+    if (!done && error === ERROR_IO_INCOMPLETE) return false
     pending = false
     if (!done && error !== ERROR_NOTIFY_ENUM_DIR) {
       fail(`Windows error ${String(error)}`)
-      return
+      return false
     }
     const length = done ? bytes.readUInt32LE(0) : 0
     // What was told is read before the next read is begun (it writes into the same buffer).
@@ -1170,22 +1254,45 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     for (let at = OVERLAPPED_SIZE; length > 0 && at + EXTENDED_NAME <= OVERLAPPED_SIZE + Math.min(length, WATCH_BUFFER); ) {
       const next = memory.readUInt32LE(at)
       const size = memory.readUInt32LE(at + EXTENDED_NAME_LENGTH)
-      changes.push({ action: memory.readUInt32LE(at + 4), fileId: memory.readBigInt64LE(at + EXTENDED_FILE_ID), name: memory.toString('utf16le', at + EXTENDED_NAME, Math.min(at + EXTENDED_NAME + size, memory.length)) })
+      changes.push({ action: memory.readUInt32LE(at + 4), fileId: memory.readBigInt64LE(at + EXTENDED_FILE_ID), created: memory.readBigInt64LE(at + EXTENDED_CREATED), name: memory.toString('utf16le', at + EXTENDED_NAME, Math.min(at + EXTENDED_NAME + size, memory.length)) })
       if (next === 0) break
       at += next
     }
     cost.notes += changes.length
     const again = issue()
     const againError = again ? 0 : (native.GetLastError() as number)
+    raw?.(changes)
     if (length === 0) events.unknown("more changed in it at once than Windows' notes could hold")
     else if (events.wanted?.() !== false) {
-      const outcome = classifyChanges(changes, { exists, inside: (path) => insideFolder(final, path), budget })
-      cost.lookups += outcome.lookups
-      for (const path of outcome.moved) events.moved(path)
-      if (outcome.unknown !== undefined) events.unknown(outcome.unknown)
+      try {
+        // The folder's path as it is now (the person may have renamed it).
+        const now = ops.finalPath(handle)
+        if (typeof now === 'string') final = now
+        const outcome = classifyChanges(changes, { exists, inside: (path) => insideFolder(final as string, path), budget, arrival, ...(events.protectedName === undefined ? {} : { protectedName: events.protectedName }) })
+        cost.lookups += outcome.lookups
+        for (const path of outcome.moved) events.moved(path)
+        for (const path of outcome.arrived) events.arrived?.(path)
+        if (outcome.unknown !== undefined) events.unknown(outcome.unknown)
+      } catch (error) {
+        events.unknown(`what left it could not be looked at (${error instanceof Error ? error.message : String(error)})`)
+      }
+    }
+    if (!again) {
+      fail(`ReadDirectoryChangesExW: Windows error ${String(againError)}`)
+      return false
+    }
+    return true
+  }
+  const check = (): void => {
+    const started = performance.now()
+    try {
+      for (let reads = 0; reads < READS_PER_CHECK && take(); reads += 1) {
+        // On until Windows has nothing more finished.
+      }
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error))
     }
     cost.busyMs += performance.now() - started
-    if (!again) fail(`ReadDirectoryChangesExW: Windows error ${String(againError)}`)
   }
   const timer = setInterval(check, pollMs)
   timer.unref()
@@ -1198,6 +1305,22 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     throw new WindowsCallError(`ReadDirectoryChangesExW (${folder})`, error)
   }
   return { check, close: end, cost }
+}
+
+/** A file's 128-bit ID and its volume's serial (FILE_ID_INFO), as hex: for the tests of what a file system's notes say. */
+export function fileIdInfo(koffiFolder: string, path: string): { readonly volume: string; readonly fileId: string; readonly fileSystem: string } {
+  requireHandleLayout()
+  const native = bindings(koffiFolder)
+  const handle = ntCreate(native, undefined, ntPath(win32.resolve(path)), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN_REPARSE_POINT, OBJ_CASE_INSENSITIVE)
+  if (typeof handle === 'number') throw new WindowsCallError(`NtCreateFile (${path})`, ntToDos(native, handle))
+  try {
+    const out = Buffer.alloc(24)
+    const status = (native.NtQueryInformationFile(handle, Buffer.alloc(16), out, out.length, 59) as number) >>> 0
+    if (status !== STATUS_SUCCESS) throw new WindowsCallError('NtQueryInformationFile (FileIdInformation)', ntToDos(native, status))
+    return { volume: out.readBigUInt64LE(0).toString(16), fileId: `${out.readBigUInt64LE(16).toString(16).padStart(16, '0')}${out.readBigUInt64LE(8).toString(16).padStart(16, '0')}`, fileSystem: fileSystemName(native, handle) }
+  } finally {
+    native.NtClose(handle)
+  }
 }
 
 /**
