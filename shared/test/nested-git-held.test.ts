@@ -40,7 +40,9 @@ beforeEach(async () => {
 afterEach(async () => {
   // A test that took permissions away from folders may have failed before giving them back.
   if (!WINDOWS) await chmodTree(root)
-  await rm(root, { recursive: true, force: true })
+  // Tried again for a while: on Windows a watch closed just before lets go of its folder's handle a moment later
+  // (EBUSY on the folder, CI 49894209627 and 49936356997).
+  await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
 })
 
 /** Every folder under `folder` given back its owner's u+rwx. */
