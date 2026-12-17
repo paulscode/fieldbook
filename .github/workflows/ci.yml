@@ -802,13 +802,17 @@ jobs:
       # log). The watch refuses ReFS (each turn there renews first); this measures what supporting it would take.
       - if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.part != 'renewal' }}
         id: devdrive
+        # A measurement for a decision not taken yet: its failing fails nothing (CI 49950526406: Format-Volume refused
+        # a 1 GB Dev Drive; Windows makes one of 50 GB at least, a dynamic VHDX that grows only as written).
+        continue-on-error: true
         uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
         with:
-          drive-size: 1GB
+          drive-size: 50GB
           drive-format: ReFS
           drive-type: Dynamic
       - if: ${{ !cancelled() && steps.devdrive.outcome == 'success' && matrix.part != 'renewal' }}
         name: What a ReFS Dev Drive reports to the folder watch
+        continue-on-error: true
         shell: bash
         run: |
           FIELDBOOK_TEST_KOFFI=$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi-refs")

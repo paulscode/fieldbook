@@ -20,6 +20,7 @@
 // inherited) makes the folder due as well.
 //
 // Kept apart from Windows' calls so that it can be tested anywhere.
+import { normalSid, parseSddl } from './acl.ts'
 
 /** FILE_ACTION_*, as Windows' notes say them. */
 export const FILE_ACTION = { added: 1, removed: 2, modified: 3, renamedOld: 4, renamedNew: 5 } as const
@@ -131,11 +132,17 @@ export function insideFolder(folder: string, path: string): boolean {
   return it === root || it.startsWith(`${root}\\`)
 }
 
+/** FILE_WRITE_DATA and FILE_APPEND_DATA: what a protected path's deny refuses that the root's own deny (WRITE_DAC, WRITE_OWNER) does not. */
+const WRITE_DATA = 0x2 | 0x4
+
 /**
  * Whether a DACL (SDDL) is as the folder gives what is in it: the project's SID's entry inherited, and, under a
- * protected path, the group's deny inherited. An object moved in keeps its old place's entries instead.
+ * protected path, the group's deny of writes inherited (not only the root's WRITE_DAC and WRITE_OWNER deny, which
+ * everything in the project inherits). An object moved in keeps its old place's entries instead. Rights that cannot
+ * be read count as not as the folder gives.
  */
 export function inheritsHere(dacl: string, { projectSid, groupSid, protectedHere }: { readonly projectSid: string; readonly groupSid: string; readonly protectedHere: boolean }): boolean {
-  const inherited = (type: 'A' | 'D', sid: string): boolean => new RegExp(`\\(${type};[A-Z]*ID[A-Z]*;[^;)]*;[^;)]*;[^;)]*;${sid.replace(/-/g, '\\-')}\\)`, 'i').test(dacl)
-  return inherited('A', projectSid) && (!protectedHere || inherited('D', groupSid))
+  const aces = parseSddl(dacl).dacl?.aces ?? []
+  const inherited = (type: 'A' | 'D', sid: string, mask: number): boolean => aces.some((entry) => entry.type === type && entry.flags.includes('ID') && normalSid(entry.sid) === normalSid(sid) && entry.mask !== undefined && (entry.mask & mask) === mask)
+  return inherited('A', projectSid, WRITE_DATA) && (!protectedHere || inherited('D', groupSid, WRITE_DATA))
 }

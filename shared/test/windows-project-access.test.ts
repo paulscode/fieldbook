@@ -1133,6 +1133,8 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(inheritsHere(`D:AI(A;;0x1301bf;;;${project})`, { projectSid: project, groupSid: group, protectedHere: false })).toBe(false)
     expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})`, { projectSid: project, groupSid: group, protectedHere: true })).toBe(false)
     expect(inheritsHere(`D:AI(D;ID;DCLCRPDTCRSD;;;${group})(A;ID;0x1301bf;;;${project})`, { projectSid: project, groupSid: group, protectedHere: true })).toBe(true)
+    // The root's own deny (WRITE_DAC, WRITE_OWNER), which everything in the project inherits, is not a protected path's.
+    expect(inheritsHere(`D:AI(D;ID;WDWO;;;${group})(A;ID;0x1301bf;;;${project})`, { projectSid: project, groupSid: group, protectedHere: true })).toBe(false)
   })
 })
 
