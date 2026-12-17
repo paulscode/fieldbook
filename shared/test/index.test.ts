@@ -195,6 +195,8 @@ const PUBLIC_API: string[] = [
   'runningCommands',
   'readStopOlderSetting',
   'writeStopOlderSetting',
+  'readUnwatchedSetting',
+  'writeUnwatchedSetting',
   'WINDOWS_SETTINGS_NAME',
   'SESSIONS_SEEN_NAME',
   'checkWindowsSessionFolder',

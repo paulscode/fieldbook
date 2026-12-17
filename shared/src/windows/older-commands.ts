@@ -43,6 +43,34 @@ export async function readStopOlderSetting(stateDir: string): Promise<boolean> {
  * alone changes, others in the file are kept; with none left, the file goes.
  */
 export async function writeStopOlderSetting(stateDir: string, on: boolean): Promise<void> {
+  await writeWindowsSetting(stateDir, 'stopOlderCommandsOnNewSession', on ? true : undefined)
+}
+
+/**
+ * What the agent does in a folder it cannot watch for what is moved out of it (a ReFS Dev Drive, FAT, a network
+ * share: project-access.ts): `renewBeforeCommands` (the default: every turn after an idle spell renews it first, and
+ * waits for it) or `renewAfterTurns` (renewed in the background once each turn ends; what is moved out after that,
+ * between turns, stays writable by the next turn's commands until the next renewal).
+ */
+export type UnwatchedFolders = 'renewBeforeCommands' | 'renewAfterTurns'
+
+/** The setting for folders that cannot be watched, as the VS Code setting fieldbook.windows.unwatchedFolders wrote it. */
+export async function readUnwatchedSetting(stateDir: string): Promise<UnwatchedFolders> {
+  try {
+    const value = JSON.parse(await readFile(join(stateDir, WINDOWS_SETTINGS_NAME), 'utf8')) as Record<string, unknown>
+    return value['v'] === 1 && value['unwatchedFolders'] === 'renewAfterTurns' ? 'renewAfterTurns' : 'renewBeforeCommands'
+  } catch {
+    return 'renewBeforeCommands'
+  }
+}
+
+/** Write the setting for folders that cannot be watched (the default is left out of the file). */
+export async function writeUnwatchedSetting(stateDir: string, mode: UnwatchedFolders): Promise<void> {
+  await writeWindowsSetting(stateDir, 'unwatchedFolders', mode === 'renewAfterTurns' ? mode : undefined)
+}
+
+/** One key of windows-settings.json written (`undefined`: taken out), the others kept; with none left, the file goes. */
+async function writeWindowsSetting(stateDir: string, key: string, wanted: unknown): Promise<void> {
   const file = join(stateDir, WINDOWS_SETTINGS_NAME)
   let value: Record<string, unknown> = {}
   try {
@@ -51,8 +79,8 @@ export async function writeStopOlderSetting(stateDir: string, on: boolean): Prom
   } catch {
     // None yet, or not to be read: written anew.
   }
-  const { v: _v, stopOlderCommandsOnNewSession: _was, ...others } = value
-  const next = on ? { ...others, stopOlderCommandsOnNewSession: true } : others
+  const { v: _v, [key]: _was, ...others } = value
+  const next = wanted === undefined ? others : { ...others, [key]: wanted }
   if (Object.keys(next).length === 0) {
     await rm(file, { force: true })
     return

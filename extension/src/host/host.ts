@@ -4,10 +4,10 @@
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
-import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, noFollowMethod, noFollowMethodFor, presetIdFor, readToken, saveConfig, serverTrustOf, stopAgent, ForgetError, forgetWindowsFolder, accessRecordFile, readAccessRecord, readStopOlderSetting, writeStopOlderSetting } from '@fieldbook/shared'
+import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, noFollowMethod, noFollowMethodFor, presetIdFor, readToken, saveConfig, serverTrustOf, stopAgent, ForgetError, forgetWindowsFolder, accessRecordFile, readAccessRecord, readStopOlderSetting, readUnwatchedSetting, writeStopOlderSetting, writeUnwatchedSetting } from '@fieldbook/shared'
 import { commandLine, notInstalledComment, sayFirst, terminalShell } from './terminal-text.ts'
 import type { TerminalShell } from './terminal-text.ts'
-import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, ForgetOutcome, NestedGitNotice, NoFollowMethod, OlderCommandsNote, StoppedCommandsNotice, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
+import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, ForgetOutcome, NestedGitNotice, NoFollowMethod, OlderCommandsNote, StoppedCommandsNotice, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint, UnwatchedFolders } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { chipKey, hasWebTools, isChat, MODES } from '../shared/model.ts'
 import { noIcons, showControls } from '../shared/text.ts'
@@ -110,6 +110,11 @@ export interface HostSettings {
    * (AgentSettings.setStopOlderCommands).
    */
   readonly stopOlderCommandsOnNewSession?: boolean
+  /**
+   * Windows: what the agent does in a folder it cannot watch for moves out (machine-scoped): renew before commands
+   * run (the default), or after each turn. Written to windows-settings.json too (AgentSettings.setUnwatchedFolders).
+   */
+  readonly unwatchedFolders?: UnwatchedFolders
 }
 
 /** What only VS Code can do, or know. */
@@ -281,6 +286,9 @@ export interface AgentSettings {
    */
   stopOlderCommands?(paths: FieldbookPaths): Promise<boolean>
   setStopOlderCommands?(paths: FieldbookPaths, on: boolean): Promise<void>
+  /** Windows: what the agent does in a folder it cannot watch (windows-settings.json), which fieldbook.windows.unwatchedFolders writes. */
+  unwatchedFolders?(paths: FieldbookPaths): Promise<UnwatchedFolders>
+  setUnwatchedFolders?(paths: FieldbookPaths, mode: UnwatchedFolders): Promise<void>
   /**
    * Stop the agent, unless a session runs (here, or in any window), so that the next connection starts it again with
    * what config.json says: `busy` when something runs, `stopped` otherwise.
@@ -301,6 +309,8 @@ export const FILE_AGENT_SETTINGS: AgentSettings = {
   },
   stopOlderCommands: (paths) => readStopOlderSetting(paths.stateDir),
   setStopOlderCommands: (paths, on) => writeStopOlderSetting(paths.stateDir, on),
+  unwatchedFolders: (paths) => readUnwatchedSetting(paths.stateDir),
+  setUnwatchedFolders: (paths, mode) => writeUnwatchedSetting(paths.stateDir, mode),
   restart: async (paths) => {
     try {
       await stopAgent(paths, { force: false, timeoutMs: 1000 })
@@ -2012,7 +2022,7 @@ export class FieldbookHost {
   }
 
   /**
-   * Windows: the setting fieldbook.windows.stopOlderCommandsOnNewSession written where the agent reads it (the state
+   * Windows: the settings fieldbook.windows.stopOlderCommandsOnNewSession and fieldbook.windows.unwatchedFolders written where the agent reads them (the state
    * folder's windows-settings.json) where that says otherwise: when the setting changes, and when the agent is ready.
    * The VS Code setting wins over a hand edit there. Nothing elsewhere: it has no effect on Linux or macOS.
    */
@@ -2022,10 +2032,16 @@ export class FieldbookHost {
     if ((this.#env.platform ?? process.platform) !== 'win32' || paths === undefined || settings.setStopOlderCommands === undefined) return
     const wanted = this.#env.settings().stopOlderCommandsOnNewSession === true
     try {
-      if ((await settings.stopOlderCommands?.(paths)) === wanted) return
-      await settings.setStopOlderCommands(paths, wanted)
+      if ((await settings.stopOlderCommands?.(paths)) !== wanted) await settings.setStopOlderCommands(paths, wanted)
     } catch (error) {
       this.#env.log.warn(`Could not write the setting fieldbook.windows.stopOlderCommandsOnNewSession to Fieldbook's configuration: ${message(error)}`)
+    }
+    if (settings.setUnwatchedFolders === undefined) return
+    const mode = this.#env.settings().unwatchedFolders === 'renewAfterTurns' ? 'renewAfterTurns' : 'renewBeforeCommands'
+    try {
+      if ((await settings.unwatchedFolders?.(paths)) !== mode) await settings.setUnwatchedFolders(paths, mode)
+    } catch (error) {
+      this.#env.log.warn(`Could not write the setting fieldbook.windows.unwatchedFolders to Fieldbook's configuration: ${message(error)}`)
     }
   }
 

@@ -3,7 +3,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { readStopOlderSetting, WindowsCommandNotes, watchWindowsCommandNotes, WINDOWS_SETTINGS_NAME, writeStopOlderSetting } from '../src/windows/older-commands.ts'
+import { readStopOlderSetting, readUnwatchedSetting, WindowsCommandNotes, watchWindowsCommandNotes, WINDOWS_SETTINGS_NAME, writeStopOlderSetting, writeUnwatchedSetting } from '../src/windows/older-commands.ts'
 import { isRunnerCommandLine, stopRunner } from '../src/windows/project-access.ts'
 import { useWindowsProcesses } from '../src/agent/windows-processes.ts'
 import { testFolder } from './test-folder.ts'
@@ -101,6 +101,25 @@ describe('Stop, and the setting kept apart from config.json', () => {
       expect(await readStopOlderSetting(dir)).toBe(false)
       writeFileSync(join(dir, WINDOWS_SETTINGS_NAME), JSON.stringify({ v: 1, stopOlderCommandsOnNewSession: true }))
       await writeStopOlderSetting(dir, false)
+      expect(existsSync(join(dir, WINDOWS_SETTINGS_NAME))).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the choice for folders it cannot watch beside it: the default left out, the other kept', async () => {
+    const dir = mkdtempSync(join(testFolder(), 'win-settings-'))
+    try {
+      expect(await readUnwatchedSetting(dir)).toBe('renewBeforeCommands')
+      await writeStopOlderSetting(dir, true)
+      await writeUnwatchedSetting(dir, 'renewAfterTurns')
+      expect(JSON.parse(readFileSync(join(dir, WINDOWS_SETTINGS_NAME), 'utf8'))).toEqual({ v: 1, stopOlderCommandsOnNewSession: true, unwatchedFolders: 'renewAfterTurns' })
+      expect(await readUnwatchedSetting(dir)).toBe('renewAfterTurns')
+      await writeStopOlderSetting(dir, false)
+      expect(await readUnwatchedSetting(dir)).toBe('renewAfterTurns')
+      writeFileSync(join(dir, WINDOWS_SETTINGS_NAME), JSON.stringify({ v: 1, unwatchedFolders: 'whenever' }))
+      expect(await readUnwatchedSetting(dir)).toBe('renewBeforeCommands')
+      await writeUnwatchedSetting(dir, 'renewBeforeCommands')
       expect(existsSync(join(dir, WINDOWS_SETTINGS_NAME))).toBe(false)
     } finally {
       rmSync(dir, { recursive: true, force: true })

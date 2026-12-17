@@ -44,7 +44,8 @@
       "restrictedConfigurations": [
         "fieldbook.home",
         "fieldbook.allowFullAccess",
-        "fieldbook.windows.stopOlderCommandsOnNewSession"
+        "fieldbook.windows.stopOlderCommandsOnNewSession",
+        "fieldbook.windows.unwatchedFolders"
       ]
     },
     "virtualWorkspaces": false
@@ -526,6 +527,20 @@
           "default": false,
           "scope": "machine",
           "markdownDescription": "Windows only (no effect on Linux or macOS). When a new session starts in a folder, stop the agent's commands there that started before the folder's permissions were last renewed (a dev server or watcher left running by an earlier session): files moved out of the folder can still be written through such a command, by it and by later commands that change what it runs or reloads. Commands of a session whose turn is running are never stopped, nor those whose session the agent did not name. Off: they keep running, and the panel notes them, with Stop. Fieldbook writes this choice to `windows-settings.json` in its state folder, where the agent reads it; this setting wins over an edit there."
+        },
+        "fieldbook.windows.unwatchedFolders": {
+          "type": "string",
+          "enum": [
+            "renewBeforeCommands",
+            "renewAfterTurns"
+          ],
+          "enumDescriptions": [
+            "Full protection: before the agent's commands run in such a folder after an idle spell, Fieldbook renews its permissions, and the turn waits for it (it walks the whole folder: about 0.4 ms a file, some 40 seconds for 100,000 files).",
+            "Turns never wait: Fieldbook renews such a folder in the background once each turn ends. What you move out of it after that renewal, between turns, stays writable by the next turn's commands until the folder is next renewed (after that turn, or by the four-hourly renewal)."
+          ],
+          "default": "renewBeforeCommands",
+          "scope": "machine",
+          "markdownDescription": "Windows only (no effect on Linux or macOS). What Fieldbook does in a folder it cannot watch for files moved out of it (a ReFS Dev Drive, a FAT drive, a network share; on NTFS it watches, and neither applies). A file moved out of a folder keeps the folder's permissions until Fieldbook renews them. `renewBeforeCommands` (the default) renews before the agent's commands run there after each idle spell, and the turn waits for it; `renewAfterTurns` renews in the background once each turn ends, so turns never wait, but what you move out between turns, after that renewal, stays writable by the next turn's commands. Keep projects on NTFS for full protection without waiting. Fieldbook writes this choice to `windows-settings.json` in its state folder, where the agent reads it; this setting wins over an edit there."
         }
       }
     }

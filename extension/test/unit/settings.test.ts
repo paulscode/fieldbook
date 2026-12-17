@@ -19,12 +19,18 @@ describe("the extension's settings", () => {
       notify: 'whenHidden',
       sessionBudgetTokens: 60_000,
       stopOlderCommandsOnNewSession: false,
+      unwatchedFolders: 'renewBeforeCommands',
     })
   })
 
   it("reads Windows' stop of older commands at a new session, on only when it is true", () => {
     expect(readSettings((key) => ({ 'windows.stopOlderCommandsOnNewSession': true })[key])).toMatchObject({ stopOlderCommandsOnNewSession: true })
     expect(readSettings((key) => ({ 'windows.stopOlderCommandsOnNewSession': 'yes' })[key])).toMatchObject({ stopOlderCommandsOnNewSession: false })
+  })
+
+  it("reads Windows' choice for folders it cannot watch: renew after turns only when said so, full protection otherwise", () => {
+    expect(readSettings((key) => ({ 'windows.unwatchedFolders': 'renewAfterTurns' })[key])).toMatchObject({ unwatchedFolders: 'renewAfterTurns' })
+    expect(readSettings((key) => ({ 'windows.unwatchedFolders': 'later' })[key])).toMatchObject({ unwatchedFolders: 'renewBeforeCommands' })
   })
 
   it('reads goals, subagents, workflows, notifications and the budget', () => {

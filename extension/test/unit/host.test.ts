@@ -2892,6 +2892,37 @@ describe("Windows: the agent's commands from before a folder's permissions were 
     expect(writes).toEqual([true, true])
     await linux.host.dispose()
   })
+
+  it("writes the choice for folders it cannot watch where the agent reads it, on Windows, where it says otherwise", async () => {
+    const writes: string[] = []
+    let kept: 'renewBeforeCommands' | 'renewAfterTurns' = 'renewBeforeCommands'
+    const settings: AgentSettings = {
+      webSearch: async () => false,
+      commandsNetwork: async () => 'ask',
+      setWebSearch: async () => undefined,
+      restart: async () => 'stopped',
+      stopOlderCommands: async () => false,
+      setStopOlderCommands: async () => undefined,
+      unwatchedFolders: async () => kept,
+      setUnwatchedFolders: async (_paths, mode) => {
+        kept = mode
+        writes.push(mode)
+      },
+    }
+    const made = environment(undefined, { unwatchedFolders: 'renewAfterTurns' })
+    const windows = host({ env: { ...made, env: { ...made.env, platform: 'win32' } }, agentSettings: settings })
+    await windows.host.start()
+    await until(() => writes.length > 0, 'the choice written once the agent is ready')
+    expect(writes).toEqual(['renewAfterTurns'])
+    windows.host.windowsSettingsChanged()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(writes).toEqual(['renewAfterTurns'])
+    kept = 'renewBeforeCommands'
+    windows.host.windowsSettingsChanged()
+    await until(() => writes.length > 1, 'the choice written again')
+    expect(writes).toEqual(['renewAfterTurns', 'renewAfterTurns'])
+    await windows.host.dispose()
+  })
 })
 
 describe('folders compared as their system compares them', () => {
