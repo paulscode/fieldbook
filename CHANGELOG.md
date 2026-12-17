@@ -26,7 +26,12 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   for a big one), and what you move out while no turn runs there is renewed away before the next turn's commands run;
   what is moved in with permissions of its own, or into `.git` or another protected name, renews it too; every four
   hours it is renewed anyway once idle a minute; where I cannot watch a folder (not NTFS on this computer: a share,
-  FAT, a ReFS Dev Drive) doctor says so and every turn after a pause renews it first, walking all of it; the watch
+  FAT, a ReFS Dev Drive) doctor says so and the setting fieldbook.windows.unwatchedFolders chooses: renew before the
+  commands of the first turn after an idle spell run (the default; that turn waits while the whole folder is walked)
+  or in the background after each turn (no turn waits; what is moved out between turns stays writable by the next
+  turn's commands); a folder is never renewed while a turn runs there (a session that joins a running turn shares
+  it), but what comes under a protected name is denied at once; the four-hourly renewal runs only while the agent
+  runs; the watch
   keeps the folders above a folder from being renamed, so I stop watching a folder after an hour with no turn there
   (the next turn renews it first); a command of the folder still running then (a dev
   server left in the background) does not hold this up: it keeps its own permissions, so it goes on working, but until

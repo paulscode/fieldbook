@@ -194,7 +194,7 @@ What is different on Windows:
   access to it and labels it Low integrity (which also lets your own Low-integrity programs, such as a browser's
   sandboxed parts, write there), denies it every `.git` and the editor's settings in it, keeps it from changing the files in it that are hard links
   to files elsewhere (such as pnpm's `node_modules`), and looks it through again
-  each time the agent starts working there after a pause; while the agent works there, a new repository is moved
+  each time the agent starts working there after an idle spell; while the agent works there, a new repository is moved
   aside at once (see [A new repository in the project](#a-new-repository-in-the-project)). A big folder takes a few
   seconds the first time, and again each time it gets new permissions (below); looking it through again takes less,
   but grows with the folder (it reads every file's link count). A file or folder you move out of a folder keeps the
@@ -211,17 +211,28 @@ What is different on Windows:
   permissions are next renewed**: what you move out while a turn is working there, until that turn ends and
   Fieldbook has renewed the folder (seconds; under a minute for 100,000 files on a small Windows Server); what you
   move out while no turn runs there is renewed away before the next turn's commands run (that turn waits for it if
-  it starts within a few seconds of the move). Fieldbook does not renew a folder during a turn: it goes through every
-  file in it, which would keep the turn's commands waiting. The other way too: a file or folder moved into the folder
+  it starts within a few seconds of the move). Fieldbook does not renew a folder while a turn runs there: it goes
+  through every file in it, which would keep the turn's commands waiting; a session or subagent that starts while
+  another turn runs in the folder shares that turn's permissions, and the folder is renewed once the turn ends. A file
+  or folder moved under `.git`, `.husky` or another protected name is denied to the agent's commands at once, during a
+  turn too. The other way too: a file or folder moved into the folder
   from elsewhere keeps the permissions it had there, and one moved into `.git`, `.husky` or another protected name
   (from inside the folder too) has no deny entry yet; Fieldbook looks at what comes in and renews the folder where
   its permissions are not what the folder gives. And every four hours a folder's permissions are renewed anyway, once
   no turn has run there for a minute, for what Fieldbook cannot see (a copy that keeps the permissions, made to
-  another drive). A command of the agent's can make Fieldbook renew a folder after its turn (by moving one of its own
+  another drive): only while the agent runs (it stops ten minutes after the last VS Code window or command), only for
+  folders used since it started, and not for a folder it no longer watches (whose next turn renews it first anyway);
+  in a big folder that renewal takes up to a minute, and a turn that starts meanwhile waits for it. A command of the agent's can make Fieldbook renew a folder after its turn (by moving one of its own
   files out to its own temporary folder, say); that costs the renewal's time, in the background, and the next turn
   waits only if it starts before the renewal is done. Where Fieldbook cannot watch a folder at all (not on NTFS on
-  this computer: a network share, a FAT drive, or a ReFS Dev Drive), `fieldbook doctor` says so, and every turn there
-  after a pause renews the folder first, walking all of it (some 40 seconds for 100,000 files). While Fieldbook
+  this computer: a network share, a FAT drive, or a ReFS Dev Drive, where Windows gives no notes with file IDs),
+  `fieldbook doctor` says so, and the setting `fieldbook.windows.unwatchedFolders` says what Fieldbook does there:
+  `renewBeforeCommands` (the default) renews the folder before the agent's commands run at the first turn after an
+  idle spell (not when a turn joins one already running there), and that turn waits while it walks all of the folder
+  (about 0.4 ms a file, some 40 seconds for 100,000 files); `renewAfterTurns` renews it in the background once each
+  turn ends, so no turn waits, but what you move out of the folder after that renewal, between turns, stays writable
+  by the next turn's commands until the folder is renewed again. Keep projects on an NTFS drive of this computer for
+  full protection without waiting. While Fieldbook
   watches a folder, Windows refuses to rename or move the folders that hold it (it says they are in use, as it does
   while VS Code has the folder open); the folder itself can still be renamed. So Fieldbook stops watching a folder
   once no turn has run there for an hour (the next turn there renews it first, then watches it again), and when the
