@@ -2393,19 +2393,31 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     } catch (error) {
       refused = error instanceof Error ? error.message : String(error)
     }
+    // Whether Windows gives the notes the watch needs there at all: extended (2) and, on newer builds, full (3).
+    const classes: string[] = []
     const notes: string[] = []
     const moved: string[] = []
-    const watch = watchMoves(koffi, project, { moved: (path) => void moved.push(path), unknown: (why) => void moved.push(`unknown: ${why}`), failed: () => undefined }, { pollMs: 50, anyFileSystem: true, raw: (changes) => notes.push(...changes.map((change) => `${String(change.action)}:${change.name}:${change.fileId.toString(16)}`)) })
+    let open: ReturnType<typeof watchMoves> | undefined
+    for (const infoClass of [2, 3]) {
+      try {
+        const watch = watchMoves(koffi, project, { moved: (path) => void moved.push(path), unknown: (why) => void moved.push(`unknown: ${why}`), failed: () => undefined }, { pollMs: 50, anyFileSystem: true, infoClass, raw: (changes) => notes.push(...changes.map((change) => `${String(change.action)}:${change.name}:${change.fileId.toString(16)}`)) })
+        classes.push(`${String(infoClass)}: opened`)
+        if (infoClass === 2) open = watch
+        else watch.close()
+      } catch (error) {
+        classes.push(`${String(infoClass)}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     for (const name of ['moved.txt', 'deleted.txt']) writeFileSync(join(project, name), 'x')
     const ids = ['moved.txt', 'deleted.txt'].map((name) => `${name} ${JSON.stringify(fileIdInfo(koffi, join(project, name)))}`)
     renameSync(join(project, 'moved.txt'), join(outside, 'moved.txt'))
     rmSync(join(project, 'deleted.txt'))
-    for (let wait = 0; wait < 25; wait += 1) {
-      watch.check()
+    for (let wait = 0; wait < 25 && open !== undefined; wait += 1) {
+      open.check()
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
-    watch.close()
-    console.log(`ReFS Dev Drive: watchMoves without anyFileSystem: ${refused || 'opened'}; files: ${ids.join('; ')}; notes (action:name:64-bit id): ${notes.join(', ')}; classified with the 64-bit IDs: ${JSON.stringify(moved)}`)
+    open?.close()
+    console.log(`ReFS Dev Drive: watchMoves as the product calls it: ${refused || 'opened'}; ReadDirectoryChangesExW by information class: ${classes.join('; ')}; files: ${ids.join('; ')}; notes (action:name:64-bit id): ${notes.join(', ') || 'none'}; classified with the 64-bit IDs: ${JSON.stringify(moved)}`)
     expect(refused).toMatch(/not NTFS/)
   }, 120_000)
 

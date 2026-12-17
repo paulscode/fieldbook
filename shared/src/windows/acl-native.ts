@@ -1110,7 +1110,7 @@ function longPath(path: string): string {
  * good; a share reports NTFS too, and is refused).
  * @throws when the folder cannot be opened or watched, or is not on NTFS on this computer.
  */
-export function watchMoves(koffiFolder: string, folder: string, events: MoveEvents, { pollMs = WATCH_POLL_MS, anyFileSystem = false, raw }: { pollMs?: number; anyFileSystem?: boolean; raw?: (changes: readonly NameChange[]) => void } = {}): MoveWatch {
+export function watchMoves(koffiFolder: string, folder: string, events: MoveEvents, { pollMs = WATCH_POLL_MS, anyFileSystem = false, raw, infoClass = ReadDirectoryNotifyExtendedInformation }: { pollMs?: number; anyFileSystem?: boolean; raw?: (changes: readonly NameChange[]) => void; infoClass?: number } = {}): MoveWatch {
   requireHandleLayout()
   const native = bindings(koffiFolder)
   const ops = windowsSecurityOps(native, koffiFolder)
@@ -1213,7 +1213,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
   let pending = false
   const issue = (): boolean => {
     memory.fill(0, 0, OVERLAPPED_SIZE)
-    if ((native.ReadDirectoryChangesExW(handle, base + BigInt(OVERLAPPED_SIZE), WATCH_BUFFER, 1, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME, null, base, null, ReadDirectoryNotifyExtendedInformation) as number) === 0) return false
+    if ((native.ReadDirectoryChangesExW(handle, base + BigInt(OVERLAPPED_SIZE), WATCH_BUFFER, 1, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME, null, base, null, infoClass) as number) === 0) return false
     pending = true
     return true
   }
