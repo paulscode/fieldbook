@@ -12,6 +12,7 @@ import { createRequire } from 'node:module'
 import { win32 } from 'node:path'
 import type { AclBackend, AclTarget } from './acl.ts'
 import { classifyChanges, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE } from './move-watch.ts'
+import type { Expected } from './move-watch.ts'
 import type { Arrival, Existence, NameChange } from './move-watch.ts'
 
 const SE_FILE_OBJECT = 1
@@ -1037,8 +1038,8 @@ export interface MoveEvents {
   /** An object whose name left the folder (relative to it) is still on the volume under a name outside it. */
   moved(path: string): void
   /**
-   * An object came into the folder (relative to it) with permissions other than the folder gives: made elsewhere, or
-   * to a name under a protected path (`protectedHere`, by the object's own names: its deny to be given now).
+   * An object came into the folder (relative to it) with permissions other than the folder gives (inheritsHere: moved
+   * in from elsewhere, or given entries of its own), or to a name under a protected path (`protectedHere`, by the object's own names: its deny to be given now).
    */
   arrived?(path: string, protectedHere?: boolean): void
   /** Names left the folder and what became of them cannot be told (Windows' notes overflowed, too many at once). */
@@ -1048,10 +1049,11 @@ export interface MoveEvents {
   /** Whether anything is to be looked at now: false while a renewal is due and none runs (the notes are only read). */
   wanted?(): boolean
   /**
-   * The folder's project SIDs a thing in it may inherit now (its generation's, one being given, held ones) and the
-   * group's, to tell an arrival's permissions by; none: arrivals not looked at.
+   * The folder's project SIDs a thing in it may inherit now (its generation's, one being given, held ones), the
+   * group's and the sandbox accounts', to tell an arrival's permissions by; and each other recorded project inside the
+   * folder (its own SIDs, which what is in it inherits instead); none: arrivals not looked at.
    */
-  expected?(): { readonly projectSids: readonly string[]; readonly groupSid: string } | undefined
+  expected?(): (Expected & { readonly nested?: readonly { readonly root: string; readonly projectSids: readonly string[] }[] }) | undefined
   /** Whether a name in the folder (relative to it) is, or is in, a path Fieldbook protects (a `.git`, `.husky`). */
   protectedName?(path: string): boolean
 }
@@ -1064,8 +1066,11 @@ export interface MoveWatch {
   check(): void
   drain?(): Promise<void>
   close(): void
-  /** What it has cost so far: objects looked at by ID, notes read, and the time spent reading and looking (ms). */
-  readonly cost: { readonly lookups: number; readonly busyMs: number; readonly notes: number }
+  /**
+   * What it has cost so far: objects looked at by ID, notes read, and the time spent reading and looking (ms); of
+   * those, the arrivals looked at and the time their looks took (ms).
+   */
+  readonly cost: { readonly lookups: number; readonly busyMs: number; readonly notes: number; readonly arrivals: number; readonly arrivalMs: number }
 }
 
 const FILE_LIST_DIRECTORY = 0x1
@@ -1145,7 +1150,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
   const budget = { left: LOOKUPS_PER_MINUTE }
   const refill = setInterval(() => (budget.left = LOOKUPS_PER_MINUTE), 60_000)
   refill.unref()
-  const cost = { lookups: 0, busyMs: 0, notes: 0 }
+  const cost = { lookups: 0, busyMs: 0, notes: 0, arrivals: 0, arrivalMs: 0 }
   const descriptor = Buffer.alloc(24)
   descriptor.writeUInt32LE(24, 0)
   /** The object of an ID, opened (not through a link), or the Windows error. */
@@ -1219,6 +1224,8 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
   const arrival = events.expected === undefined ? undefined : (fileId: bigint, name: string): Arrival => {
     const expected = events.expected?.()
     if (expected === undefined) return 'inherits'
+    const started = performance.now()
+    cost.arrivals += 1
     try {
       const found = openById(fileId, READ_CONTROL | FILE_READ_ATTRIBUTES)
       if (typeof found === 'number') return missing(found) ? 'gone' : 'unknown'
@@ -1227,13 +1234,18 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         const relative = (path: string): string => path.replace(/^\\\\\?\\/, '').slice(win32.normalize(final as string).replace(/^\\\\\?\\/, '').length).replace(/^\\+/, '')
         const names = namesOf(found)
         const protectedHere = names.filter((each) => insideFolder(final as string, each)).some((each) => events.protectedName?.(relative(each)) === true) || events.protectedName?.(name) === true
-        const security = (ops.readSecurityAndOwner as NonNullable<HandleSecurityOps['readSecurityAndOwner']>)(found).security
-        return inheritsHere(security, { ...expected, protectedHere }) ? 'inherits' : protectedHere ? 'ownProtected' : 'own'
+        const { security, owner } = (ops.readSecurityAndOwner as NonNullable<HandleSecurityOps['readSecurityAndOwner']>)(found)
+        // In another recorded project inside this one (every name of it): that project's SIDs are what it inherits.
+        const within = (expected.nested ?? []).filter((project) => names.length > 0 && names.every((each) => insideFolder(project.root, each)))
+        const projectSids = [...expected.projectSids, ...within.flatMap((project) => project.projectSids)]
+        return inheritsHere(security, { ...expected, projectSids, protectedHere, owner }) ? 'inherits' : protectedHere ? 'ownProtected' : 'own'
       } finally {
         native.CloseHandle(found)
       }
     } catch {
       return 'unknown'
+    } finally {
+      cost.arrivalMs += performance.now() - started
     }
   }
   // The OVERLAPPED first, the notes after it (DWORD-aligned); kept referenced until the read is cancelled and done.

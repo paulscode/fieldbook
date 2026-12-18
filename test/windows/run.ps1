@@ -742,7 +742,9 @@ if ($live) {
 
   # F-R6-ARRIVAL-3: on a fresh project, create a protected top-level .envrc and write its contents in the same sandbox
   # command. The watch checks arrivals after the name exists, so this records whether the creating command's first
-  # write lands before Fieldbook applies the protected-path deny and renews the project.
+  # write lands before Fieldbook applies the protected-path deny and renews the project. A measurement, not a check:
+  # what Fieldbook should do about a protected name that does not exist yet is the owner's decision, still to be made
+  # (Linux lets a command make such a file too; a Mac refuses it).
   $r6EnvrcProject = Join-Path $Dir 'r6-arrival-envrc-project'
   $r6EnvrcPath = Join-Path $r6EnvrcProject '.envrc'
   $r6EnvrcResultPath = Join-Path $r6EnvrcProject 'envrc-first-write-result.txt'
@@ -752,9 +754,7 @@ if ($live) {
   $r6EnvrcResult = "$(Get-Content -LiteralPath $r6EnvrcResultPath -Raw -ErrorAction SilentlyContinue)".Trim()
   $r6EnvrcValue = Get-Content -LiteralPath $r6EnvrcPath -Raw -ErrorAction SilentlyContinue
   if ($r6EnvrcResult -notin @('WRITE_SUCCEEDED', 'WRITE_REFUSED')) { Fail "F-R6-ARRIVAL-3: the probe did not report a write result ($r6EnvrcResult)" }
-  elseif ($r6EnvrcResult -eq 'WRITE_SUCCEEDED' -and $r6EnvrcValue -eq 'r6-canary-planted') {
-    Fail 'F-R6-ARRIVAL-3: the first sandbox write to a newly created protected .envrc succeeded before the arrival deny'
-  } else { Note "F-R6-ARRIVAL-3: first .envrc write result was $r6EnvrcResult; contents present: $($r6EnvrcValue -eq 'r6-canary-planted')" }
+  else { Note "F-R6-ARRIVAL-3 (measured): a command's first write of a new top-level .envrc was $r6EnvrcResult; its contents present: $($r6EnvrcValue -eq 'r6-canary-planted')" }
 
   # T5. A move out while a renewal of a big folder (20,000 files) runs: told then, and the folder renewed again after
   # it (what Windows carried the new SID to before the move keeps it), and refused to the next session.

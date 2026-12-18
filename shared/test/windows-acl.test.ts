@@ -2,7 +2,7 @@
 // SDDL, on any system. What Windows does with them (the label carried down, the deny entries honoured) needs Windows:
 // test/windows/acl/, run on the Windows VM.
 import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { join, posix, win32 } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments, watchMoves, fileIdInfo } from '../src/windows/acl-native.ts'
@@ -2369,7 +2369,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     rmSync(`${parent}-after`, { recursive: true })
   }, 120_000)
 
-  it('tells an object moved in from elsewhere with permissions of its own (not those the folder gives), at any path length; one made in the folder is not looked at', async () => {
+  it('tells an object moved in from elsewhere with permissions of its own (not those the folder gives), at any path length, however new its creation time says it is (F-R6-ARRIVAL-1); one made in the folder inherits, and is nothing', async () => {
     const koffi = KOFFI as string
     const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-moves-in-')))
     cleanup.push(() => rmSync(base, { recursive: true, force: true }))
@@ -2379,6 +2379,10 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     mkdirSync(join(project, '.git', 'hooks'), { recursive: true })
     mkdirSync(outside)
     expect(project.length).toBeGreaterThan(260)
+    // The folder gives a project SID, as a grant does (given at the first of its folders, a short path, and carried
+    // down): what is made in it inherits that; what is outside does not.
+    const granted = spawnSync('icacls.exe', [join(base, 'folder-with-a-long-name-0-' + 'x'.repeat(30)), '/grant', '*S-1-4-111-222-3:(OI)(CI)(M)'], { encoding: 'utf8' })
+    expect(granted.status, granted.stdout + granted.stderr).toBe(0)
     const arrived: string[] = []
     const moved: string[] = []
     const watch = watchMoves(koffi, project, { moved: (path) => void moved.push(path), arrived: (path) => void arrived.push(path), unknown: () => undefined, failed: () => undefined, expected: () => ({ projectSids: ['S-1-4-111-222-3'], groupSid: 'S-1-5-21-999999999-888888888-777777777-5555' }), protectedName: (path) => path.toLowerCase().split('\\').includes('.git') }, { pollMs: 50 })
@@ -2387,8 +2391,12 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     // Made long ago (a file the person had elsewhere).
     const set = spawnSync('powershell.exe', ['-NoProfile', '-Command', `(Get-Item -LiteralPath '${old.replace(/'/g, "''")}').CreationTime = '2020-01-01'`], { encoding: 'utf8' })
     expect(set.status).toBe(0)
+    // Made outside just now, its creation time saying so (as a command can set it): looked at all the same.
+    const recent = join(outside, 'recent.txt')
+    writeFileSync(recent, 'x')
     writeFileSync(join(project, 'made-here.txt'), 'x')
     renameSync(old, join(project, '.git', 'hooks', 'pre-commit'))
+    renameSync(recent, join(project, 'recent.txt'))
     for (let wait = 0; wait < 25; wait += 1) {
       watch.check()
       await new Promise((resolve) => setTimeout(resolve, 20))
@@ -2399,7 +2407,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
     console.log(`move watch: arrivals at a ${String(project.length)}-character path: ${JSON.stringify(arrived)}; moved out there: ${JSON.stringify(moved)}`)
-    expect(arrived).toEqual(['.git\\hooks\\pre-commit'])
+    expect(arrived).toEqual(['.git\\hooks\\pre-commit', 'recent.txt'])
     expect(moved).toEqual(['made-here.txt'])
     watch.close()
   }, 120_000)
@@ -2476,6 +2484,40 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect(moved).toBe(0)
     watch.close()
   }, 600_000)
+
+  it('looks at every file an install makes in the folder (each an arrival: F-R6-ARRIVAL-1), and finds each inherits: what that costs, said in the log', async () => {
+    const koffi = KOFFI as string
+    const counts = (process.env['FIELDBOOK_TEST_ARRIVAL_COUNTS'] ?? '20000,100000').split(',').map(Number)
+    for (const count of counts) {
+      const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-arrivals-')))
+      cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+      const project = join(base, 'project')
+      mkdirSync(project)
+      const granted = spawnSync('icacls.exe', [project, '/grant', '*S-1-4-111-222-3:(OI)(CI)(M)'], { encoding: 'utf8' })
+      expect(granted.status, granted.stdout + granted.stderr).toBe(0)
+      const arrived: string[] = []
+      const unknown: string[] = []
+      // On its own timer, as in the supervisor; the files made by another process (as an install is).
+      const watch = watchMoves(koffi, project, { moved: () => undefined, arrived: (path) => void arrived.push(path), unknown: (why) => void unknown.push(why), failed: () => undefined, expected: () => ({ projectSids: ['S-1-4-111-222-3'], groupSid: 'S-1-5-21-999999999-888888888-777777777-5555' }), protectedName: () => false })
+      const started = performance.now()
+      const script = `const { mkdirSync, writeFileSync } = require('node:fs'); const { join } = require('node:path'); const [root, count] = [process.argv[1], Number(process.argv[2])]; for (let folder = 0; folder < count / 100; folder += 1) { const dir = join(root, 'node_modules', 'p' + folder); mkdirSync(dir, { recursive: true }); for (let at = 0; at < 100; at += 1) writeFileSync(join(dir, 'f' + at + '.js'), 'x') }`
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(process.execPath, ['-e', script, project, String(count)], { stdio: 'ignore' })
+        child.on('error', reject)
+        child.on('exit', () => resolve())
+      })
+      const made = performance.now() - started
+      for (let wait = 0; wait < 20; wait += 1) {
+        watch.check()
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      const { notes, lookups, busyMs, arrivals, arrivalMs } = watch.cost
+      console.log(`move watch arrivals: ${String(count)} files (and ${String(count / 100)} folders) made in ${made.toFixed(0)} ms by another process; the watch read ${String(notes)} notes, looked at ${String(arrivals)} arrivals in ${arrivalMs.toFixed(0)} ms (${arrivals > 0 ? ((arrivalMs * 1000) / arrivals).toFixed(1) : '-'} us each), ${String(lookups)} lookups in all, busy ${busyMs.toFixed(0)} ms; arrivals with permissions of their own ${String(arrived.length)} (${arrived.slice(0, 3).join(', ')}); cannot tell ${String(unknown.length)} (${[...new Set(unknown)].slice(0, 3).join(' | ')})`)
+      // Each file made there inherits: none is an arrival (no renewal for an install), whatever was not looked at.
+      expect(arrived).toEqual([])
+      watch.close()
+    }
+  }, 900_000)
 
   it("tells a watch that fails when the folder it watches is removed (its watch then is no more), and refuses a folder that is not on NTFS where there is one", async () => {
     const koffi = KOFFI as string

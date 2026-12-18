@@ -11,21 +11,24 @@
 // at) counts as moved out: the safe side, a renewal.
 //
 // The other way: a file or folder moved into the project keeps the permissions it had where it was (Windows moves them
-// with it): no deny entry where it lands under a protected path (a `.git`, `.husky`), and its own entries if they let
-// others write (an archive unpacked elsewhere); and so does one moved inside the folder into a protected path (a file
-// of the project moved into `.git\hooks`: the project's write, and no deny). So an object that comes in with a
-// creation time older than ARRIVAL_AGE_MS (made elsewhere, not just now: a file just made inherits as it should), and
-// every object that comes to a name under a protected path however new and wherever from, is looked at too: one whose
-// permissions are not what the folder gives (the project's SID inherited, and under a protected path the deny
-// inherited) makes the folder due as well.
+// with it): another project's SID (its commands could still write it here), its own entries if they let others write
+// (an archive unpacked elsewhere), and no deny entry where it lands under a protected path (a `.git`, `.husky`); and so
+// does one moved inside the folder into a protected path (a file of the project moved into `.git\hooks`: the project's
+// write, and no deny). So every object that comes to a name in the folder is looked at, however new it says it is (its
+// creation time is no guide: a command can set it, F-R6-ARRIVAL-1), unless the same batch says it also left a name in
+// the folder (moved inside it) and it does not come under a protected path: one whose permissions are not what the
+// folder gives (inheritsHere) makes the folder due as well. A file just made in the folder inherits what the folder
+// gives, so it costs a look (an open by ID and one read of its permissions) and nothing more.
 //
 // Kept apart from Windows' calls so that it can be tested anywhere.
-import { normalSid, parseSddl } from './acl.ts'
+import { allowsWrite, CREATOR_OWNER_SID, EVERYONE_SID, normalSid, OWNER_RIGHTS_SID, parseSddl, RIGHTS } from './acl.ts'
+import type { Ace } from './acl.ts'
+import { isProjectSid } from './runner.ts'
 
 /** FILE_ACTION_*, as Windows' notes say them. */
 export const FILE_ACTION = { added: 1, removed: 2, modified: 3, renamedOld: 4, renamedNew: 5 } as const
 
-/** One of Windows' notes: what happened to which name (relative to the folder), the object's 64-bit file ID and its creation time (a FILETIME). */
+/** One of Windows' notes: what happened to which name (relative to the folder), the object's 64-bit file ID and its creation time (a FILETIME: a command can set it, so nothing is decided by it). */
 export interface NameChange {
   readonly action: number
   readonly fileId: bigint
@@ -55,9 +58,6 @@ export type Arrival = 'inherits' | 'own' | 'ownProtected' | 'gone' | 'unknown'
  */
 export const LOOKUPS_PER_MINUTE = 100_000
 
-/** How old (by its creation time) an object coming into the folder must be to be looked at: made elsewhere, moved in. */
-export const ARRIVAL_AGE_MS = 60_000
-
 /** What a batch of Windows' notes comes to: the names of objects moved out, of those moved in with permissions of their own, or why it cannot be told. */
 export interface Classified {
   readonly moved: readonly string[]
@@ -75,12 +75,12 @@ export function filetimeMs(filetime: bigint): number {
 }
 
 /**
- * The objects a batch of notes says left a name, looked for by ID: those moved out; and those that came in, made
- * before ARRIVAL_AGE_MS ago, looked at: those with permissions of their own. One that came in and also left a name in
- * the same batch was already in the folder (its permissions inherited here): not looked at as an arrival. `budget`
+ * The objects a batch of notes says left a name, looked for by ID: those moved out; and every one that came in,
+ * looked at: those with permissions of their own. One that came in and also left a name in the same batch was already
+ * in the folder (its permissions inherited here): not looked at as an arrival, unless it came under a protected path. `budget`
  * counts the lookups left this minute; more than that at once, and the batch is `unknown` (none looked at).
  */
-export function classifyChanges(changes: readonly NameChange[], { exists, inside, budget, arrival, protectedName = () => false, nowMs = Date.now() }: { readonly exists: (fileId: bigint) => Existence; readonly inside: (path: string) => boolean; readonly budget: { left: number }; readonly arrival?: ((fileId: bigint, name: string) => Arrival) | undefined; readonly protectedName?: (path: string) => boolean; readonly nowMs?: number }): Classified {
+export function classifyChanges(changes: readonly NameChange[], { exists, inside, budget, arrival, protectedName = () => false }: { readonly exists: (fileId: bigint) => Existence; readonly inside: (path: string) => boolean; readonly budget: { left: number }; readonly arrival?: ((fileId: bigint, name: string) => Arrival) | undefined; readonly protectedName?: (path: string) => boolean }): Classified {
   const left = new Map<bigint, string>()
   const came = new Map<bigint, string>()
   const guarded = new Set<bigint>()
@@ -89,10 +89,9 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
     else if (change.action === FILE_ACTION.added || change.action === FILE_ACTION.renamedNew) {
       // Under a protected name by the note, or by a name that may be a short (8.3) one: what it is, the object's own
       // names say (the arrival's look).
-      if (protectedName(change.name) || /~\d/.test(change.name)) {
-        came.set(change.fileId, change.name)
-        guarded.add(change.fileId)
-      } else if (change.created !== undefined && nowMs - filetimeMs(change.created) > ARRIVAL_AGE_MS) came.set(change.fileId, change.name)
+      if (protectedName(change.name) || /~\d/.test(change.name)) guarded.add(change.fileId)
+      // Every one, whatever its creation time says (F-R6-ARRIVAL-1).
+      came.set(change.fileId, change.name)
     }
   }
   // One that also left a name in the batch was in the folder already: as it should be, unless it came under a
@@ -141,18 +140,71 @@ export function insideFolder(folder: string, path: string): boolean {
   return it === root || it.startsWith(`${root}\\`)
 }
 
-/** FILE_WRITE_DATA and FILE_APPEND_DATA: what a protected path's deny refuses that the root's own deny (WRITE_DAC, WRITE_OWNER) does not. */
+/** FILE_WRITE_DATA and FILE_APPEND_DATA: what the project's SID is given here, which an object inheriting from the folder has. */
 const WRITE_DATA = 0x2 | 0x4
 
+/** What the folder's own entries and the folders above it give and deny, as `inheritsHere` is told them. */
+export interface Expected {
+  /** The folder's SIDs a thing in it may inherit now: its generation's, the one being given, those held. */
+  readonly projectSids: readonly string[]
+  /** The sandbox accounts' group. */
+  readonly groupSid: string
+  /** The sandbox accounts themselves (fieldbook-sandbox, fieldbook-sandboxnet): an entry for one passes its commands' second check. */
+  readonly accountSids?: readonly string[]
+}
+
 /**
- * Whether a DACL (SDDL) is as the folder gives what is in it: one of the project's SIDs' entry inherited (its
- * generation's, the one being given while a renewal runs, or a held one), and, under a
- * protected path, the group's deny of writes inherited (not only the root's WRITE_DAC and WRITE_OWNER deny, which
- * everything in the project inherits). An object moved in keeps its old place's entries instead. Rights that cannot
- * be read count as not as the folder gives.
+ * Whether a DACL (SDDL) is as the folder gives what is in it, so that no command but this folder's can write the
+ * object (F-R6-ARRIVAL-2). A command's token is write-restricted: a write needs an entry for one of its restricting
+ * SIDs (its account, its logon session, Everyone, and the SIDs of the folders it may write in, fieldbook-sandbox.mjs)
+ * as well. So the object is as the folder gives only where:
+ * - one of the folder's SIDs (`projectSids`) is given the write of data, inherited;
+ * - no entry, of whatever kind or flag (an entry's "inherited" flag can be written as it is, through the older calls),
+ *   lets a write of any kind (rightsWrite) to a SID any command's token holds: Everyone, a logon session's, a sandbox
+ *   account's, another project's (or one of this folder's, but not inherited), OWNER RIGHTS where the object's owner
+ *   is a sandbox account (or one carried down), CREATOR OWNER's carried down (what a command makes there would be its
+ *   account's);
+ * - where its owner is a sandbox account (or cannot be read), an OWNER RIGHTS entry takes from it what an owner may
+ *   always do (change the permissions): the folder gives READ_CONTROL alone;
+ * - under a protected path, the group's denies before any entry that lets a command write cover the whole of
+ *   RIGHTS.protectedPath (a deny after an allow takes nothing away).
+ * Rights that cannot be read count as a write; a DACL that cannot be read, or none (all allowed), is not as the folder
+ * gives.
  */
-export function inheritsHere(dacl: string, { projectSids, groupSid, protectedHere }: { readonly projectSids: readonly string[]; readonly groupSid: string; readonly protectedHere: boolean }): boolean {
-  const aces = parseSddl(dacl).dacl?.aces ?? []
-  const inherited = (type: 'A' | 'D', sids: readonly string[], mask: number): boolean => aces.some((entry) => entry.type === type && entry.flags.includes('ID') && sids.some((sid) => normalSid(entry.sid) === normalSid(sid)) && entry.mask !== undefined && (entry.mask & mask) === mask)
-  return inherited('A', projectSids, WRITE_DATA) && (!protectedHere || inherited('D', [groupSid], WRITE_DATA))
+export function inheritsHere(dacl: string, { projectSids, groupSid, accountSids = [], protectedHere, owner }: Expected & { readonly protectedHere: boolean; readonly owner?: string | undefined }): boolean {
+  let aces: readonly Ace[]
+  try {
+    const parsed = parseSddl(dacl).dacl
+    if (parsed === null || parsed === undefined) return false
+    aces = parsed.aces
+  } catch {
+    return false
+  }
+  const ours = new Set(projectSids.map(normalSid))
+  const accounts = new Set(accountSids.map(normalSid))
+  const group = normalSid(groupSid)
+  const ownerSid = owner === undefined ? undefined : normalSid(owner)
+  const ownedByCommand = ownerSid === undefined || accounts.has(ownerSid) || ownerSid === EVERYONE_SID || /^S-1-5-5-/i.test(ownerSid) || isProjectSid(ownerSid)
+  const carried = (entry: Ace): boolean => entry.flags.includes('OI') || entry.flags.includes('CI')
+  /** Whether an entry lets the commands of some project (another's, or this one's past its own inherited grant) write. */
+  const letsCommandsWrite = (entry: Ace): boolean => {
+    if (!allowsWrite(entry)) return false
+    const sid = normalSid(entry.sid)
+    if (ours.has(sid)) return !entry.flags.includes('ID')
+    if (sid === EVERYONE_SID || accounts.has(sid) || /^S-1-5-5-/i.test(sid) || isProjectSid(sid)) return true
+    if (sid === OWNER_RIGHTS_SID) return ownedByCommand || carried(entry)
+    if (sid === CREATOR_OWNER_SID) return carried(entry)
+    return false
+  }
+  if (aces.some(letsCommandsWrite)) return false
+  if (!aces.some((entry) => entry.type === 'A' && entry.flags.includes('ID') && ours.has(normalSid(entry.sid)) && entry.mask !== undefined && (entry.mask & WRITE_DATA) === WRITE_DATA)) return false
+  if (ownedByCommand && !aces.some((entry) => normalSid(entry.sid) === OWNER_RIGHTS_SID)) return false
+  if (!protectedHere) return true
+  // The group's denies before the first entry that lets this folder's commands (or any) write.
+  let denied = 0
+  for (const entry of aces) {
+    if (entry.type === 'D' && normalSid(entry.sid) === group && entry.mask !== undefined) denied |= entry.mask
+    else if (allowsWrite(entry) && (ours.has(normalSid(entry.sid)) || normalSid(entry.sid) === group)) break
+  }
+  return (denied & RIGHTS.protectedPath) === RIGHTS.protectedPath
 }

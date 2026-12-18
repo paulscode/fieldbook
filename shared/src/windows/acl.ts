@@ -419,7 +419,7 @@ const WRITE_RIGHTS = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x800
 const ALLOW_TYPES = new Set(['A', 'OA', 'XA', 'ZA'])
 
 /** Whether an entry allows a write of some kind (rights this cannot read are taken as one). */
-function allowsWrite(entry: Ace): boolean {
+export function allowsWrite(entry: Ace): boolean {
   return ALLOW_TYPES.has(entry.type) && (entry.mask === undefined || (entry.mask & WRITE_RIGHTS) !== 0)
 }
 

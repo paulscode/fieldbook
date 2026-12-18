@@ -217,8 +217,10 @@ What is different on Windows:
   or folder moved under `.git`, `.husky` or another protected name is denied to the agent's commands at once, during a
   turn too. The other way too: a file or folder moved into the folder
   from elsewhere keeps the permissions it had there, and one moved into `.git`, `.husky` or another protected name
-  (from inside the folder too) has no deny entry yet; Fieldbook looks at what comes in and renews the folder where
-  its permissions are not what the folder gives. And every four hours a folder's permissions are renewed anyway, once
+  (from inside the folder too) has no deny entry yet; Fieldbook looks at everything that comes in (a file just made
+  there included: its creation time is no guide, since a command can change it), and renews the folder where its
+  permissions are not what the folder gives: another folder's permission, or an entry of its own that would let any
+  of the agent's commands write it (Everyone's, say), or, under a protected name, no deny that covers every write. And every four hours a folder's permissions are renewed anyway, once
   no turn has run there for a minute, for what Fieldbook cannot see (a copy that keeps the permissions, made to
   another drive): only while the agent runs (it stops ten minutes after the last VS Code window or command), only for
   folders used since it started, and not for a folder it no longer watches (whose next turn renews it first anyway);

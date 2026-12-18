@@ -9,7 +9,7 @@ import type { RunningCommand, WindowsProjectAccessOptions } from '../src/windows
 import { WindowsCommandNotes } from '../src/windows/older-commands.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import type { MoveEvents } from '../src/windows/acl-native.ts'
-import { ARRIVAL_AGE_MS, classifyChanges, FILE_ACTION, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE } from '../src/windows/move-watch.ts'
+import { classifyChanges, FILE_ACTION, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE } from '../src/windows/move-watch.ts'
 import type { Arrival, Existence, NameChange } from '../src/windows/move-watch.ts'
 import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MOVE_SETTLE_MS, WATCH_IDLE_MS, MOVE_SETTLE_MOST_MS, BACKSTOP_MS, BACKSTOP_IDLE_MS, HELD_BACKOFF_MOST_MS, heldBackoffMs, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
@@ -62,7 +62,7 @@ function fakeWatches(): { readonly open: NonNullable<WindowsProjectAccessOptions
       if (live.has(real)) throw new Error(`${real} is watched twice`)
       live.set(real, events)
       watches.opened.push(real)
-      return { check: () => undefined, close: () => void live.delete(real), cost: { lookups: 0, busyMs: 0, notes: 0 } }
+      return { check: () => undefined, close: () => void live.delete(real), cost: { lookups: 0, busyMs: 0, notes: 0, arrivals: 0, arrivalMs: 0 } }
     },
     // As the real watch: nothing is looked at (so nothing told) while the keeper says it does not want it.
     move: (folder: string, path: string) => {
@@ -85,14 +85,14 @@ function fakeWatches(): { readonly open: NonNullable<WindowsProjectAccessOptions
   return watches
 }
 
-function keeper(backend: AclBackend, { scan, groupSid = GROUP, lockStepMs, stopped, watches = fakeWatches(), ...extra }: { scan?: (folder: string) => Promise<ProjectScan>; groupSid?: string; lockStepMs?: number; stopped?: () => boolean; watches?: ReturnType<typeof fakeWatches> } & Partial<Omit<WindowsProjectAccessOptions, 'backend' | 'ids' | 'stateDir' | 'log' | 'scan'>> = {}): { access: WindowsProjectAccess; stateDir: string; marker: (folder: string) => string | undefined; logs: string[]; watches: ReturnType<typeof fakeWatches> } {
+function keeper(backend: AclBackend, { scan, groupSid = GROUP, accountSids, lockStepMs, stopped, watches = fakeWatches(), ...extra }: { scan?: (folder: string) => Promise<ProjectScan>; groupSid?: string; accountSids?: readonly string[]; lockStepMs?: number; stopped?: () => boolean; watches?: ReturnType<typeof fakeWatches> } & Partial<Omit<WindowsProjectAccessOptions, 'backend' | 'ids' | 'stateDir' | 'log' | 'scan'>> = {}): { access: WindowsProjectAccess; stateDir: string; marker: (folder: string) => string | undefined; logs: string[]; watches: ReturnType<typeof fakeWatches> } {
   const stateDir = mkdtempSync(join(testFolder(), 'fbwa-'))
   cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
   const logs: string[] = []
   const access = new WindowsProjectAccess({
     watchMoves: watches.open,
     backend,
-    ids: async () => ({ groupSid, personSid: PERSON }),
+    ids: async () => ({ groupSid, personSid: PERSON, ...(accountSids === undefined ? {} : { accountSids }) }),
     stateDir,
     log: (line) => logs.push(line),
     realFolder: async (folder) => folder,
@@ -1057,7 +1057,7 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
   const NOW = 1_800_000_000_000
   const filetime = (ms: number): bigint => (BigInt(ms) + 11_644_473_600_000n) * 10_000n
   const change = (action: number, fileId: number, name: string, createdMs?: number): NameChange => ({ action, fileId: BigInt(fileId), name, ...(createdMs === undefined ? {} : { created: filetime(createdMs) }) })
-  const classify = (changes: readonly NameChange[], found: Record<number, Existence>, { budget = { left: 100 }, arrival }: { budget?: { left: number }; arrival?: (fileId: bigint, name: string) => Arrival } = {}) => classifyChanges(changes, { exists: (id) => found[Number(id)] ?? { state: 'gone' }, inside: (path) => insideFolder(ROOT, path), budget, arrival, nowMs: NOW })
+  const classify = (changes: readonly NameChange[], found: Record<number, Existence>, { budget = { left: 100 }, arrival }: { budget?: { left: number }; arrival?: (fileId: bigint, name: string) => Arrival } = {}) => classifyChanges(changes, { exists: (id) => found[Number(id)] ?? { state: 'gone' }, inside: (path) => insideFolder(ROOT, path), budget, arrival })
 
   it('a deleted file or folder (its ID found nowhere) is nothing; one still on the volume outside the folder is moved out', () => {
     expect(classify([change(FILE_ACTION.removed, 1, 'gone.txt'), change(FILE_ACTION.removed, 2, 'dir\\gone')], {}).moved).toEqual([])
@@ -1093,7 +1093,7 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
   it('what cannot be told (refused, deleted but still held open) counts as moved out; more than the budget at once is unknown, none looked for', () => {
     expect(classify([change(FILE_ACTION.removed, 14, 'held.txt')], { 14: { state: 'unknown', why: 'Windows error 5' } }).moved).toEqual(['held.txt'])
     // A lookup that throws (a Windows call failing in a way not foreseen) is that too, never an error out of the batch.
-    const throwing = classifyChanges([change(FILE_ACTION.removed, 15, 'odd.txt'), change(FILE_ACTION.added, 16, 'odd-in.txt', NOW - ARRIVAL_AGE_MS - 1)], { exists: () => { throw new Error('koffi: bad handle') }, inside: () => true, budget: { left: 100 }, arrival: () => { throw new Error('koffi: bad handle') }, nowMs: NOW })
+    const throwing = classifyChanges([change(FILE_ACTION.removed, 15, 'odd.txt'), change(FILE_ACTION.added, 16, 'odd-in.txt', NOW)], { exists: () => { throw new Error('koffi: bad handle') }, inside: () => true, budget: { left: 100 }, arrival: () => { throw new Error('koffi: bad handle') } })
     expect(throwing).toEqual({ moved: ['odd.txt'], arrived: ['odd-in.txt'], lookups: 2 })
     const budget = { left: 2 }
     const lookups: bigint[] = []
@@ -1106,20 +1106,25 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(insideFolder('C:\\a\\b', 'C:\\a\\bc')).toBe(false)
   })
 
-  it('an object made elsewhere (older than ARRIVAL_AGE_MS) that comes in is looked at: with permissions of its own it is an arrival; one made just now, or one that also left a name in the batch, is not looked at', () => {
+  it('every object that comes in is looked at, however new its creation time says it is (a command can set it: F-R6-ARRIVAL-1); with permissions of its own it is an arrival; one that also left a name in the batch is not looked at', () => {
     const asked: string[] = []
     const arrival = (_id: bigint, name: string): Arrival => (asked.push(name), name.startsWith('own') ? 'own' : 'inherits')
-    const old = NOW - ARRIVAL_AGE_MS - 1000
+    const old = NOW - 3_600_000
     const outcome = classify([change(FILE_ACTION.added, 30, 'own-hook', old), change(FILE_ACTION.renamedNew, 31, 'fine.txt', old), change(FILE_ACTION.added, 32, 'own-new.txt', NOW - 10), change(FILE_ACTION.removed, 33, 'a\\moved'), change(FILE_ACTION.added, 33, 'b\\moved', old)], { 33: { state: 'names', names: [`${ROOT}\\b\\moved`] } }, { arrival })
-    expect(outcome.arrived).toEqual(['own-hook'])
-    expect(asked).toEqual(['own-hook', 'fine.txt'])
-    expect(classify([change(FILE_ACTION.added, 34, 'x', old)], {}, { arrival: () => 'unknown' }).arrived).toEqual(['x'])
+    expect(outcome.arrived).toEqual(['own-hook', 'own-new.txt'])
+    expect(asked).toEqual(['own-hook', 'fine.txt', 'own-new.txt'])
+    // Made "just now" by its creation time (one a command set), or with none: looked at all the same.
+    expect(classify([change(FILE_ACTION.added, 34, 'own-reset.txt', NOW + 5_000)], {}, { arrival }).arrived).toEqual(['own-reset.txt'])
+    expect(classify([change(FILE_ACTION.added, 35, 'own-no-time.txt')], {}, { arrival }).arrived).toEqual(['own-no-time.txt'])
+    expect(classify([change(FILE_ACTION.added, 36, 'x', old)], {}, { arrival: () => 'unknown' }).arrived).toEqual(['x'])
+    // A fresh file that inherits is no arrival (nothing due).
+    expect(classify([change(FILE_ACTION.added, 37, 'made-here.txt', NOW)], {}, { arrival: () => 'inherits' })).toEqual({ moved: [], arrived: [], lookups: 1 })
   })
 
   it("an object that comes to a name under a protected path is looked at however new, and even when it was in the folder (a project's file moved into .git\\hooks has the project's write and no deny)", () => {
     const asked: string[] = []
     const protectedName = (name: string): boolean => name.toLowerCase().split('\\').includes('.git')
-    const outcome = classifyChanges([change(FILE_ACTION.renamedOld, 40, 'scripts\\hook.ps1'), change(FILE_ACTION.renamedNew, 40, '.git\\hooks\\pre-commit', NOW - 1000), change(FILE_ACTION.added, 41, '.git\\index.lock', NOW)], { exists: () => ({ state: 'names', names: [`${ROOT}\\.git\\hooks\\pre-commit`] }), inside: (path) => insideFolder(ROOT, path), budget: { left: 100 }, arrival: (_id, name) => (asked.push(name), name.endsWith('pre-commit') ? 'own' : 'inherits'), protectedName, nowMs: NOW })
+    const outcome = classifyChanges([change(FILE_ACTION.renamedOld, 40, 'scripts\\hook.ps1'), change(FILE_ACTION.renamedNew, 40, '.git\\hooks\\pre-commit', NOW - 1000), change(FILE_ACTION.added, 41, '.git\\index.lock', NOW)], { exists: () => ({ state: 'names', names: [`${ROOT}\\.git\\hooks\\pre-commit`] }), inside: (path) => insideFolder(ROOT, path), budget: { left: 100 }, arrival: (_id, name) => (asked.push(name), name.endsWith('pre-commit') ? 'own' : 'inherits'), protectedName })
     expect(outcome.moved).toEqual([])
     expect(outcome.arrived).toEqual(['.git\\hooks\\pre-commit'])
     expect(asked).toEqual(['.git\\hooks\\pre-commit', '.git\\index.lock'])
@@ -1127,20 +1132,85 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
 
   it('an object that comes to what may be a short (8.3) name is looked at too: what it is, its own names say', () => {
     const asked: string[] = []
-    classifyChanges([change(FILE_ACTION.renamedNew, 50, 'GIT~1\\hooks\\pre-commit', NOW)], { exists: () => ({ state: 'gone' }), inside: () => true, budget: { left: 10 }, arrival: (_id, name) => (asked.push(name), 'inherits'), nowMs: NOW })
+    classifyChanges([change(FILE_ACTION.renamedNew, 50, 'GIT~1\\hooks\\pre-commit', NOW)], { exists: () => ({ state: 'gone' }), inside: () => true, budget: { left: 10 }, arrival: (_id, name) => (asked.push(name), 'inherits') })
     expect(asked).toEqual(['GIT~1\\hooks\\pre-commit'])
   })
 
   it("tells a DACL as the folder gives it: the project's SID inherited, and under a protected path the group's deny inherited", () => {
     const project = 'S-1-4-1-2-3'
     const group = 'S-1-5-21-1-2-3-1010'
-    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})(A;ID;FA;;;SY)`, { projectSids: [project], groupSid: group, protectedHere: false })).toBe(true)
-    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;S-1-4-9-9-9)(A;ID;FA;;;SY)`, { projectSids: [project], groupSid: group, protectedHere: false })).toBe(false)
-    expect(inheritsHere(`D:AI(A;;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: false })).toBe(false)
-    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: true })).toBe(false)
-    expect(inheritsHere(`D:AI(D;ID;DCLCRPDTCRSD;;;${group})(A;ID;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: true })).toBe(true)
+    const person = 'S-1-5-21-1-2-3-1001'
+    const account = 'S-1-5-21-1-2-3-1011'
+    // What a file made in the project inherits from its folder (projectAces), owned by the sandbox account that made it.
+    const fresh = `D:AI(D;ID;WDWO;;;${group})(A;ID;0x1301bf;;;${group})(A;ID;0x1301bf;;;${project})(A;ID;RC;;;OW)(A;ID;RCWDWO;;;${person})(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;${person})`
+    const opts = { projectSids: [project], groupSid: group, accountSids: [account], protectedHere: false, owner: account }
+    expect(inheritsHere(fresh, opts)).toBe(true)
+    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})(A;ID;FA;;;SY)`, { projectSids: [project], groupSid: group, protectedHere: false, owner: person })).toBe(true)
+    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;S-1-4-9-9-9)(A;ID;FA;;;SY)`, { projectSids: [project], groupSid: group, protectedHere: false, owner: person })).toBe(false)
+    expect(inheritsHere(`D:AI(A;;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: false, owner: person })).toBe(false)
+    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: true, owner: person })).toBe(false)
+    expect(inheritsHere(`D:AI(D;ID;DCLCRPDTCRSDWDWO;;;${group})(A;ID;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: true, owner: person })).toBe(true)
     // The root's own deny (WRITE_DAC, WRITE_OWNER), which everything in the project inherits, is not a protected path's.
-    expect(inheritsHere(`D:AI(D;ID;WDWO;;;${group})(A;ID;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: true })).toBe(false)
+    expect(inheritsHere(`D:AI(D;ID;WDWO;;;${group})(A;ID;0x1301bf;;;${project})`, { projectSids: [project], groupSid: group, protectedHere: true, owner: person })).toBe(false)
+    // An unreadable DACL, or none (everything allowed), is not as the folder gives.
+    expect(inheritsHere('D:NO_ACCESS_CONTROL', opts)).toBe(false)
+    expect(inheritsHere('garbage(', opts)).toBe(false)
+  })
+
+  it('an entry that lets any command write, explicit or written with the inherited flag, is not as the folder gives (F-R6-ARRIVAL-2)', () => {
+    const project = 'S-1-4-1-2-3'
+    const group = 'S-1-5-21-1-2-3-1010'
+    const person = 'S-1-5-21-1-2-3-1001'
+    const account = 'S-1-5-21-1-2-3-1011'
+    const base = `(D;ID;WDWO;;;${group})(A;ID;0x1301bf;;;${group})(A;ID;0x1301bf;;;${project})(A;ID;RC;;;OW)(A;ID;FA;;;SY)(A;ID;FA;;;${person})`
+    const opts = { projectSids: [project], groupSid: group, accountSids: [account], protectedHere: false, owner: account }
+    expect(inheritsHere(`D:AI${base}`, opts)).toBe(true)
+    for (const extra of [
+      '(A;;FA;;;WD)', // Everyone, explicit (the review's case)
+      '(A;ID;FA;;;WD)', // Everyone, with a forged inherited flag
+      '(A;;0x2;;;WD)', // the write of data alone
+      '(A;;WD;;;WD)', // WRITE_DAC alone
+      '(A;;SD;;;WD)', // DELETE alone
+      '(A;;GW;;;WD)', // GENERIC_WRITE
+      '(A;;GA;;;WD)', // GENERIC_ALL
+      '(A;;FA;;;OW)', // OWNER RIGHTS, the owner a sandbox account
+      '(A;ID;0x1301bf;;;OW)',
+      '(A;ID;FA;;;S-1-5-5-0-123456)', // a logon session's
+      `(A;;FA;;;${account})`, // the sandbox account's
+      `(A;ID;0x1301bf;;;${account})`,
+      '(A;ID;0x1301bf;;;S-1-4-9-9-2)', // another project's SID, inherited (moved in from it)
+      '(A;;0x1301bf;;;S-1-4-9-9-2)',
+      `(A;;0x1301bf;;;${project})`, // this project's, explicit (stays on it past a new generation)
+      '(A;OICI;FA;;;CO)', // CREATOR OWNER carried down: what a command makes there would be its own
+    ]) {
+      expect(inheritsHere(`D:AI${extra}${base}`, opts), extra).toBe(false)
+    }
+    // OWNER RIGHTS' write on a file the person owns (not carried down) passes no command's check.
+    expect(inheritsHere(`D:AI(A;;FA;;;OW)${base}`, { ...opts, owner: person })).toBe(true)
+    // Reads alone for Everyone are fine.
+    expect(inheritsHere(`D:AI(A;;FR;;;WD)${base}`, opts)).toBe(true)
+    // Owned by a sandbox account without OWNER RIGHTS' entry: the owner could change its permissions.
+    expect(inheritsHere(`D:AI(D;ID;WDWO;;;${group})(A;ID;0x1301bf;;;${project})(A;ID;FA;;;SY)`, opts)).toBe(false)
+    expect(inheritsHere(`D:AI(D;ID;WDWO;;;${group})(A;ID;0x1301bf;;;${project})(A;ID;FA;;;SY)`, { ...opts, owner: undefined })).toBe(false)
+  })
+
+  it("under a protected path, the group's denies must cover the whole protected mask and come before any allow that lets a command write", () => {
+    const project = 'S-1-4-1-2-3'
+    const group = 'S-1-5-21-1-2-3-1010'
+    const person = 'S-1-5-21-1-2-3-1001'
+    const opts = { projectSids: [project], groupSid: group, protectedHere: true, owner: person }
+    const rest = `(A;ID;0x1301bf;;;${group})(A;ID;0x1301bf;;;${project})(A;ID;RC;;;OW)(A;ID;FA;;;SY)`
+    // As Fieldbook gives a .git's contents: the path's deny (0xd0156), then the root's.
+    expect(inheritsHere(`D:AI(D;ID;0xd0156;;;${group})(D;ID;WDWO;;;${group})${rest}`, opts)).toBe(true)
+    // Split over two denies (the path's write deny and the root's WRITE_DAC/WRITE_OWNER): covered.
+    expect(inheritsHere(`D:AI(D;ID;0x10156;;;${group})(D;ID;WDWO;;;${group})${rest}`, opts)).toBe(true)
+    // A partial mask (the write of data alone, the review's 0x6): not covered.
+    expect(inheritsHere(`D:AI(D;ID;0x6;;;${group})(D;ID;WDWO;;;${group})${rest}`, opts)).toBe(false)
+    // The deny after an allow that lets the group or the project write: it takes nothing away.
+    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${group})(D;ID;0xd0156;;;${group})(A;ID;0x1301bf;;;${project})(A;ID;RC;;;OW)`, opts)).toBe(false)
+    expect(inheritsHere(`D:AI(A;ID;0x1301bf;;;${project})(D;ID;0xd0156;;;${group})(A;ID;RC;;;OW)`, opts)).toBe(false)
+    // The review's fixture: explicit Everyone Full, the expected inherited allow and a write-data deny.
+    expect(inheritsHere(`D:AI(A;;FA;;;WD)(A;ID;0x6;;;${project})(D;ID;0x6;;;${group})`, opts)).toBe(false)
   })
 })
 
@@ -1322,15 +1392,30 @@ describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)
     access.close()
   })
 
+  it("tells the watch of a folder the projects recorded inside it, with their SIDs: what is made in one inherits that project's, not the outer folder's", async () => {
+    const inner = `${PROJECT}\\packages\\app`
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [inner]: BEFORE })
+    const { access, watches } = keeper(backend, { runningCommands: async () => [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.started(inner, 's2')
+    const innerSid = access.record.projects.find((project) => project.real === inner)?.ids.projectSid
+    expect(innerSid).toBeDefined()
+    expect(watches.events(PROJECT)?.expected?.()?.nested).toEqual([{ root: inner, projectSids: [innerSid] }])
+    expect(watches.events(inner)?.expected?.()?.nested).toEqual([])
+    access.close()
+  })
+
   it('something moved in with permissions of its own (an arrival) renews the folder like a move out', async () => {
     const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
-    const { access, watches, logs } = keeper(backend, { runningCommands: async () => [] })
+    const { access, watches, logs } = keeper(backend, { runningCommands: async () => [], accountSids: ['S-1-5-21-1-2-3-1011', 'S-1-5-21-1-2-3-1012'] })
     await access.open()
     await access.started(PROJECT, 's1')
     const one = generation(access)
-    // What the watch asks to tell an arrival by: the folder's project SID and group, and the protected names.
+    // What the watch asks to tell an arrival by: the folder's project SID, the group, the sandbox accounts (an entry
+    // for one lets its commands write), the projects recorded inside it (none here), and the protected names.
     const events = watches.events(PROJECT)
-    expect(events?.expected?.()).toEqual({ projectSids: [projectWriteSid(PROJECT, one)], groupSid: GROUP })
+    expect(events?.expected?.()).toEqual({ projectSids: [projectWriteSid(PROJECT, one)], groupSid: GROUP, accountSids: ['S-1-5-21-1-2-3-1011', 'S-1-5-21-1-2-3-1012'], nested: [] })
     expect(['.git\\hooks\\pre-commit', '.husky\\x', 'sub\\.GIT\\config', 'App.code-workspace'].map((name) => events?.protectedName?.(name))).toEqual([true, true, true, true])
     expect(['src\\a.ts', 'sub\\.husky\\x'].map((name) => events?.protectedName?.(name))).toEqual([false, false])
     await access.stopped(PROJECT, 's1')

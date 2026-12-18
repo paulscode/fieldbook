@@ -48,9 +48,10 @@
 // the person moves it out), and only one still on the volume under a name outside the folder counts (moved out), its
 // names read from the object itself; a delete, a rename or a move inside the folder, an editor's save, a hard link's
 // name removed while its other names are in the folder count for nothing. Out of a `.git` too (no exemption: the
-// note's name is not to be trusted). An object that comes in made elsewhere (older than ARRIVAL_AGE_MS), or to a name
-// under a protected path (wherever from), is looked at: with permissions other than the folder gives (the project's
-// SID inherited, and the deny under a protected path) it makes the folder due too. A move out or in seen while a
+// note's name is not to be trusted). Every object that comes to a name in it is looked at (its creation time is no guide:
+// a command can set it), but one moved inside the folder in the same batch, unless to a name under a protected path:
+// with permissions other than the folder gives (move-watch.ts inheritsHere: the project's SID inherited, no entry that
+// lets any command write it otherwise, and the deny under a protected path) it makes the folder due too. A move out or in seen while a
 // session works there makes the folder due once that session ends; one seen while idle, MOVE_SETTLE_MS after the
 // moves (MOVE_SETTLE_MOST_MS at most); the second and later of an idle spell no sooner than ROTATE_EVERY_MS after the
 // one before, doubling up to IDLE_BACKOFF_MOST times (#idleDueAt); and a session that begins while one is due renews
@@ -112,6 +113,7 @@ import { commandLabel, WINDOWS_ACCESS_CODES, windowsAccessMessage } from './word
 import type { OlderCommand, StopOutcome, UnwatchedFolders, WindowsCommandNotes } from './older-commands.ts'
 import type { MoveEvents, MoveWatch } from './acl-native.ts'
 import { parseWindowsCommandLine, windowsProcesses } from '../agent/windows-processes.ts'
+import { insideFolder } from './move-watch.ts'
 
 /** The control request a window sends for "Forget this folder" (the supervisor answers it; forgetWindowsFolder asks). */
 export const WINDOWS_FORGET_REQUEST = 'windows-forget'
@@ -796,6 +798,8 @@ export class WindowsProjectAccess {
   readonly #reals = new Map<string, Promise<string>>()
   #record: AccessRecord = EMPTY_RECORD
   #ids: Promise<{ readonly groupSid: string; readonly personSid: string; readonly accountSids?: readonly string[] }> | undefined
+  /** The sandbox accounts' SIDs, as #ids said last (the watch's arrival check asks for them at once). */
+  #accountSids: readonly string[] = []
   #saving: Promise<void> = Promise.resolve()
   /** The supervisor is stopping (close): no new generation is begun. */
   #closed = false
@@ -1126,9 +1130,14 @@ export class WindowsProjectAccess {
         wanted: () => state.moved === undefined,
         // The folder's SIDs a thing in it may inherit now: the generation's, the one being given (while Windows
         // carries it down, what is made meanwhile may have either), and those held for older commands.
+        // The sandbox accounts (an entry for one lets its commands write), and each other recorded project inside this
+        // one, whose own SIDs what is in it inherits instead.
         expected: () => {
           const record = this.#find(state.real)
-          return record === undefined ? undefined : { projectSids: [record.ids.projectSid, ...(record.pendingProjectSid === undefined ? [] : [record.pendingProjectSid]), ...(record.held ?? []).map((entry) => entry.sid)], groupSid: record.ids.groupSid }
+          if (record === undefined) return undefined
+          const sidsOf = (project: ProjectRecord): string[] => [project.ids.projectSid, ...(project.pendingProjectSid === undefined ? [] : [project.pendingProjectSid]), ...(project.held ?? []).map((entry) => entry.sid)]
+          const nested = this.#record.projects.filter((project) => keyOf(project.real) !== keyOf(state.real) && insideFolder(state.real, project.real)).map((project) => ({ root: project.real, projectSids: sidsOf(project) }))
+          return { projectSids: sidsOf(record), groupSid: record.ids.groupSid, accountSids: this.#accountSids, nested }
         },
         protectedName: protectedInProject,
       })
@@ -1647,6 +1656,7 @@ export class WindowsProjectAccess {
     try {
       this.#ids ??= this.#options.ids()
       group = await this.#ids
+      this.#accountSids = group.accountSids ?? []
     } catch (error) {
       this.#ids = undefined
       await this.#failed(real, `the sandbox's group could not be found (${messageOf(error)})`)

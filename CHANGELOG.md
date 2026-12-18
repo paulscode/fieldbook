@@ -24,7 +24,9 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   folders moved out of a folder stay writable by that folder's commands until its permissions are next renewed: what
   you move out while a turn works there, until that turn ends and I have renewed the folder (seconds; under a minute
   for a big one), and what you move out while no turn runs there is renewed away before the next turn's commands run;
-  what is moved in with permissions of its own, or into `.git` or another protected name, renews it too; every four
+  what is moved in with permissions of its own, or into `.git` or another protected name, renews it too (I look at
+  everything that comes in, whatever its creation time says, and count as its own any entry that would let any
+  command write it, or, under a protected name, a deny that does not cover every write); every four
   hours it is renewed anyway once idle a minute; where I cannot watch a folder (not NTFS on this computer: a share,
   FAT, a ReFS Dev Drive) doctor says so and the setting fieldbook.windows.unwatchedFolders chooses: renew before the
   commands of the first turn after an idle spell run (the default; that turn waits while the whole folder is walked)
