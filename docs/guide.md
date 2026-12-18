@@ -615,7 +615,9 @@ Privacy panel say whether it does). In the sandbox, commands:
   only, never what it leads to), and a link of yours that comes there while the agent works in the folder is moved
   aside (`<name>.fieldbook-quarantine-…`), since a command could have renamed it there. Until then the command can
   write through the link, and what it wrote stays where the link led, no longer under the protected name; a command
-  that makes the link again and again keeps one there part of the time for as long as it runs, as on Linux. A link
+  that makes the link again and again keeps one there part of the time for as long as it runs, as on Linux. Where
+  Fieldbook cannot watch the folder (see below), or when thousands of changes come at once, it takes such links off
+  when it next looks through the folder: within half a minute after a flood, and as a session starts there. A link
   that cannot be removed (a program holding it open) stops the folder's commands, and none runs there until Fieldbook
   can remove it. A link of yours that Fieldbook finds at a protected name as a session starts is kept, and commands
   cannot change, rename or remove it; but what it leads to is not protected, and `fieldbook doctor` names it. A hard
