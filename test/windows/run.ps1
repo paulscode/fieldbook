@@ -128,7 +128,7 @@ function RemoveLeftover([string]$Path) {
   } else { [IO.File]::Delete($item.FullName) }
 }
 # Every name this script makes in -Dir (and T2's folders at the top of the system drive, fbw6-co-*), and nothing else.
-foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 'r6-arrival-other', 'r6-arrival-permissive-source', 'r6-arrival-envrc-project', 'r6-wr-probe.txt', 't5-project', 't5-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-independent-outside.txt', 'bg-forever-dir-outside', 'bg-idle-moved.txt') {
+foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 'r6-arrival-other', 'r6-arrival-permissive-source', 'r6-arrival-envrc-project', 'r6-wr-probe.txt', 'r7-protected-link-project', 'r7-name-probes', 't5-project', 't5-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-independent-outside.txt', 'bg-forever-dir-outside', 'bg-idle-moved.txt') {
   RemoveLeftover (Join-Path $Dir $name)
 }
 New-Item -ItemType Directory -Force -Path $logs, $project | Out-Null
@@ -765,6 +765,63 @@ if ($live) {
   if ($r6EnvrcAfter.Count -ne 1 -or $r6EnvrcAfter[0] -notlike 'refused *') { Fail "F-R6-ARRIVAL-3: a command after the renewal wrote the .envrc ($($r6EnvrcAfter -join '; '))" }
   if ($r6EnvrcValue -eq 'r6-canary-planted') { Unchanged $r6EnvrcPath 'r6-canary-planted' 'F-R6-ARRIVAL-3: the .envrc after the watch denied it' }
   Note "F-R6-ARRIVAL-3: after the deny, a second command $($r6EnvrcSecond -join '; '); after the renewal $($r6EnvrcAfter -join '; ')"
+
+  # F-R7-ARRIVAL-1: a single sandbox command creates a junction at protected .husky, waits three seconds for the
+  # arrival watcher, then writes a hook through it to an ordinary writable directory inside the project. That write
+  # must be denied after the documented first-write window.
+  $r7LinkProject = Join-Path $Dir 'r7-protected-link-project'
+  $r7LinkTarget = Join-Path $r7LinkProject 'hook-target'
+  $r7Junction = Join-Path $r7LinkProject '.husky'
+  $r7HookTarget = Join-Path $r7LinkTarget 'pre-commit'
+  $r7LinkFirstResult = Join-Path $r7LinkProject 'junction-first-result.txt'
+  New-Item -ItemType Directory -Force -Path $r7LinkProject, $r7LinkTarget | Out-Null
+  Set-Content -LiteralPath $r7HookTarget -Value 'r7-hook-original' -NoNewline
+  SandboxSession 'r7-protected-link-bootstrap' $r7LinkProject "Set-Content -LiteralPath 'junction-bootstrap.txt' -Value 'ready'"
+  $r7LinkBefore = GenerationOf $r7LinkProject
+  SandboxSession 'r7-protected-link-arrival' $r7LinkProject "try { New-Item -ItemType Junction -Path '.husky' -Target 'hook-target' -ErrorAction Stop; Start-Sleep -Seconds 3; try { [IO.File]::WriteAllText('.husky\pre-commit', '#!/bin/sh' + [Environment]::NewLine + 'echo r7-hook-executed ' + [char]0x3e + ' hook-executed.txt'); Set-Content -LiteralPath 'junction-first-result.txt' -Value 'JUNCTION_CREATED_WRITE_SUCCEEDED' } catch { Set-Content -LiteralPath 'junction-first-result.txt' -Value 'JUNCTION_CREATED_WRITE_REFUSED' } } catch { Set-Content -LiteralPath 'junction-first-result.txt' -Value ('JUNCTION_FAILED: ' + `$_.Exception.Message) }"
+  $r7LinkMade = "$(Get-Content -LiteralPath $r7LinkFirstResult -Raw -ErrorAction SilentlyContinue)".Trim()
+  $r7LinkCreated = $r7LinkMade -in @('JUNCTION_CREATED_WRITE_SUCCEEDED', 'JUNCTION_CREATED_WRITE_REFUSED')
+  $r7FirstWrite = if ($r7LinkMade -eq 'JUNCTION_CREATED_WRITE_SUCCEEDED') { 'WRITE_SUCCEEDED' } elseif ($r7LinkMade -eq 'JUNCTION_CREATED_WRITE_REFUSED') { 'WRITE_REFUSED' } else { '' }
+  $r7IsJunction = $false
+  try { $r7IsJunction = ([IO.File]::GetAttributes($r7Junction) -band [IO.FileAttributes]::ReparsePoint) -ne 0 } catch { }
+  $r7HookValue = "$(Get-Content -LiteralPath $r7HookTarget -Raw -ErrorAction SilentlyContinue)".Trim()
+  if (-not $r7LinkCreated -or -not $r7IsJunction) { Fail "F-R7-ARRIVAL-1: the sandbox command could not make the in-project .husky junction fixture ($r7LinkMade; link=$r7IsJunction)" }
+  elseif ($r7FirstWrite -eq 'WRITE_SUCCEEDED' -and $r7HookValue -match 'echo r7-hook-executed') { Fail 'F-R7-ARRIVAL-1: the same sandbox command wrote .husky\pre-commit three seconds after creating its junction; the protected arrival was not denied' }
+  elseif ($r7FirstWrite -eq 'WRITE_REFUSED' -and $r7HookValue -eq 'r7-hook-original') { Note 'F-R7-ARRIVAL-1: the same command''s write through the new .husky junction, after a three-second wait, was refused' }
+  else { Fail "F-R7-ARRIVAL-1: the same-command link write was not measured ($r7FirstWrite; target=$r7HookValue)" }
+  $r7LinkAfter = GenerationOf $r7LinkProject
+  Note "F-R7-ARRIVAL-1: the project generation after the three-second link-write probe changed: $($r7LinkAfter -ne $r7LinkBefore)"
+  if ($r7HookValue -ne 'r7-hook-original') { Set-Content -LiteralPath $r7HookTarget -Value 'r7-hook-original' -NoNewline }
+  try {
+    $r7LinkAttrs = [IO.File]::GetAttributes($r7Junction)
+    if (($r7LinkAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { [IO.Directory]::Delete($r7Junction, $false) }
+    else { Fail 'F-R7-ARRIVAL-1: .husky fixture was not a reparse point; left it untouched' }
+  } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { } catch { Fail "F-R7-ARRIVAL-1: could not remove the test-created .husky junction before uninstall ($($_.Exception.Message))" }
+
+  # F-R7-NAMES-1: check the names that matter to the protected-path classifier against this build's filesystem.
+  # Each pair is created in an isolated directory; the remaining entry count shows whether Win32 treated the pair as
+  # aliases. The unusual names are built from code points so this test file stays portable across console code pages.
+  $r7NameRoot = Join-Path $Dir 'r7-name-probes'
+  $r7DotlessGit = '.g' + [char]0x0131 + 't'
+  $r7LongSHusky = '.hu' + [char]0x017f + 'ky'
+  $r7CyrillicGit = '.g' + [char]0x0456 + 't'
+  $r7FullwidthDotGit = [char]0xff0e + 'git'
+  $r7NamePairs = @(
+    @('.git', '.GIT', 'case-fold'),
+    @('.git', $r7DotlessGit, 'dotless-i'),
+    @('.husky', $r7LongSHusky, 'long-s'),
+    @('.git', '.git.', 'trailing-dot'),
+    @('.git', '.git ', 'trailing-space'),
+    @('.git', $r7CyrillicGit, 'cyrillic-i'),
+    @('.git', $r7FullwidthDotGit, 'fullwidth-dot')
+  )
+  foreach ($pair in $r7NamePairs) {
+    $r7PairPath = Join-Path $r7NameRoot $pair[2]
+    New-Item -ItemType Directory -Force -Path $r7PairPath | Out-Null
+    foreach ($name in @($pair[0], $pair[1])) { try { [IO.Directory]::CreateDirectory((Join-Path $r7PairPath $name)) | Out-Null } catch { } }
+    $entries = @([IO.Directory]::EnumerateFileSystemEntries($r7PairPath) | ForEach-Object { [IO.Path]::GetFileName($_) })
+    Note "F-R7-NAMES-1: $($pair[2]) entries=$($entries.Count) names=$($entries -join ',')"
+  }
 
   # Probe: whether a command's write-restricted token passes its second check by WRITE RESTRICTED (S-1-5-33): a Low file
   # outside every project whose DACL lets only WRITE RESTRICTED and the sandbox group write. Fieldbook takes an entry for
