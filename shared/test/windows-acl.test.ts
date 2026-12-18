@@ -24,6 +24,11 @@ function grantUnmappedSid(path: string, sid: string): ReturnType<typeof spawnSyn
   return spawnSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8' })
 }
 
+/** Whether a DACL (SDDL, as Windows writes it: rights in letters or a number) denies GROUP every right of a protected path. */
+function deniesProtected(sddl: string | undefined): boolean {
+  return (parseSddl(sddl ?? '').dacl?.aces ?? []).some((entry) => entry.type === 'D' && normalSid(entry.sid) === normalSid(GROUP) && entry.mask !== undefined && (entry.mask & RIGHTS.protectedPath) === RIGHTS.protectedPath)
+}
+
 const cleanup: (() => void)[] = []
 afterEach(() => {
   for (const step of cleanup.splice(0)) step()
@@ -2543,7 +2548,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     await addToPath(backend, kept, aces, undefined, { root: project, link: true })
     const opened = await backend.open?.(kept, { root: project, link: true })
     try {
-      expect(await opened?.read()).toContain(`(D;;0xd0156;;;${GROUP})`)
+      expect(deniesProtected(await opened?.read())).toBe(true)
     } finally {
       opened?.close()
     }
@@ -2577,7 +2582,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect([...arrived].sort()).toEqual([['.envrc', true], ['.husky', true]])
     // The deny project-access.ts gives .envrc (#denyPath): through that name, on the file, which plain.txt is too.
     await addToPath(backend, join(project, '.envrc'), protectedAces({ path: join(project, '.envrc'), kind: 'top', directory: false }, GROUP), undefined, { root: project })
-    expect(await backend.read(plain)).toMatch(new RegExp(`\\(D;;0xd0156;;;${GROUP}\\)`))
+    expect(deniesProtected(await backend.read(plain))).toBe(true)
   }, 120_000)
 
   it('probe: whether NTFS takes .gıt (dotless i) and .huſky (long s) for .git and .husky, said in the log', () => {
