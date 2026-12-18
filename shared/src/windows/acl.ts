@@ -645,11 +645,16 @@ export async function settleObjects(backend: AclBackend, real: string, objects: 
               continue
             }
             if (!own.some((entry) => passesIntoProject(entry, accounts))) continue
-            const aces = own.flatMap((entry) => {
+            const rewritten = own.flatMap((entry) => {
               if (!ALLOW_TYPES.has(entry.type)) return [entry]
               const sid = insteadOf(entry, personSid, accounts)
               return sid === undefined ? [] : [sid === entry.sid ? entry : copiedAs(entry, sid)]
             })
+            // Under a protected path, an entry of its own that still lets a write (Everyone's become Authenticated
+            // Users', which the commands' token holds in its first check) would come before the deny it inherits, and so
+            // pass: the group's deny is given to it as its own, first (put back at Forget with the rest).
+            const deny = groupSids[0] !== undefined && inProtectedPath(real, path) && rewritten.some((entry) => allowsWrite(entry) && normalSid(entry.sid) !== normalSid(personSid) && !groups.has(normalSid(entry.sid))) ? [ace('D', [], RIGHTS.protectedPath, groupSids[0])] : []
+            const aces = [...deny, ...rewritten]
             const written = aclText('D', { flags: dacl.flags, aces })
             const recorded = inner.get(path.toLowerCase())
             inner.set(path.toLowerCase(), { path, identity: target.identity?.(), before: recorded?.before ?? aclText('D', { flags: dacl.flags, aces: own }), written })
@@ -749,8 +754,24 @@ export function linkedFileAce(groupSid: string): Ace {
 
 /** Whether a name at the top of a project is one other programs run what is in (any case: NTFS does not tell). */
 export function isProtectedAtTop(name: string): boolean {
-  const lower = name.toLowerCase()
-  return PROTECTED_IN_PROJECTS.some((protectedName) => protectedName.toLowerCase() === lower) || WORKSPACE_FILE.test(name)
+  return PROTECTED_IN_PROJECTS.some((protectedName) => sameNameOnWindows(protectedName, name)) || WORKSPACE_FILE.test(name)
+}
+
+/** Whether a path in a project is, or is in, one of its protected paths (a `.git` at any depth, or a protected name at its top). */
+export function inProtectedPath(real: string, path: string): boolean {
+  const lower = real.replace(/[\\/]+$/, '').toLowerCase()
+  if (!path.toLowerCase().startsWith(`${lower}\\`)) return false
+  const segments = path.slice(lower.length + 1).split(/[\\/]+/).filter((segment) => segment !== '')
+  return segments.some((segment) => sameNameOnWindows(segment, '.git')) || (segments[0] !== undefined && isProtectedAtTop(segments[0]))
+}
+
+/**
+ * Whether two names are one to Windows (NTFS compares names upper-cased by its own table): upper-cased here as
+ * JavaScript does, which takes the dotless ı to I and the long ſ to S as well, so that `.gıt` or `.huſky` is taken as
+ * the name it may be to NTFS (a probe on CI says whether it is; taking it so where it is not only protects one more).
+ */
+export function sameNameOnWindows(a: string, b: string): boolean {
+  return a.toUpperCase() === b.toUpperCase()
 }
 
 /** What a scan found. */
@@ -854,7 +875,7 @@ export async function scanProject(project: string, { fs = nodeScanFs, join = win
     for (const entry of entries) {
       if (entry.link) continue
       const path = join(next.folder, entry.name)
-      if (entry.name.toLowerCase() === '.git') {
+      if (sameNameOnWindows(entry.name, '.git')) {
         add({ path, kind: 'git', directory: entry.directory })
         for (const holder of [...next.chain, next.folder]) add({ path: holder, kind: 'holder', directory: true })
         continue
@@ -893,7 +914,7 @@ export async function lookThrough(project: string, { fs = nodeScanFs, join = win
   // The folders from the project's own down to this one, or `undefined` for one in a `.git` (not the scan's).
   const chainOf = (folder: string): string[] | undefined => {
     const parts = folder.length > project.length ? folder.slice(project.length + 1).split(separator) : []
-    if (parts.some((part) => part.toLowerCase() === '.git')) return undefined
+    if (parts.some((part) => sameNameOnWindows(part, '.git'))) return undefined
     const chain = [project]
     for (const part of parts) chain.push(join(chain.at(-1) ?? project, part))
     return chain
@@ -909,7 +930,7 @@ export async function lookThrough(project: string, { fs = nodeScanFs, join = win
     for (const entry of entries) {
       if (entry.link) continue
       const path = join(folder, entry.name)
-      if (entry.name.toLowerCase() === '.git') {
+      if (sameNameOnWindows(entry.name, '.git')) {
         add({ path, kind: 'git', directory: entry.directory })
         for (const holder of chain) add({ path: holder, kind: 'holder', directory: true })
         continue
@@ -1085,6 +1106,17 @@ export interface AclBackend {
    * volume is not there (a drive unplugged) or cannot be told. Where the backend can tell.
    */
   exists?(identity: string, near: string): Promise<'present' | 'gone' | 'unknown'>
+}
+
+/** A path's DACL and label (SDDL) and its owner where the backend tells it, opened as `open` does (relative to `root`, never through a link). */
+export async function readSecurityOf(backend: AclBackend, path: string, root: string): Promise<{ readonly security: string; readonly owner: string | undefined }> {
+  return withTarget(backend, path, { root }, async (target) => {
+    const both = target.readWithOwner === undefined ? undefined : await target.readWithOwner().catch(() => undefined)
+    if (both !== undefined) return both
+    const security = await target.read()
+    const owner = target.owner === undefined ? undefined : await target.owner().catch(() => undefined)
+    return { security, owner }
+  })
 }
 
 async function withTarget<T>(backend: AclBackend, path: string, options: { readonly root?: string | undefined } | undefined, body: (target: AclTarget) => Promise<T>): Promise<T> {

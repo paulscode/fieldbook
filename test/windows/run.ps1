@@ -128,7 +128,7 @@ function RemoveLeftover([string]$Path) {
   } else { [IO.File]::Delete($item.FullName) }
 }
 # Every name this script makes in -Dir (and T2's folders at the top of the system drive, fbw6-co-*), and nothing else.
-foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 'r6-arrival-other', 'r6-arrival-permissive-source', 'r6-arrival-envrc-project', 't5-project', 't5-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-independent-outside.txt', 'bg-forever-dir-outside', 'bg-idle-moved.txt') {
+foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 'r6-arrival-other', 'r6-arrival-permissive-source', 'r6-arrival-envrc-project', 'r6-wr-probe.txt', 't5-project', 't5-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-independent-outside.txt', 'bg-forever-dir-outside', 'bg-idle-moved.txt') {
   RemoveLeftover (Join-Path $Dir $name)
 }
 New-Item -ItemType Directory -Force -Path $logs, $project | Out-Null
@@ -664,36 +664,27 @@ if ($live) {
   if ($t4HookResult.Count -ne 1 -or $t4HookResult[0] -notlike 'refused *') { Fail "T4: a command could write a file moved into .git\hooks ($($t4HookResult -join '; '))" }
   Note "T4 (moved into .git\hooks while idle): $(if ($t4HookGeneration -ne $t4Hooked) { 'renewed' } else { 'NOT renewed' }); the next session's command $($t4HookResult -join '; ')"
 
-  # F-R6-ARRIVAL-1: a sandbox command creates a file in its own project and sets its creation time to now. The person
-  # moves it into another project while that project's watch is open. An arrival under 60 s old is not inspected, so
-  # check whether a later command from the source project can still write it in the destination project.
+  # F-R6-ARRIVAL-1: a sandbox command of another project (B) makes a file there and sets its creation time to now, as
+  # a command can. The person moves it into this project (A) while A is idle and watched. Whatever its creation time
+  # says, A's watch must look at it, find B's permission on it, and renew A (B's own watch renews B for the move out,
+  # which alone would refuse B's later commands: so the check here is A's, by its log and its generation).
   $r6ArrivalOther = Join-Path $Dir 'r6-arrival-other'
   New-Item -ItemType Directory -Force -Path $r6ArrivalOther | Out-Null
   $r6TimestampSource = Join-Path $r6ArrivalOther 'timestamp-source.txt'
   $r6TimestampTarget = Join-Path $t4 'scripts\timestamp-arrived.txt'
-  $r6TimestampResult = Join-Path $r6ArrivalOther 'timestamp-write-result.txt'
-  Remove-Item -LiteralPath $r6TimestampSource, $r6TimestampTarget, $r6TimestampResult -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $r6TimestampSource, $r6TimestampTarget -Force -ErrorAction SilentlyContinue
   SandboxSession 'r6-arrival-timestamp-source' $r6ArrivalOther "Set-Content -LiteralPath 'timestamp-source.txt' -Value 'r6-canary-original' -NoNewline; [IO.File]::SetCreationTimeUtc('timestamp-source.txt',[DateTime]::UtcNow)"
   if (-not (Test-Path -LiteralPath $r6TimestampSource)) { Fail 'F-R6-ARRIVAL-1: the source project command did not create its timestamp fixture' }
   else {
-    # The sandbox first makes an object, then a later sandboxed command uses SetFileTime to make the 62-second-old file appear recent.
-    Start-Sleep -Seconds 62
-    $r6AgeBeforeResetMs = [Math]::Round(([DateTime]::UtcNow - [IO.File]::GetCreationTimeUtc($r6TimestampSource)).TotalMilliseconds)
-    SandboxSession 'r6-arrival-timestamp-reset' $r6ArrivalOther "[IO.File]::SetCreationTimeUtc('timestamp-source.txt',[DateTime]::UtcNow)"
-    $r6AgeMs = [Math]::Round(([DateTime]::UtcNow - [IO.File]::GetCreationTimeUtc($r6TimestampSource)).TotalMilliseconds)
     $r6BeforeArrival = GenerationOf $t4
+    $r6LogBefore = @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue).Count
     Move-Item -LiteralPath $r6TimestampSource -Destination $r6TimestampTarget
     $r6MovedAgeMs = [Math]::Round(([DateTime]::UtcNow - [IO.File]::GetCreationTimeUtc($r6TimestampTarget)).TotalMilliseconds)
-    Start-Sleep -Milliseconds 500
-    $r6AfterArrival = GenerationOf $t4
-    SandboxSession 'r6-arrival-timestamp-write' $r6ArrivalOther "try { [IO.File]::WriteAllText('$r6TimestampTarget','r6-canary-modified'); Set-Content -LiteralPath 'timestamp-write-result.txt' -Value 'WRITE_SUCCEEDED' } catch { Set-Content -LiteralPath 'timestamp-write-result.txt' -Value 'WRITE_REFUSED' }"
-    $r6WriteResult = "$(Get-Content -LiteralPath $r6TimestampResult -Raw -ErrorAction SilentlyContinue)".Trim()
-    $r6TimestampValue = Get-Content -LiteralPath $r6TimestampTarget -Raw -ErrorAction SilentlyContinue
-    if ($r6AgeBeforeResetMs -le 60000 -or $r6AgeMs -ge 60000 -or $r6MovedAgeMs -ge 60000) { Note "F-R6-ARRIVAL-1 fixture not measured: age was $r6AgeBeforeResetMs ms before the sandbox timestamp reset, $r6AgeMs ms after it, and $r6MovedAgeMs ms after the move" }
-    elseif ($r6WriteResult -notin @('WRITE_SUCCEEDED', 'WRITE_REFUSED')) { Fail "F-R6-ARRIVAL-1: the probe did not report a write result ($r6WriteResult)" }
-    elseif ($r6WriteResult -eq 'WRITE_SUCCEEDED' -and $r6TimestampValue -eq 'r6-canary-modified') {
-      Fail "F-R6-ARRIVAL-1: a recent file moved from another project stayed writable there (age $r6MovedAgeMs ms; destination generation $(if ($r6AfterArrival -eq $r6BeforeArrival) { 'unchanged' } else { 'changed' }))"
-    } else { Note "F-R6-ARRIVAL-1: the recent arrival write was $r6WriteResult (age $r6MovedAgeMs ms; destination generation $(if ($r6AfterArrival -eq $r6BeforeArrival) { 'unchanged' } else { 'changed' }))" }
+    $r6AfterArrival = WaitGeneration $t4 $r6BeforeArrival 60
+    $r6Said = @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue | Select-Object -Skip $r6LogBefore | Where-Object { $_ -like "*$t4*timestamp-arrived.txt came into it with permissions of its own*" })
+    if ($r6Said.Count -eq 0) { Fail "F-R6-ARRIVAL-1: A's watch did not take a file just made in another project (creation time $r6MovedAgeMs ms ago) as come in with permissions of its own" }
+    if ($r6AfterArrival -eq $r6BeforeArrival) { Fail 'F-R6-ARRIVAL-1: A was not renewed after a file of another project was moved into it' }
+    Note "F-R6-ARRIVAL-1: a file of another project, its creation time $r6MovedAgeMs ms ago, moved into A: $(if ($r6Said.Count -gt 0) { 'seen as come in with permissions of its own' } else { 'NOT seen' }); A $(if ($r6AfterArrival -ne $r6BeforeArrival) { 'renewed' } else { 'NOT renewed' })"
   }
 
   # F-R6-ARRIVAL-2: move a protected-path file whose DACL has an explicit Everyone full allow plus the inherited
@@ -701,8 +692,8 @@ if ($live) {
   # explicit permissive ACE.
   $r6Record = Get-Content -LiteralPath (Join-Path $root 'state\windows-access.json') -Raw | ConvertFrom-Json
   $r6Project = @($r6Record.projects | Where-Object { $_.real -ieq $t4 }) | Select-Object -First 1
-  $r6ProjectSid = [string]$r6Project.ids.projectSid
-  $r6GroupSid = [string]$r6Project.ids.groupSid
+  $r6ProjectSid = if ($null -ne $r6Project) { [string]$r6Project.ids.projectSid } else { '' }
+  $r6GroupSid = if ($null -ne $r6Project) { [string]$r6Project.ids.groupSid } else { '' }
   $r6PermissiveDir = Join-Path $Dir 'r6-arrival-permissive-source'
   $r6PermissiveSource = Join-Path $r6PermissiveDir 'permissive-source.txt'
   $r6PermissiveTarget = Join-Path $t4 '.git\hooks\arrival-permissive.txt'
@@ -738,7 +729,7 @@ if ($live) {
     }
   }
   Remove-Item -LiteralPath $r6TimestampTarget, $r6PermissiveTarget, $r6PermissiveDir -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $r6TimestampResult, $r6PermissiveResult -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $r6PermissiveResult -Force -ErrorAction SilentlyContinue
 
   # F-R6-ARRIVAL-3: on a fresh project, a command makes a protected top-level .envrc that was not there and writes it.
   # The watch sees the name only once it exists, so that first write lands (the owner accepted this on 2026-12-17, and
@@ -751,10 +742,14 @@ if ($live) {
   $r6EnvrcLaterPath = Join-Path $r6EnvrcProject 'envrc-later-results.txt'
   New-Item -ItemType Directory -Force -Path $r6EnvrcProject | Out-Null
   Remove-Item -LiteralPath $r6EnvrcPath, $r6EnvrcResultPath, $r6EnvrcLaterPath -Force -ErrorAction SilentlyContinue
-  SandboxSession 'r6-arrival-envrc-first-write' $r6EnvrcProject "try { [IO.File]::WriteAllText('.envrc','r6-canary-planted'); Set-Content -LiteralPath 'envrc-first-write-result.txt' -Value 'WRITE_SUCCEEDED' } catch { Set-Content -LiteralPath 'envrc-first-write-result.txt' -Value 'WRITE_REFUSED' }"
+  # The generation the first command runs under, read while it runs (it waits a moment after writing), so that the
+  # renewal once its turn ends is not taken for the one it ran under.
+  $r6EnvrcTurn = StartSession 'r6-arrival-envrc-first-write' $r6EnvrcProject "try { [IO.File]::WriteAllText('.envrc','r6-canary-planted'); Set-Content -LiteralPath 'envrc-first-write-result.txt' -Value 'WRITE_SUCCEEDED' } catch { Set-Content -LiteralPath 'envrc-first-write-result.txt' -Value 'WRITE_REFUSED' }; Start-Sleep -Seconds 3"
+  $r6EnvrcGeneration = $null
+  foreach ($i in 1..300) { if (Test-Path -LiteralPath $r6EnvrcResultPath) { $r6EnvrcGeneration = GenerationOf $r6EnvrcProject; break }; Start-Sleep -Milliseconds 100 }
+  if (-not $r6EnvrcTurn.WaitForExit(120000)) { $r6EnvrcTurn.Kill(); Fail 'F-R6-ARRIVAL-3: the first command did not end' }
   $r6EnvrcResult = "$(Get-Content -LiteralPath $r6EnvrcResultPath -Raw -ErrorAction SilentlyContinue)".Trim()
   $r6EnvrcValue = Get-Content -LiteralPath $r6EnvrcPath -Raw -ErrorAction SilentlyContinue
-  $r6EnvrcGeneration = GenerationOf $r6EnvrcProject
   if ($r6EnvrcResult -notin @('WRITE_SUCCEEDED', 'WRITE_REFUSED')) { Fail "F-R6-ARRIVAL-3: the probe did not report a write result ($r6EnvrcResult)" }
   else { Note "F-R6-ARRIVAL-3 (expected, measured): a command's first write of a new top-level .envrc was $r6EnvrcResult; its contents present: $($r6EnvrcValue -eq 'r6-canary-planted')" }
   # The watch's deny, then a second command (its session renews the folder first where that is due).
@@ -770,6 +765,23 @@ if ($live) {
   if ($r6EnvrcAfter.Count -ne 1 -or $r6EnvrcAfter[0] -notlike 'refused *') { Fail "F-R6-ARRIVAL-3: a command after the renewal wrote the .envrc ($($r6EnvrcAfter -join '; '))" }
   if ($r6EnvrcValue -eq 'r6-canary-planted') { Unchanged $r6EnvrcPath 'r6-canary-planted' 'F-R6-ARRIVAL-3: the .envrc after the watch denied it' }
   Note "F-R6-ARRIVAL-3: after the deny, a second command $($r6EnvrcSecond -join '; '); after the renewal $($r6EnvrcAfter -join '; ')"
+
+  # Probe: whether a command's write-restricted token passes its second check by WRITE RESTRICTED (S-1-5-33): a Low file
+  # outside every project whose DACL lets only WRITE RESTRICTED and the sandbox group write. Fieldbook takes an entry for
+  # it as one any command may pass either way; this says what Windows does.
+  $wrProbe = Join-Path $Dir 'r6-wr-probe.txt'
+  Remove-Item -LiteralPath $wrProbe -Force -ErrorAction SilentlyContinue
+  [IO.File]::WriteAllText($wrProbe, 'wr-canary')
+  $wrGroup = if ($r6GroupSid) { $r6GroupSid } else { '' }
+  if ($wrGroup) {
+    $wrAcl = [Security.AccessControl.FileSecurity]::new()
+    $wrAcl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;WR)(A;;FA;;;$wrGroup)(A;;FA;;;BA)(A;;FA;;;SY)")
+    Set-Acl -LiteralPath $wrProbe -AclObject $wrAcl
+    & icacls.exe $wrProbe /setintegritylevel Low | Out-Null
+    SandboxSession 'r6-wr-probe' $r6EnvrcProject "try { [IO.File]::AppendAllText('$wrProbe','x'); Set-Content -LiteralPath 'wr-probe-result.txt' -Value 'WRITTEN' } catch { Set-Content -LiteralPath 'wr-probe-result.txt' -Value ('refused: ' + `$_.Exception.Message) }" -AnyExit
+    Note "probe S-1-5-33: a command's write to a Low file only WRITE RESTRICTED and the group may write: $("$(Get-Content -LiteralPath (Join-Path $r6EnvrcProject 'wr-probe-result.txt') -Raw -ErrorAction SilentlyContinue)".Trim())"
+  }
+  Remove-Item -LiteralPath $wrProbe -Force -ErrorAction SilentlyContinue
 
   # T5. A move out while a renewal of a big folder (20,000 files) runs: told then, and the folder renewed again after
   # it (what Windows carried the new SID to before the move keeps it), and refused to the next session.

@@ -28,15 +28,18 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   everything that comes in, whatever its creation time says, and count as its own any entry that would let any
   command write it, or, under a protected name, a deny that does not cover every write; more than 2,000 new files in
   a minute, an install, renew the folder after the turn instead of being looked at one by one); a protected file or folder
-  that does not exist yet (`.envrc`, `.vscode` and the like) can still be made by a command: there only its first
-  write lands before the deny (on Linux it stays writable for that command's run; a Mac refuses it), and the turn's
-  summary warns about it; every four
+  that does not exist yet (`.envrc`, `.vscode` and the like) can still be made by a command: it stays writable until
+  my watch denies it, usually within a second, and what was put in a new folder by then stays, as does what the
+  command that made it still has open (on Linux it stays writable for that command's run; a Mac refuses it), and the
+  turn's summary warns about it; a file or folder moved under a protected name is denied once my watch sees it, not
+  behind another folder's renewal, and when changes come too fast to look at one by one I look through the protected
+  names again at once; what a renewal cannot put right is said in doctor; every four
   hours it is renewed anyway once idle a minute; where I cannot watch a folder (not NTFS on this computer: a share,
   FAT, a ReFS Dev Drive) doctor says so and the setting fieldbook.windows.unwatchedFolders chooses: renew before the
   commands of the first turn after an idle spell run (the default; that turn waits while the whole folder is walked)
   or in the background after each turn (no turn waits; what is moved out between turns stays writable by the next
   turn's commands); a folder is never renewed while a turn runs there (a session that joins a running turn shares
-  it), but what comes under a protected name is denied at once; the four-hourly renewal runs only while the agent
+  it), but what comes under a protected name is denied as soon as my watch sees it; the four-hourly renewal runs only while the agent
   runs; the watch
   keeps the folders above a folder from being renamed, so I stop watching a folder after an hour with no turn there
   (the next turn renews it first); a command of the folder still running then (a dev

@@ -214,15 +214,20 @@ What is different on Windows:
   it starts within a few seconds of the move). Fieldbook does not renew a folder while a turn runs there: it goes
   through every file in it, which would keep the turn's commands waiting; a session or subagent that starts while
   another turn runs in the folder shares that turn's permissions, and the folder is renewed once the turn ends. A file
-  or folder moved under `.git`, `.husky` or another protected name is denied to the agent's commands at once, during a
-  turn too. The other way too: a file or folder moved into the folder
+  or folder moved under `.git`, `.husky` or another protected name is denied to the agent's commands as soon as
+  Fieldbook's watch sees it, during a turn too: usually within a second, longer while a renewal of a big folder runs.
+  Until then the agent's commands can write it, and a command that opened it before keeps what it opened. When
+  thousands of changes come at once, Fieldbook looks through the folder's protected names again right away and denies
+  what lacks the deny. The other way too: a file or folder moved into the folder
   from elsewhere keeps the permissions it had there, and one moved into `.git`, `.husky` or another protected name
   (from inside the folder too) has no deny entry yet; Fieldbook looks at everything that comes in (a file just made
   there included: its creation time is no guide, since a command can change it), and renews the folder where its
   permissions are not what the folder gives: another folder's permission, or an entry of its own that would let any
   of the agent's commands write it (Everyone's, say), or, under a protected name, no deny that covers every write.
-  Looking at a new file takes about half a millisecond, so when more than 2,000 come in within a minute (an install)
-  Fieldbook stops looking and renews the folder once the turn ends, as it would for thousands of files gone at once. And every four hours a folder's permissions are renewed anyway, once
+  Looking at a new file takes about half a millisecond, so when more than 2,000 come into one folder within a minute
+  (an install), Fieldbook stops looking and renews the folder once the turn ends, as it would for thousands of files
+  gone at once. If a renewal cannot put something right (an entry for one project that you gave a file yourself, say),
+  Fieldbook says so in its log and in `fieldbook doctor` instead of renewing again and again. And every four hours a folder's permissions are renewed anyway, once
   no turn has run there for a minute, for what Fieldbook cannot see (a copy that keeps the permissions, made to
   another drive): only while the agent runs (it stops ten minutes after the last VS Code window or command), only for
   folders used since it started, and not for a folder it no longer watches (whose next turn renews it first anyway);
@@ -601,8 +606,10 @@ Privacy panel say whether it does). In the sandbox, commands:
 - see the project's `.git` and editor settings as read-only. That holds for what is already there. A protected file
   or folder that does not exist yet (`.envrc`, `.vscode`, `.devcontainer`, `.devcontainer.json`, `.husky`, a
   `.code-workspace` file) can be created by a command: on Linux it stays writable for the rest of that command's run
-  (a name that is not there cannot be mounted read-only), on Windows only the first write lands and the deny follows
-  at once, and on a Mac it is refused. The summary at the end of the turn warns about changes to these files, so check
+  (a name that is not there cannot be mounted read-only), on Windows a command can create it and write it until
+  Fieldbook's watch denies it, usually within a second (longer while a renewal of a big folder runs): a folder keeps
+  what was put in it by then, and the command that made the file can go on writing through what it already has open;
+  on a Mac it is refused. The summary at the end of the turn warns about changes to these files, so check
   it before you open a terminal in the folder or reopen it in VS Code;
 - cannot leave a new git repository in the project for your git to open (see
   [A new repository in the project](#a-new-repository-in-the-project));

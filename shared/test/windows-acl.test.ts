@@ -15,7 +15,7 @@ import type { LinkedFiles } from '../src/linked-files.ts'
 import type { AclBackend, AclTarget, InnerRecord, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
 import { accessRecordFile, linkedLookups, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { testFolder } from './test-folder.ts'
-import { ARRIVALS_PER_MINUTE } from '../src/windows/move-watch.ts'
+import { ARRIVALS_PER_MINUTE, deniedBeforeWrites } from '../src/windows/move-watch.ts'
 
 /** An inheritable Modify entry for a SID no account has (a project SID), as a grant gives it: icacls cannot name one. */
 function grantUnmappedSid(path: string, sid: string): ReturnType<typeof spawnSync> {
@@ -1142,6 +1142,26 @@ describe('review 4 of generations and rewrites', () => {
     expect([...(await relookLinked(mtimes, { fs, join: posix.join, links })).files].sort()).toEqual(['/p/a/linked.js', '/p/new/also-linked.js'])
     // Nothing changed since: nothing read.
     expect((await relookLinked(mtimes, { fs: { ...fs, readdir: async () => { throw new Error('read again') } }, join: posix.join, links })).files).toEqual([])
+  })
+
+  it("at a new generation, gives an object under a protected path whose own entries still let a write once rewritten (Everyone's become Authenticated Users') the group's deny first, so that the deny it inherits is not passed (F-R6 ARR-1)", async () => {
+    const hook = `${real}\\.git\\hooks\\pre-commit`
+    const outside = `${real}\\src\\a.js`
+    const state: Record<string, { sddl: string; owner: string }> = {
+      [hook]: { sddl: `D:AI(A;;FA;;;WD)(D;ID;0xd0156;;;${GROUP})(A;ID;0x1301bf;;;S-1-4-1-2-2)`, owner: PERSON },
+      [outside]: { sddl: 'D:AI(A;;FA;;;WD)(A;ID;FA;;;SY)', owner: PERSON },
+    }
+    const backend: AclBackend = {
+      read: async (path) => state[path]?.sddl ?? Promise.reject(Object.assign(new Error('gone'), { code: 'ENOENT' })),
+      write: async (path, change) => { if (change.dacl !== undefined && state[path] !== undefined) state[path] = { ...state[path], sddl: change.dacl } },
+      open: async (path) => ({ read: async () => state[path]?.sddl ?? '', write: async (change) => { if (change.dacl !== undefined && state[path] !== undefined) state[path] = { ...state[path], sddl: change.dacl } }, owner: async () => state[path]?.owner ?? '', identity: () => `id:${path}`, close: () => undefined }),
+    }
+    const outcome = await settleObjects(backend, real, [hook, outside], { accountSids: [], personSid: PERSON, groupSids: [GROUP], skip: new Set() })
+    expect(outcome.failed).toEqual([])
+    expect(state[hook]?.sddl).toBe(`D:AI(D;;0xd0156;;;${GROUP})(A;;FA;;;S-1-5-11)`)
+    expect(deniedBeforeWrites(`${state[hook]?.sddl ?? ''}(D;ID;0xd0156;;;${GROUP})(A;ID;0x1301bf;;;S-1-4-1-2-2)`, { groupSid: GROUP, personSid: PERSON, owner: PERSON })).toBe(true)
+    // Not under a protected path: rewritten as before, no deny.
+    expect(state[outside]?.sddl).toBe('D:AI(A;;FA;;;S-1-5-11)')
   })
 
   it("at a new generation, makes what a command made inherit only, and rewrites what others' own entries pass in, recording it; puts it back at Forget", async () => {
@@ -2420,6 +2440,61 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     watch.close()
   }, 120_000)
 
+  it('while the folder is due anyway (wanted false), still looks at what comes under a protected name, and at nothing else; a file made in a project inside another inherits both projects\' SIDs (F-R6 ARR-2, ARR-6)', async () => {
+    const koffi = KOFFI as string
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-moves-due-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    const inner = join(project, 'packages', 'app')
+    const outside = join(base, 'outside')
+    mkdirSync(join(project, '.git', 'hooks'), { recursive: true })
+    mkdirSync(inner, { recursive: true })
+    mkdirSync(outside)
+    for (const [path, sid] of [[project, 'S-1-4-111-222-3'], [inner, 'S-1-4-111-333-3']] as const) {
+      const granted = grantUnmappedSid(path, sid)
+      expect(granted.status, `${String(granted.stdout)}${String(granted.stderr)}`).toBe(0)
+    }
+    const arrived: string[] = []
+    const expected = { projectSids: ['S-1-4-111-222-3'], groupSid: 'S-1-5-21-999999999-888888888-777777777-5555', accountSids: [], nested: [{ root: inner, projectSids: ['S-1-4-111-333-3', 'S-1-4-111-222-3'] }] }
+    let wanted = false
+    const watch = watchMoves(koffi, project, { moved: () => undefined, arrived: (path) => void arrived.push(path), unknown: () => undefined, failed: () => undefined, wanted: () => wanted, expected: () => expected, protectedName: (path) => path.toLowerCase().split('\\').includes('.git') }, { pollMs: 50 })
+    writeFileSync(join(outside, 'hook'), 'x')
+    writeFileSync(join(outside, 'plain.txt'), 'x')
+    renameSync(join(outside, 'hook'), join(project, '.git', 'hooks', 'pre-commit'))
+    renameSync(join(outside, 'plain.txt'), join(project, 'plain.txt'))
+    for (let wait = 0; wait < 25; wait += 1) {
+      watch.check()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    expect(arrived).toEqual(['.git\\hooks\\pre-commit'])
+    wanted = true
+    writeFileSync(join(inner, 'made.js'), 'x')
+    for (let wait = 0; wait < 25; wait += 1) {
+      watch.check()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    console.log(`move watch while due: arrivals ${JSON.stringify(arrived)}`)
+    expect(arrived).toEqual(['.git\\hooks\\pre-commit'])
+    watch.close()
+  }, 120_000)
+
+  it('probe: whether NTFS takes .gıt (dotless i) and .huſky (long s) for .git and .husky, said in the log', () => {
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-names-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    mkdirSync(join(base, '.git'))
+    mkdirSync(join(base, '.husky'))
+    const same = (name: string): string => {
+      try {
+        mkdirSync(join(base, name))
+        return 'a name of its own'
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'EEXIST' ? 'the same name' : `error ${(error as NodeJS.ErrnoException).code ?? ''}`
+      }
+    }
+    console.log(`NTFS names: .gıt is ${same('.gıt')} as .git; .huſky is ${same('.huſky')} as .husky; .GIT is ${same('.GIT')} as .git`)
+    expect(isProtectedAtTop('.huſky')).toBe(true)
+  })
+
   it.skipIf(process.env['FIELDBOOK_TEST_DEV_DRIVE'] === undefined)('on a ReFS Dev Drive: what Windows reports (file IDs in the notes against the files\' 128-bit IDs, lookups by the 64-bit ID), said in the log', async () => {
     const koffi = KOFFI as string
     const drive = process.env['FIELDBOOK_TEST_DEV_DRIVE'] as string
@@ -2524,7 +2599,8 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
       // Each file looked at inherits: none is an arrival. Past the arrivals' budget (or when Windows' notes overflow)
       // the rest cannot be told, and the folder is renewed, as an install of many thousands of files makes it anyway.
       expect(arrived).toEqual([])
-      expect(arrivals).toBeLessThanOrEqual(ARRIVALS_PER_MINUTE)
+      // The budget is a minute's: one more for each minute the run took (its refill).
+      expect(arrivals).toBeLessThanOrEqual(ARRIVALS_PER_MINUTE * (1 + Math.floor((performance.now() - started) / 60_000)))
       watch.close()
       // Removed here, not in afterEach (whose hook has ten seconds).
       rmSync(base, { recursive: true, force: true })

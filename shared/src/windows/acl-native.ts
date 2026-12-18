@@ -11,7 +11,7 @@
 import { createRequire } from 'node:module'
 import { win32 } from 'node:path'
 import type { AclBackend, AclTarget } from './acl.ts'
-import { ARRIVALS_PER_MINUTE, classifyChanges, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from './move-watch.ts'
+import { ARRIVALS_PER_MINUTE, classifyChanges, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from './move-watch.ts'
 import type { Expected } from './move-watch.ts'
 import type { Arrival, Existence, NameChange } from './move-watch.ts'
 
@@ -1033,6 +1033,12 @@ export function readOwnerAndDacl(koffiFolder: string, path: string): string {
   }
 }
 
+/** A recorded project inside a watched folder: its root, and the SIDs what is in it may inherit (its own, and the outer ones where its root inherits from them). */
+export interface NestedProject {
+  readonly root: string
+  readonly projectSids: readonly string[]
+}
+
 /** What a folder's watch tells (watchMoves). */
 export interface MoveEvents {
   /** An object whose name left the folder (relative to it) is still on the volume under a name outside it. */
@@ -1056,7 +1062,7 @@ export interface MoveEvents {
    * group's and the sandbox accounts', to tell an arrival's permissions by; and each other recorded project inside the
    * folder (its own SIDs, which what is in it inherits instead); none: arrivals not looked at.
    */
-  expected?(): (Expected & { readonly nested?: readonly { readonly root: string; readonly projectSids: readonly string[] }[] }) | undefined
+  expected?(): (Expected & { readonly nested?: readonly NestedProject[] }) | undefined
   /** Whether a name in the folder (relative to it) is, or is in, a path Fieldbook protects (a `.git`, `.husky`). */
   protectedName?(path: string): boolean
 }
@@ -1152,9 +1158,11 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
   if (typeof final !== 'string') refuse(`${folder}: its path could not be read back`)
   const budget = { left: LOOKUPS_PER_MINUTE }
   const arrivalBudget = { left: ARRIVALS_PER_MINUTE }
+  const guardedBudget = { left: GUARDED_ARRIVALS_PER_MINUTE }
   const refill = setInterval(() => {
     budget.left = LOOKUPS_PER_MINUTE
     arrivalBudget.left = ARRIVALS_PER_MINUTE
+    guardedBudget.left = GUARDED_ARRIVALS_PER_MINUTE
   }, 60_000)
   refill.unref()
   const cost = { lookups: 0, busyMs: 0, notes: 0, arrivals: 0, arrivalMs: 0 }
@@ -1230,7 +1238,8 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
   }
   const arrival = events.expected === undefined ? undefined : (fileId: bigint, name: string): Arrival => {
     const expected = events.expected?.()
-    if (expected === undefined) return 'inherits'
+    // Not known yet (the sandbox accounts not read, the folder not recorded): cannot tell, never "as it should be".
+    if (expected === undefined) return 'unknown'
     const started = performance.now()
     cost.arrivals += 1
     try {
@@ -1243,8 +1252,8 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         const protectedHere = names.filter((each) => insideFolder(final as string, each)).some((each) => events.protectedName?.(relative(each)) === true) || events.protectedName?.(name) === true
         const { security, owner } = (ops.readSecurityAndOwner as NonNullable<HandleSecurityOps['readSecurityAndOwner']>)(found)
         // In another recorded project inside this one (every name of it): that project's SIDs are what it inherits.
-        const within = (expected.nested ?? []).filter((project) => names.length > 0 && names.every((each) => insideFolder(project.root, each)))
-        const projectSids = [...expected.projectSids, ...within.flatMap((project) => project.projectSids)]
+        // In a recorded project inside this one (every name of it, the deepest such): what that project's part gives.
+        const projectSids = deepestNested(expected.nested ?? [], names)?.projectSids ?? expected.projectSids
         return inheritsHere(security, { ...expected, projectSids, protectedHere, owner }) ? 'inherits' : protectedHere ? 'ownProtected' : 'own'
       } finally {
         native.CloseHandle(found)
@@ -1322,7 +1331,11 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         const now = ops.finalPath(handle)
         if (typeof now === 'string') final = now
         folders = new Map()
-        const outcome = classifyChanges(looked, { exists, inside: (path) => insideFolder(final as string, path), budget, arrivalBudget, arrival, ...(events.protectedName === undefined ? {} : { protectedName: events.protectedName }) })
+        // The part of the folder a name is in (a recorded project inside it, or the folder): a move from one to another
+        // is looked at as an arrival.
+        const nested = events.expected?.()?.nested ?? []
+        const region = nested.length === 0 ? undefined : (name: string): string => deepestNested(nested, [win32.join(final as string, name)])?.root ?? ''
+        const outcome = classifyChanges(looked, { exists, inside: (path) => insideFolder(final as string, path), budget, arrivalBudget, guardedBudget, arrival, region, ...(events.protectedName === undefined ? {} : { protectedName: events.protectedName }) })
         cost.lookups += outcome.lookups
         for (const path of outcome.moved) events.moved(path)
         for (const path of outcome.arrived) events.arrived?.(path, outcome.protectedArrivals?.includes(path) === true)
@@ -1429,4 +1442,10 @@ export function keepStdioFromChildren(koffiFolder: string): number {
     if ((setHandleInformation(handle, 1, 0) as number) !== 0) changed += 1
   }
   return changed
+}
+
+/** The deepest of the recorded projects that holds every one of these names; none where no one does (or no names). */
+export function deepestNested(nested: readonly NestedProject[], names: readonly string[]): NestedProject | undefined {
+  if (names.length === 0) return undefined
+  return nested.filter((project) => names.every((each) => insideFolder(project.root, each))).sort((a, b) => b.root.length - a.root.length)[0]
 }

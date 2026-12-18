@@ -105,7 +105,7 @@ import { dirname, join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
 import { LockTimeoutError, withLock } from '../agent/lock.ts'
-import { addToPath, EMPTY_RECORD, grantProject, isProtectedAtTop, protectedAces, grantReads, isTooManyInner, oneLook, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
+import { addToPath, EMPTY_RECORD, grantProject, isProtectedAtTop, sameNameOnWindows, protectedAces, readSecurityOf, removeFromPath, grantReads, isTooManyInner, oneLook, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
 import type { AccessIds, AccessRecord, AclBackend, HeldGeneration, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import type { LinkedFiles } from '../linked-files.ts'
 import { isGeneration, newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NAME, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
@@ -113,7 +113,7 @@ import { commandLabel, WINDOWS_ACCESS_CODES, windowsAccessMessage } from './word
 import type { OlderCommand, StopOutcome, UnwatchedFolders, WindowsCommandNotes } from './older-commands.ts'
 import type { MoveEvents, MoveWatch } from './acl-native.ts'
 import { parseWindowsCommandLine, windowsProcesses } from '../agent/windows-processes.ts'
-import { insideFolder } from './move-watch.ts'
+import { deniedBeforeWrites, inheritsHere, insideFolder } from './move-watch.ts'
 
 /** The control request a window sends for "Forget this folder" (the supervisor answers it; forgetWindowsFolder asks). */
 export const WINDOWS_FORGET_REQUEST = 'windows-forget'
@@ -141,6 +141,15 @@ export const MOVE_SETTLE_MOST_MS = 30_000
  * How long a folder that stays idle stays watched (F-R5-ROTATE-1): its watch keeps the folders above it from being
  * renamed or moved, so it is closed after an hour with no session there; the next session there renews it first.
  */
+/** The most things that came in with permissions of their own a folder keeps to look at again after its renewal. */
+const FLAGGED_MOST = 100
+
+/** The most things looked at, for their deny, in a folder that came under a protected name, or in one look through a folder's protected paths. */
+export const DENY_INSIDE_MOST = 2_000
+
+/** How often at most a folder's protected paths are looked through again after its watch could not tell (ms). */
+export const PROTECTED_RECHECK_MS = 30_000
+
 export const WATCH_IDLE_MS = 60 * 60_000
 
 /**
@@ -665,6 +674,10 @@ export interface WindowsProjectAccessOptions {
   readonly unwatchedFolders?: () => Promise<UnwatchedFolders>
   /** What is at a path, not following a link (node:fs's lstat by default; tests give their own). */
   readonly kindOf?: ((path: string) => Promise<'file' | 'directory' | 'link' | undefined>) | undefined
+  /** What is in a folder, each a file, a folder or a link (not followed): a stand-in for tests. */
+  readonly listFolder?: ((path: string) => Promise<readonly FolderEntry[]>) | undefined
+  /** How often at most a folder's protected paths are looked through again after its watch could not tell (ms). */
+  readonly protectedRecheckMs?: number | undefined
   /** Where the panel is told of commands of earlier generations, and of those stopped. */
   readonly notes?: WindowsCommandNotes
   /**
@@ -726,6 +739,12 @@ interface FolderState {
   /** Why, and the mode doctor was last told of. */
   unwatchedWhy?: string
   unwatchedSaidMode?: UnwatchedFolders
+  /** The denies given at once under protected names (#protectNow), one after another, apart from the lock all folders share. */
+  denying?: Promise<void>
+  /** When its protected paths were last looked through after its watch could not tell (#recheckProtected), ms. */
+  protectedCheckedAt?: number
+  /** What came into it with permissions of its own since its last renewal (relative paths, at most FLAGGED_MOST): looked at again once it is renewed. */
+  flagged?: Set<string>
 }
 
 /**
@@ -798,8 +817,10 @@ export class WindowsProjectAccess {
   readonly #reals = new Map<string, Promise<string>>()
   #record: AccessRecord = EMPTY_RECORD
   #ids: Promise<{ readonly groupSid: string; readonly personSid: string; readonly accountSids?: readonly string[] }> | undefined
-  /** The sandbox accounts' SIDs, as #ids said last (the watch's arrival check asks for them at once). */
-  #accountSids: readonly string[] = []
+  /** The sandbox accounts' SIDs, as #ids said last (the watch's arrival check asks for them at once); undefined until read. */
+  #accountSids: readonly string[] | undefined
+  /** The sandbox group's SID as a record said it last: to take back a deny given at once to a folder Forget took meanwhile. */
+  #groupSidSeen: string | undefined
   #saving: Promise<void> = Promise.resolve()
   /** The supervisor is stopping (close): no new generation is begun. */
   #closed = false
@@ -1102,6 +1123,11 @@ export class WindowsProjectAccess {
       return
     }
     if (token.watched && state.watch !== undefined && (state.failures ?? 0) === token.failures) state.blind = false
+    // What came in with permissions of its own before it: looked at again, now that the renewal had its go at it.
+    if (state.flagged !== undefined) {
+      const run = (state.denying ?? Promise.resolve()).then(() => this.#recheckFlagged(state))
+      state.denying = run.catch(() => undefined)
+    }
   }
 
   /**
@@ -1116,29 +1142,45 @@ export class WindowsProjectAccess {
     state.blind = true
     const open = this.#options.watchMoves
     if (open === undefined) return false
+    // The sandbox accounts read now, not only at the folder's next grant: until then, arrivals cannot be told.
+    if (this.#accountSids === undefined) {
+      this.#ids ??= this.#options.ids()
+      this.#ids.then((ids) => (this.#accountSids ??= ids.accountSids ?? []), () => undefined)
+    }
     try {
       state.watch = open(state.real, {
         moved: (path) => this.#moved(state, path, `${path.slice(0, 200)} was moved out of it`),
         arrived: (path, protectedHere) => {
           this.#moved(state, path, `${path.slice(0, 200)} came into it with permissions of its own (moved in from elsewhere)`)
+          // Into a recorded project inside this one: that one is due too (what Windows carries down from here stops at
+          // its folder where its permissions were rewritten, so only its own renewal puts the thing right).
+          const inner = this.#innermost(win32.join(state.real, path), state.real)
+          if (inner !== undefined) this.#moved(this.#state(inner.real), path, `${path.slice(0, 200)} came into it from the folder around it with permissions of its own`)
+          state.flagged ??= new Set()
+          if (state.flagged.size < FLAGGED_MOST) state.flagged.add(path)
           // Under a protected name (an editor's save by rename of .envrc, a file moved into .git\hooks): its deny now.
-          if (protectedHere === true) void this.#queue(state, () => this.#protectArrival(state, path))
+          if (protectedHere === true) this.#protectNow(state, path)
         },
-        unknown: (why) => this.#moved(state, undefined, why),
+        unknown: (why) => {
+          this.#moved(state, undefined, why)
+          // What came under a protected name may have gone unseen: those paths looked through again now.
+          this.#recheckProtected(state)
+        },
         failed: (why) => this.#watchFailed(state, why),
         // Only what comes under a protected name looked at while a renewal is due and none runs (one begun takes what
         // is due: #beginCovering): its deny is given at once all the same.
         wanted: () => state.moved === undefined,
-        // The folder's SIDs a thing in it may inherit now: the generation's, the one being given (while Windows
-        // carries it down, what is made meanwhile may have either), and those held for older commands.
-        // The sandbox accounts (an entry for one lets its commands write), and each other recorded project inside this
-        // one, whose own SIDs what is in it inherits instead.
+        // What a thing in it may inherit now: the folder's generation's SID, the one being given (while Windows carries
+        // it down, what is made meanwhile may have either), those held for older commands, and, where the folder's own
+        // permissions were not rewritten (it inherits from the folder around it), those of the recorded project it is
+        // in; the sandbox accounts (an entry for one lets its commands write) and the person; and each recorded project
+        // inside this one, with what a thing in it may inherit there. Not known yet (the accounts not read since the
+        // supervisor started, the folder not recorded): undefined, which the watch takes as "cannot tell".
         expected: () => {
           const record = this.#find(state.real)
-          if (record === undefined) return undefined
-          const sidsOf = (project: ProjectRecord): string[] => [project.ids.projectSid, ...(project.pendingProjectSid === undefined ? [] : [project.pendingProjectSid]), ...(project.held ?? []).map((entry) => entry.sid)]
-          const nested = this.#record.projects.filter((project) => keyOf(project.real) !== keyOf(state.real) && insideFolder(state.real, project.real)).map((project) => ({ root: project.real, projectSids: sidsOf(project) }))
-          return { projectSids: sidsOf(record), groupSid: record.ids.groupSid, accountSids: this.#accountSids, nested }
+          if (record === undefined || this.#accountSids === undefined) return undefined
+          const nested = this.#record.projects.filter((project) => keyOf(project.real) !== keyOf(state.real) && insideFolder(state.real, project.real)).map((project) => ({ root: project.real, projectSids: this.#inheritable(project) }))
+          return { projectSids: this.#inheritable(record), groupSid: record.ids.groupSid, accountSids: this.#accountSids, personSid: record.ids.personSid, nested }
         },
         protectedName: protectedInProject,
       })
@@ -1185,32 +1227,224 @@ export class WindowsProjectAccess {
   }
 
   /**
-   * An object came to a name under a protected path with permissions other than the folder gives (a project file moved
-   * into .git\hooks, .envrc saved by an editor's rename): that path's deny given to it now, recorded first (taken back
-   * at Forget), through the folder (never through a link). The renewal it made due follows too.
+   * The SIDs what is in a recorded project may inherit there: its generation's, the one being given, those held; and,
+   * where Fieldbook did not rewrite its folder's permissions (rootBefore: rewritten folders inherit nothing), what the
+   * recorded project around it gives (a project inside another inherits that one's entries as well as its own).
    */
-  async #protectArrival(state: FolderState, relative: string): Promise<void> {
-    const record = this.#find(state.real)
-    if (record === undefined) return
+  #inheritable(project: ProjectRecord, depth = 0): string[] {
+    const own = [project.ids.projectSid, ...(project.pendingProjectSid === undefined ? [] : [project.pendingProjectSid]), ...(project.held ?? []).map((entry) => entry.sid)]
+    if (project.rootBefore !== undefined || depth > 16) return own
+    const outer = this.#innermost(project.real, undefined, project.real)
+    return outer === undefined ? own : [...own, ...this.#inheritable(outer, depth + 1)]
+  }
+
+  /** The deepest recorded project that holds `path`, other than `except` (and, given `within`, inside it but not it). */
+  #innermost(path: string, within: string | undefined, except?: string): ProjectRecord | undefined {
+    return this.#record.projects
+      .filter((project) => (except === undefined || keyOf(project.real) !== keyOf(except)) && (within === undefined || (keyOf(project.real) !== keyOf(within) && insideFolder(within, project.real))) && insideFolder(project.real, path))
+      .sort((a, b) => b.real.length - a.real.length)[0]
+  }
+
+  /**
+   * An object came under a protected name with permissions other than the folder gives, or could not be looked at
+   * there: its deny now. Not behind the lock all folders share (#everything, which another folder's renewal may hold
+   * for minutes): the deny is one path's entry added (addToPath reads and writes that path alone, never through a
+   * link, and carries no allow anywhere), and its record is saved through #commit, which has a lock of its own and
+   * changes the record as kept then. Against the same folder's renewal it is safe: a renewal's settleObjects writes an
+   * object only while its own entries are still as it read them (so it leaves one that got the deny meanwhile for the
+   * next), and what Windows carries down from the folder leaves an explicit entry as it is. But what a renewal saves of
+   * the record may be what it read before this deny was recorded, and Forget may run meanwhile: so the same is done
+   * once more in the folder's turn of the lock (#protectArrival `again`), which records it again, or takes the deny
+   * back where the folder is no longer recorded.
+   */
+  #protectNow(state: FolderState, relative: string): void {
+    const now = (state.denying ?? Promise.resolve()).then(() => this.#protectArrival(state, relative, false))
+    state.denying = now.catch(() => undefined)
+    void now.catch(() => undefined).then(() => this.#queue(state, () => this.#protectArrival(state, relative, true)))
+  }
+
+  /**
+   * That path's deny given to it (a project file moved into .git\hooks, .envrc saved by an editor's rename), recorded
+   * first (taken back at Forget), through the folder (never through a link); a folder's contents too (#denyInside). The
+   * renewal it made due follows too. `again`: in the folder's turn of the lock, after #protectNow.
+   */
+  async #protectArrival(state: FolderState, relative: string, again: boolean): Promise<void> {
     const path = win32.join(state.real, relative)
+    const record = this.#find(state.real)
+    if (record === undefined) {
+      // Forgotten meanwhile: a deny given at once is taken back (nothing records it any more).
+      const group = this.#groupSidSeen
+      if (again && group !== undefined) {
+        const given = [...protectedAces({ path, kind: 'git', directory: true }, group), ...protectedAces({ path, kind: 'git', directory: false }, group)]
+        await removeFromPath(this.#options.backend, path, given.map((entry) => entry.raw), [], undefined, { root: state.real }).catch(() => 0)
+      }
+      return
+    }
+    this.#groupSidSeen = record.ids.groupSid
     const kind = await (this.#options.kindOf ?? defaultKindOf)(path).catch(() => undefined)
     if (kind === undefined || kind === 'link') return
-    const directory = kind === 'directory'
-    const aces = protectedAces({ path, kind: 'git', directory }, record.ids.groupSid)
     try {
-      const planned = aces.map((entry) => entry.raw)
-      await this.#commit((latest) => {
-        const now = latest.projects.find((project) => keyOf(project.real) === keyOf(state.real))
-        if (now === undefined) return latest
-        const kept = now.protected.find((entry) => entry.path.toLowerCase() === path.toLowerCase())
-        const protectedNow = [...now.protected.filter((entry) => entry !== kept), { path, added: [...new Set([...(kept?.added ?? []), ...planned])] }]
-        return withProject(latest, { ...now, protected: protectedNow })
-      })
-      await addToPath(this.#options.backend, path, aces, undefined, { root: state.real })
-      this.#options.log(`windows access: ${state.real}: ${relative.slice(0, 200)} came under a protected name: denied to the sandbox now`)
+      await this.#denyPath(state, path, kind === 'directory')
+      const inside = kind === 'directory' ? await this.#denyInside(state, path) : { denied: 0, more: false }
+      if (!again) this.#options.log(`windows access: ${state.real}: ${relative.slice(0, 200)} came under a protected name: denied to the sandbox now${inside.denied > 0 ? ` (and ${String(inside.denied)} things in it with permissions of their own)` : ''}${inside.more ? `; more than ${String(DENY_INSIDE_MOST)} things in it, the rest left to the renewal` : ''}`)
     } catch (error) {
-      this.#options.log(`windows access: ${state.real}: ${relative.slice(0, 200)} came under a protected name and could not be denied now (${messageOf(error)}): the renewal due covers it`)
+      this.#options.log(`windows access: ${state.real}: ${relative.slice(0, 200)} came under a protected name and could not be denied ${again ? 'on a second try' : 'now'} (${messageOf(error)}): commands may write it until the folder is renewed`)
     }
+  }
+
+  /** A protected path's deny written to one path (recorded first, through #commit), never through a link. */
+  async #denyPath(state: FolderState, path: string, directory: boolean): Promise<void> {
+    const record = this.#find(state.real)
+    if (record === undefined) return
+    const aces = protectedAces({ path, kind: 'git', directory }, record.ids.groupSid)
+    const planned = aces.map((entry) => entry.raw)
+    await this.#commit((latest) => {
+      const now = latest.projects.find((project) => keyOf(project.real) === keyOf(state.real))
+      if (now === undefined) return latest
+      const kept = now.protected.find((entry) => entry.path.toLowerCase() === path.toLowerCase())
+      if (kept !== undefined && planned.every((text) => kept.added.includes(text))) return latest
+      const protectedNow = [...now.protected.filter((entry) => entry !== kept), { path, added: [...new Set([...(kept?.added ?? []), ...planned])] }]
+      return withProject(latest, { ...now, protected: protectedNow })
+    })
+    await addToPath(this.#options.backend, path, aces, undefined, { root: state.real })
+  }
+
+  /**
+   * What is in a folder under a protected name that its deny, carried down, does not hold off: a thing with entries of
+   * its own that let a command write before the inherited deny, or a protected DACL that inherits nothing
+   * (deniedBeforeWrites). Each given the deny of its own; links are neither followed nor changed. At most
+   * DENY_INSIDE_MOST things looked at (`more`: the rest left to the renewal, and said).
+   */
+  async #denyInside(state: FolderState, folder: string, budget = { left: DENY_INSIDE_MOST }): Promise<{ denied: number; more: boolean }> {
+    const record = this.#find(state.real)
+    if (record === undefined) return { denied: 0, more: false }
+    let denied = 0
+    let more = false
+    const list = this.#options.listFolder ?? defaultListFolder
+    const walk = async (dir: string): Promise<void> => {
+      const entries = await list(dir).catch(() => [])
+      for (const entry of entries) {
+        if (budget.left <= 0) {
+          more = true
+          return
+        }
+        budget.left -= 1
+        if (entry.kind === 'link') continue
+        const path = win32.join(dir, entry.name)
+        try {
+          const { security, owner } = await readSecurityOf(this.#options.backend, path, state.real)
+          if (!deniedBeforeWrites(security, { groupSid: record.ids.groupSid, personSid: record.ids.personSid, owner, accountSids: this.#accountSids ?? [] })) {
+            await this.#denyPath(state, path, entry.kind === 'directory')
+            denied += 1
+          }
+        } catch {
+          // Gone, or not to be read: the renewal due covers what inherits; what does not is said after it.
+        }
+        if (entry.kind === 'directory') await walk(path)
+      }
+    }
+    await walk(folder)
+    return { denied, more }
+  }
+
+  /**
+   * Its watch could not tell what came (Windows' notes overflowed, a budget spent): what came under a protected name
+   * may have gone unseen, without its deny. So the folder's protected paths are looked through again now (at most once
+   * every PROTECTED_RECHECK_MS), apart from the lock all folders share as #protectNow is: each protected name at the
+   * top of the folder, whole; and in each .git (the top one, and those recorded) the folder itself, what is directly in
+   * it, and its hooks and info folders whole (what git runs, or reads settings from; not its objects, refs or logs);
+   * what lacks its deny gets it. At most DENY_INSIDE_MOST things in all.
+   */
+  #recheckProtected(state: FolderState): void {
+    const started = this.#now()
+    if (state.protectedCheckedAt !== undefined && started - state.protectedCheckedAt < (this.#options.protectedRecheckMs ?? PROTECTED_RECHECK_MS)) return
+    state.protectedCheckedAt = started
+    const run = (state.denying ?? Promise.resolve()).then(async () => {
+      const record = this.#find(state.real)
+      if (record === undefined) return
+      const list = this.#options.listFolder ?? defaultListFolder
+      const budget = { left: DENY_INSIDE_MOST }
+      let denied = 0
+      let more = false
+      const look = async (path: string, kind: 'file' | 'directory', whole: boolean): Promise<void> => {
+        if (budget.left <= 0) {
+          more = true
+          return
+        }
+        budget.left -= 1
+        try {
+          const { security, owner } = await readSecurityOf(this.#options.backend, path, state.real)
+          if (!deniedBeforeWrites(security, { groupSid: record.ids.groupSid, personSid: record.ids.personSid, owner, accountSids: this.#accountSids ?? [] })) {
+            await this.#denyPath(state, path, kind === 'directory')
+            denied += 1
+          }
+        } catch {
+          return
+        }
+        if (kind !== 'directory') return
+        if (whole) {
+          const inside = await this.#denyInside(state, path, budget)
+          denied += inside.denied
+          more ||= inside.more
+          return
+        }
+        // A .git: what is directly in it, and its hooks and info folders whole.
+        for (const entry of await list(path).catch(() => [])) {
+          const upper = entry.name.toUpperCase()
+          if (entry.kind === 'link' || (entry.kind === 'directory' && upper !== 'HOOKS' && upper !== 'INFO')) continue
+          await look(win32.join(path, entry.name), entry.kind, true)
+        }
+      }
+      for (const entry of await list(state.real).catch(() => [])) {
+        if (entry.kind === 'link' || !isProtectedAtTop(entry.name) || entry.name.toUpperCase() === '.GIT') continue
+        await look(win32.join(state.real, entry.name), entry.kind, true)
+      }
+      const gits = new Map<string, string>()
+      for (const path of [win32.join(state.real, '.git'), ...record.protected.map((entry) => entry.path).filter((path) => win32.basename(path).toUpperCase() === '.GIT')]) gits.set(path.toLowerCase(), path)
+      for (const git of gits.values()) {
+        const kind = await (this.#options.kindOf ?? defaultKindOf)(git).catch(() => undefined)
+        if (kind === 'directory' || kind === 'file') await look(git, kind, false)
+      }
+      if (denied > 0 || more) this.#options.log(`windows access: ${state.real}: its watch could not tell what came into it, so its protected paths were looked through again: ${String(denied)} denied to the sandbox now${more ? `; more than ${String(DENY_INSIDE_MOST)} things, the rest left to the renewal` : ''}`)
+    })
+    state.denying = run.catch(() => undefined)
+  }
+
+  /**
+   * Once a folder has been renewed: what came into it with permissions of its own since the renewal before, looked at
+   * again. A renewal puts right what inherits, what a command made, and others' entries that let any command write
+   * (settleObjects); not, say, an entry for a project's SID the person gave a file, or a protected DACL with entries
+   * marked inherited. What is still not as the folder gives is said (and in doctor), not renewed again and again: the
+   * person can change its permissions, or remove it.
+   */
+  async #recheckFlagged(state: FolderState): Promise<void> {
+    const flagged = [...(state.flagged ?? [])]
+    state.flagged = undefined
+    const record = this.#find(state.real)
+    const accountSids = this.#accountSids
+    if (flagged.length === 0 || record === undefined || accountSids === undefined) return
+    const still: string[] = []
+    for (const relative of flagged) {
+      const path = win32.join(state.real, relative)
+      try {
+        const kind = await (this.#options.kindOf ?? defaultKindOf)(path).catch(() => undefined)
+        if (kind === undefined || kind === 'link') continue
+        const inner = this.#innermost(path, state.real) ?? record
+        const { security, owner } = await readSecurityOf(this.#options.backend, path, state.real)
+        if (!inheritsHere(security, { projectSids: this.#inheritable(inner), groupSid: record.ids.groupSid, accountSids, personSid: record.ids.personSid, owner, protectedHere: protectedInProject(relative) })) still.push(relative)
+      } catch {
+        // Gone, or not to be read now.
+      }
+    }
+    const key = `${keyOf(state.real)}:arrivals`
+    if (still.length === 0) {
+      if (this.#problems.delete(key)) this.#options.onFindings?.(this.findings())
+      return
+    }
+    const named = still.slice(0, 5).join(', ') + (still.length > 5 ? `, and ${String(still.length - 5)} more` : '')
+    this.#options.log(`windows access: ${state.real}: renewed, but these keep permissions of their own that a renewal does not change, so the agent's commands may still write them: ${named}`)
+    this.#problems.set(key, { code: WINDOWS_ACCESS_CODES.incomplete, message: windowsAccessMessage('incomplete', { folder: state.real, detail: `these came into it with permissions of their own that renewing the folder does not change, so the agent's commands may still write them: ${named}. Remove them, or give them the folder's permissions (in their Properties, Security, Advanced: remove their own entries and let them inherit)` }), warning: true })
+    this.#options.onFindings?.(this.findings())
   }
 
   /** The watch's close once the folder has been idle WATCH_IDLE_MS: then its next session renews it first. */
@@ -1593,7 +1827,11 @@ export class WindowsProjectAccess {
   /** Every queued piece of work done. */
   async settled(): Promise<void> {
     await Promise.all([...this.#reals.values()].map((real) => real.catch(() => undefined)))
-    await Promise.all([...this.#folders.values()].map((state) => state.work))
+    // Denies given at once queue their second pass in the lock once done: both waited for, until nothing is left.
+    for (let pass = 0; pass < 4; pass += 1) {
+      await Promise.all([...this.#folders.values()].map((state) => state.denying))
+      await Promise.all([...this.#folders.values()].map((state) => state.work))
+    }
     await this.#saving
   }
 
@@ -1914,7 +2152,7 @@ export function heldBackoffMs(base: number, failures: number): number {
 /** Whether a name in a project (relative to it) is, or is in, a path Fieldbook protects: a `.git` at any depth, or a protected name at the top. */
 function protectedInProject(path: string): boolean {
   const segments = path.split(/[\\/]+/).filter((segment) => segment !== '')
-  return segments.some((segment) => segment.toLowerCase() === '.git') || (segments[0] !== undefined && isProtectedAtTop(segments[0]))
+  return segments.some((segment) => sameNameOnWindows(segment, '.git')) || (segments[0] !== undefined && isProtectedAtTop(segments[0]))
 }
 
 /** Held generations recorded before a write: those recorded already, and those this write is to hold. */
@@ -1944,6 +2182,18 @@ function withReadsOf(reads: readonly PathRecord[], granted: readonly PathRecord[
 /** Whether two lists of reads say the same (paths and entries, in order). */
 function sameReads(a: readonly PathRecord[], b: readonly PathRecord[]): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
+}
+
+/** One thing in a folder, as #denyInside reads it. */
+export interface FolderEntry {
+  readonly name: string
+  readonly kind: 'file' | 'directory' | 'link'
+}
+
+/** What is in a folder (a junction or a symbolic link is a link, never followed). */
+async function defaultListFolder(path: string): Promise<readonly FolderEntry[]> {
+  const entries = await readdir(path, { withFileTypes: true })
+  return entries.map((entry) => ({ name: entry.name, kind: entry.isSymbolicLink() ? 'link' : entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'link' }))
 }
 
 async function defaultKindOf(path: string): Promise<'file' | 'directory' | 'link' | undefined> {
