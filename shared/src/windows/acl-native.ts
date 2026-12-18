@@ -11,7 +11,7 @@
 import { createRequire } from 'node:module'
 import { win32 } from 'node:path'
 import type { AclBackend, AclTarget, LinkAction, LinkOutcome, NameLook } from './acl.ts'
-import { ARRIVALS_PER_MINUTE, classifyChanges, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from './move-watch.ts'
+import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from './move-watch.ts'
 import type { Expected } from './move-watch.ts'
 import type { Arrival, Existence, NameChange } from './move-watch.ts'
 
@@ -640,7 +640,7 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
           held.push(leafHandle)
           // `linkLeaf`: a link the person made at a protected name is itself the target (its own DACL, never what it
           // leads to: the handle is the link's, opened with FILE_OPEN_REPARSE_POINT); every folder on the way is not one.
-          if (isLink(ops.tag(leafHandle)) !== linkLeaf) throw linkLeaf ? new Error(`${path} is not a link now: Fieldbook leaves it to the folder's next look`) : linkError(path)
+          if (isLink(ops.tag(leafHandle)) !== linkLeaf) throw linkLeaf ? Object.assign(new Error(`${path} is not a link now: Fieldbook leaves it to the folder's next look`), { notLink: true }) : linkError(path)
           const leafFinal = ops.finalPath(leafHandle)
           const expectedFinal = joinWinPath(rootFinal, segments)
           if (typeof leafFinal !== 'string') throw unverified(path, leafFinal)
@@ -1220,6 +1220,8 @@ const FILE_FLAG_OVERLAPPED = 0x40000000
 const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 const FILE_NOTIFY_CHANGE_FILE_NAME = 0x1
 const FILE_NOTIFY_CHANGE_DIR_NAME = 0x2
+/** A file's or folder's attributes changed: what making a folder a junction in place changes (FILE_ATTRIBUTE_REPARSE_POINT). */
+const FILE_NOTIFY_CHANGE_ATTRIBUTES = 0x4
 const ReadDirectoryNotifyExtendedInformation = 2
 const STATUS_PENDING = 0x103
 const ERROR_PATH_NOT_FOUND = 3
@@ -1405,7 +1407,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
   let pending = false
   const issue = (): boolean => {
     memory.fill(0, 0, OVERLAPPED_SIZE)
-    if ((native.ReadDirectoryChangesExW(handle, base + BigInt(OVERLAPPED_SIZE), WATCH_BUFFER, 1, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME, null, base, null, infoClass) as number) === 0) return false
+    if ((native.ReadDirectoryChangesExW(handle, base + BigInt(OVERLAPPED_SIZE), WATCH_BUFFER, 1, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES, null, base, null, infoClass) as number) === 0) return false
     pending = true
     return true
   }
@@ -1457,6 +1459,29 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     raw?.(changes)
     if (length === 0) events.unknown("more changed in it at once than Windows' notes could hold")
     else {
+      // A name under a protected path whose attributes changed: made a link in place? Looked at by its ID (not through
+      // a link), out of the protected names' budget; a link is told as a protected arrival (taken off that name).
+      if (events.protectedName !== undefined) {
+        for (const change of changedUnderProtected(changes, events.protectedName)) {
+          if (guardedBudget.left <= 0) {
+            events.unknown('more names under a protected path changed at once than Fieldbook looks at one by one in a minute')
+            break
+          }
+          guardedBudget.left -= 1
+          cost.lookups += 1
+          const found = openById(change.fileId, FILE_READ_ATTRIBUTES)
+          if (typeof found === 'number') continue
+          let link = false
+          try {
+            link = isLink(ops.tag(found))
+          } catch {
+            link = true
+          } finally {
+            native.CloseHandle(found)
+          }
+          if (link) events.arrived?.(change.name, true)
+        }
+      }
       // While the folder is due anyway, only what came under a protected name is looked at (its deny given now).
       const looked = events.wanted?.() !== false ? changes : events.protectedName === undefined ? [] : wantedWhileDue(changes, events.protectedName)
       if (looked.length > 0) {

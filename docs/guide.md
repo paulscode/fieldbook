@@ -610,18 +610,22 @@ Privacy panel say whether it does). In the sandbox, commands:
   Fieldbook's watch denies it, usually within a second (longer while a renewal of a big folder runs): a folder keeps
   what was put in it by then, and the command that made the file can go on writing through what it already has open;
   on a Mac it is refused. On Windows a command can also make that name a link (a junction or a symbolic link) to a
-  folder or file it may write: a deny on a link does not stop anything going through it, so Fieldbook takes the link
-  off the name as soon as its watch sees it (within the same second or so): a link a command made is removed (the link
-  only, never what it leads to), and a link of yours that comes there while the agent works in the folder is moved
-  aside (`<name>.fieldbook-quarantine-…`), since a command could have renamed it there. Until then the command can
-  write through the link, and what it wrote stays where the link led, no longer under the protected name; a command
-  that makes the link again and again keeps one there part of the time for as long as it runs, as on Linux. Where
-  Fieldbook cannot watch the folder (see below), or when thousands of changes come at once, it takes such links off
-  when it next looks through the folder: within half a minute after a flood, and as a session starts there. A link
-  that cannot be removed (a program holding it open) stops the folder's commands, and none runs there until Fieldbook
-  can remove it. A link of yours that Fieldbook finds at a protected name as a session starts is kept, and commands
-  cannot change, rename or remove it; but what it leads to is not protected, and `fieldbook doctor` names it. A hard
-  link made at a protected name gets the deny on the file itself, so writing it through its other names is refused
+  folder or file it may write, or rename a link of yours to it, or make a folder it made there a junction in place: a
+  deny on a link does not stop anything going through it, so Fieldbook takes the link off the name as soon as its
+  watch sees it (within the same second or so). A link a command made is removed (the link only, never what it leads
+  to); any other link is moved aside (`<name>.fieldbook-quarantine-…`), since its owner does not say who put it there.
+  Until then the command can write through the link, and what it wrote stays where the link led, no longer under the
+  protected name; a command that makes the link again and again keeps one there part of the time for as long as it
+  runs, as on Linux. Fieldbook also looks at a protected folder again a second and five seconds after it denies it,
+  and at the protected names at the top of the folder as each session starts and ends. When thousands of changes come
+  at once, it looks through the folder's protected names again within about half a minute; where it cannot watch the
+  folder at all (see below), such a link stays until a session starts there. A link that cannot be taken off (a
+  program holding it open) stops the folder's commands, and none runs there until Fieldbook can take it off. The only
+  link Fieldbook keeps at a protected name is one that was there when it first prepared the folder, before any of
+  the agent's commands ran there; commands cannot change, rename or remove it, but what it leads to is not protected,
+  and `fieldbook doctor` names it (to have Fieldbook keep a link you add later, Forget the folder and put the link back
+  before the agent next works there). A hard link made at a protected name gets the deny on the file itself, so
+  writing it through its other names is refused
   too. The summary at the end of the turn warns about changes to these files, so check
   it before you open a terminal in the folder or reopen it in VS Code;
 - cannot leave a new git repository in the project for your git to open (see

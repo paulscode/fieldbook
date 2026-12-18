@@ -9,7 +9,7 @@ import type { RunningCommand, WindowsProjectAccessOptions } from '../src/windows
 import { WindowsCommandNotes } from '../src/windows/older-commands.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import type { MoveEvents } from '../src/windows/acl-native.ts'
-import { ARRIVALS_PER_MINUTE, classifyChanges, deniedBeforeWrites, FILE_ACTION, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from '../src/windows/move-watch.ts'
+import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, deniedBeforeWrites, FILE_ACTION, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from '../src/windows/move-watch.ts'
 import type { Arrival, Existence, NameChange } from '../src/windows/move-watch.ts'
 import type { FolderEntry } from '../src/windows/project-access.ts'
 import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MOVE_SETTLE_MS, WATCH_IDLE_MS, MOVE_SETTLE_MOST_MS, BACKSTOP_MS, BACKSTOP_IDLE_MS, HELD_BACKOFF_MOST_MS, heldBackoffMs, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
@@ -1935,11 +1935,12 @@ interface FakeLink {
  * done to it); `hold` makes removing or renaming one fail (a command holding it open without sharing its removal).
  * What a link leads to is in `state` under its own path, never touched by linkAt.
  */
-function withLinks(backend: ReturnType<typeof memoryBackend>, links: Map<string, FakeLink>, { hold, directories = new Set() }: { hold?: (path: string) => boolean; directories?: ReadonlySet<string> } = {}): ReturnType<typeof memoryBackend> {
+function withLinks(backend: ReturnType<typeof memoryBackend>, links: Map<string, FakeLink>, { hold, directories = new Set(), unlooked }: { hold?: (path: string) => boolean; directories?: ReadonlySet<string>; unlooked?: (path: string) => boolean } = {}): ReturnType<typeof memoryBackend> {
   return {
     ...backend,
     state: backend.state,
     async linkAt(path, _root, decide) {
+      if (unlooked?.(path) === true) throw Object.assign(new Error('Windows error 32 (a sharing violation) on a folder on the way'), { code: 32 })
       const link = links.get(path)
       if (link === undefined) return backend.state.has(path) ? { found: { link: false, directory: directories.has(path) }, done: 'kept' } : 'gone'
       const found = { link: true, directory: link.directory, owner: link.owner, ...(link.identity === undefined ? {} : { identity: link.identity }) }
@@ -1969,7 +1970,7 @@ describe('links at protected names (F-R7-ARRIVAL-1)', () => {
     await access.settled()
     expect(links.has(husky)).toBe(false)
     expect(backend.state.get(TARGET)).toBe(TARGET_DACL)
-    expect(logs.some((line) => line.includes('.husky (to C:\\Users\\you\\proj\\hook-target): a link a command made, removed'))).toBe(true)
+    expect(logs.some((line) => line.includes('.husky (to "C:\\Users\\you\\proj\\hook-target"): a link a command made, removed'))).toBe(true)
     expect(access.findings().find((finding) => finding.code === 'windows-access-link')?.message).toContain('Fieldbook removed the link (not what it led to)')
     await access.stopped(PROJECT, 's1')
     access.close()
@@ -1989,7 +1990,7 @@ describe('links at protected names (F-R7-ARRIVAL-1)', () => {
     // Its deny on the link itself, not carried down (it has nothing in it), recorded as a link's, with its identity.
     expect(backend.state.get(vscode)).toMatch(new RegExp(`^D:AI\\(D;;0xd0156;;;${GROUP}\\)`))
     expect(access.record.projects[0]?.protected.find((entry) => entry.path === vscode)).toMatchObject({ link: true, identity: 'v:1' })
-    expect(access.findings().some((finding) => finding.code === 'windows-access-link' && finding.message.includes('.vscode is a link you made'))).toBe(true)
+    expect(access.findings().some((finding) => finding.code === 'windows-access-link' && finding.message.includes('.vscode is a link at a protected name that was there when Fieldbook first prepared the folder'))).toBe(true)
     // The same link told again (its name added back): kept. Another of the person's renamed to .husky: moved aside.
     watches.arrive(PROJECT, '.vscode', true)
     links.set(husky, { owner: PERSON, directory: true, identity: 'h:2' })
@@ -2074,6 +2075,172 @@ describe('links at protected names (F-R7-ARRIVAL-1)', () => {
     await access.stopped(PROJECT, 's1')
     access.close()
   })
+})
+
+describe('links at protected names: the reviews of the fix (REVIEW-links-systematic, -adversarial)', () => {
+  it('H2: of the notes, takes the attribute changes under a protected name (one per object), not git\'s own churn in .git, nor ordinary names', () => {
+    const protectedName = (path: string): boolean => path.toLowerCase().split('\\').includes('.git') || path.toLowerCase().startsWith('.husky')
+    const notes: NameChange[] = [
+      { action: FILE_ACTION.modified, fileId: 1n, name: '.husky' },
+      { action: FILE_ACTION.modified, fileId: 1n, name: '.husky' },
+      { action: FILE_ACTION.modified, fileId: 2n, name: '.git\\hooks' },
+      { action: FILE_ACTION.modified, fileId: 3n, name: '.git\\objects\\ab\\cdef' },
+      { action: FILE_ACTION.modified, fileId: 4n, name: 'src\\a.js' },
+      { action: FILE_ACTION.added, fileId: 5n, name: '.husky\\pre-commit' },
+    ]
+    expect(changedUnderProtected(notes, protectedName).map((note) => note.name)).toEqual(['.husky', '.git\\hooks'])
+  })
+
+  const SANDBOX = 'S-1-5-21-1-2-3-1020'
+  const HUSKY = `${PROJECT}\\.husky`
+  const scanOf = (links: Map<string, FakeLink>) => async (folder: string): Promise<ProjectScan> => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [], links: [...links.keys()].filter((path) => path.slice(0, path.lastIndexOf('\\')) === folder).map((path) => ({ path, kind: 'top' as const, directory: true })) })
+
+  it('ADV-1 / H1: a link not made by a command, new at a later session start (its removal held off before), is not kept: moved aside or, held, the folder stays failed', async () => {
+    const links = new Map<string, FakeLink>()
+    let holding = true
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [HUSKY]: BEFORE }), links, { hold: () => holding })
+    const running: RunningCommand[] = []
+    const { access, watches, marker } = keeper(backend, { runningCommands: async () => running, accountSids: [SANDBOX], scan: scanOf(links), stopCommand: async () => 'stopped' as const })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    running.push({ file: 'r1', generation: access.record.projects[0]?.generation ?? '', command: 'x' } as RunningCommand)
+    links.set(HUSKY, { owner: PERSON, directory: true, identity: 'p:9' })
+    watches.arrive(PROJECT, '.husky', true)
+    await access.settled()
+    expect(marker(PROJECT)).toMatch(/^failed /)
+    await access.stopped(PROJECT, 's1')
+    running.splice(0)
+    await access.started(PROJECT, 's2')
+    expect(marker(PROJECT)).toMatch(/^failed /)
+    expect(access.record.projects[0]?.protected.some((entry) => entry.path === HUSKY && entry.link === true)).toBe(false)
+    await access.stopped(PROJECT, 's2')
+    holding = false
+    await access.started(PROJECT, 's3')
+    expect(links.has(HUSKY)).toBe(false)
+    expect([...links.keys()].some((path) => path.startsWith(`${HUSKY}.fieldbook-quarantine-`))).toBe(true)
+    expect(marker(PROJECT)).toMatch(/^ready /)
+    await access.stopped(PROJECT, 's3')
+    access.close()
+  }, 30_000)
+
+  it('ADV-2: where the folder cannot be watched, a link of the person\'s a command renamed to .husky is moved aside at the next session start', async () => {
+    const links = new Map<string, FakeLink>()
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [HUSKY]: BEFORE }), links)
+    const { access, marker } = keeper(backend, { runningCommands: async () => [], accountSids: [SANDBOX], scan: scanOf(links), watchMoves: () => { throw new Error('not NTFS') } })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    links.set(HUSKY, { owner: PERSON, directory: true, identity: 'p:9' })
+    await access.stopped(PROJECT, 's1')
+    await access.started(PROJECT, 's2')
+    expect(links.has(HUSKY)).toBe(false)
+    expect(marker(PROJECT)).toMatch(/^ready /)
+    await access.stopped(PROJECT, 's2')
+    access.close()
+  })
+
+  it('ADV-3 / M6: a look through the protected paths asked for within the cooldown (a second flood) waits for its end, and is not dropped', async () => {
+    const links = new Map<string, FakeLink>()
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE }), links)
+    const listFolder = async (path: string): Promise<readonly FolderEntry[]> => (path === PROJECT && links.has(HUSKY) ? [{ name: '.husky', kind: 'link' }] : [])
+    const { access, watches } = keeper(backend, { runningCommands: async () => [], accountSids: [SANDBOX], listFolder, kindOf: async () => 'directory', protectedRecheckMs: 300 })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    watches.unknown(PROJECT)
+    await access.settled()
+    links.set(HUSKY, { owner: SANDBOX, directory: true })
+    watches.events(PROJECT)?.unknown('a second flood')
+    await access.settled()
+    expect(links.has(HUSKY)).toBe(true)
+    for (let wait = 0; wait < 40 && links.has(HUSKY); wait += 1) await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(links.has(HUSKY)).toBe(false)
+    await access.stopped(PROJECT, 's1')
+    access.close()
+  })
+
+  it('M3: a link that could not even be looked at as a session starts keeps the folder failed (fail safe)', async () => {
+    const links = new Map<string, FakeLink>([[HUSKY, { owner: SANDBOX, directory: true }]])
+    let unreadable = true
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE }), links, { unlooked: (path) => unreadable && path === HUSKY })
+    const { access, marker } = keeper(backend, { runningCommands: async () => [], accountSids: [SANDBOX], scan: scanOf(links), kindOf: async () => 'link' })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    expect(marker(PROJECT)).toMatch(/^failed /)
+    await access.stopped(PROJECT, 's1')
+    unreadable = false
+    await access.started(PROJECT, 's2')
+    expect(links.has(HUSKY)).toBe(false)
+    expect(marker(PROJECT)).toMatch(/^ready /)
+    access.close()
+  }, 20_000)
+
+  it('M4: a stuck link is tried again once the folder\'s commands are stopped; where they cannot be told, none is stopped and the folder stays failed', async () => {
+    const links = new Map<string, FakeLink>()
+    let holding = true
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE }), links, { hold: () => holding })
+    let running: RunningCommand[] | 'unknown' = []
+    const ended: string[] = []
+    const { access, watches, marker, logs } = keeper(backend, { runningCommands: async () => running, accountSids: [SANDBOX], scan: scanOf(links), stopCommand: async (each) => ((holding = false), ended.push(each.file), 'stopped' as const) })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    running = [{ file: 'r1', generation: access.record.projects[0]?.generation ?? '', command: 'x' } as RunningCommand]
+    links.set(HUSKY, { owner: SANDBOX, directory: true })
+    watches.arrive(PROJECT, '.husky', true)
+    await access.settled()
+    expect(ended).toContain('r1')
+    expect(links.has(HUSKY)).toBe(false)
+    expect(logs.some((line) => line.includes('taken off its protected name once the folder\'s commands were stopped'))).toBe(true)
+    await access.stopped(PROJECT, 's1')
+    await access.started(PROJECT, 's2')
+    expect(marker(PROJECT)).toMatch(/^ready /)
+    holding = true
+    running = 'unknown'
+    ended.length = 0
+    links.set(HUSKY, { owner: SANDBOX, directory: true })
+    watches.events(PROJECT)?.arrived?.('.husky', true)
+    await access.settled()
+    expect(ended).toEqual([])
+    expect(links.has(HUSKY)).toBe(true)
+    expect(marker(PROJECT)).toMatch(/^failed /)
+    await access.stopped(PROJECT, 's2')
+    access.close()
+  }, 30_000)
+
+  it('low 8: a link owned by another account (not a sandbox one) is moved aside, never deleted', async () => {
+    const links = new Map<string, FakeLink>()
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE }), links)
+    const { access, watches } = keeper(backend, { runningCommands: async () => [], accountSids: [SANDBOX], scan: scanOf(links) })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    links.set(HUSKY, { owner: 'S-1-5-21-1-2-3-1500', directory: true, identity: 'o:1' })
+    watches.arrive(PROJECT, '.husky', true)
+    await access.settled()
+    expect(links.has(HUSKY)).toBe(false)
+    expect([...links.values()].some((link) => link.identity === 'o:1')).toBe(true)
+    await access.stopped(PROJECT, 's1')
+    access.close()
+  })
+
+  it('H2: a protected folder made a junction in place (no name changed) is taken off its name by the look again after its deny, and by the look as a session ends', async () => {
+    const links = new Map<string, FakeLink>()
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [HUSKY]: `D:AI(A;ID;0x1301bf;;;S-1-4-1-2-3)` }), links, { directories: new Set([HUSKY]) })
+    const listFolder = async (path: string): Promise<readonly FolderEntry[]> => (path === PROJECT ? [{ name: '.husky', kind: links.has(HUSKY) ? 'link' : 'directory' }] : [])
+    const { access, watches } = keeper(backend, { runningCommands: async () => [], accountSids: [SANDBOX], scan: scanOf(links), listFolder })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    watches.arrive(PROJECT, '.husky', true)
+    await access.settled()
+    expect(backend.state.get(HUSKY)).toContain(`(D;OICI;0xd0156;;;${GROUP})`)
+    // Through the handle the command kept: made a junction, its name unchanged (no note).
+    links.set(HUSKY, { owner: SANDBOX, directory: true })
+    for (let wait = 0; wait < 80 && links.has(HUSKY); wait += 1) await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(links.has(HUSKY)).toBe(false)
+    // Again, after the looks again: the session's end finds it.
+    links.set(HUSKY, { owner: SANDBOX, directory: true })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    await access.stopped(PROJECT, 's1')
+    expect(links.has(HUSKY)).toBe(false)
+    access.close()
+  }, 20_000)
 })
 
 describe("the runner's notes", () => {

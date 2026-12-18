@@ -33,9 +33,11 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   command that made it still has open (on Linux it stays writable for that command's run; a Mac refuses it), and the
   turn's summary warns about it; a link (a junction or a symbolic link) at a protected name is taken off that name,
   since a deny on a link does not stop a command going through it: one a command made is removed (the link, never what
-  it leads to), one of yours that comes there while the agent runs is moved aside, and one of yours found as a session
-  starts is kept, with the deny on the link itself, and named in doctor; a link that cannot be taken off stops the
-  folder's commands until it can; a hard link made at a protected name gets the deny on the file itself, so its
+  it leads to), and any other is moved aside, since its owner does not say who put it there; I also look at a
+  protected folder again after its deny, and at the top's protected names as each session starts and ends, for a
+  folder made a junction in place; the only link I keep is one that was there when I first prepared the folder, with
+  the deny on the link itself, named in doctor; a link that cannot be taken off stops the folder's commands until it
+  can; a hard link made at a protected name gets the deny on the file itself, so its
   other names are refused too; a file or folder moved under a protected name is denied once my watch sees it, not
   behind another folder's renewal, and when changes come too fast to look at one by one I look through the protected
   names again at once; what a renewal cannot put right is said in doctor; every four

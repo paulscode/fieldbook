@@ -4,6 +4,7 @@
 import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { join, posix, win32 } from 'node:path'
+import { createRequire } from 'node:module'
 import { afterEach, describe, expect, it } from 'vitest'
 import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments, watchMoves, fileIdInfo } from '../src/windows/acl-native.ts'
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
@@ -217,6 +218,32 @@ describe('one look at a session start', () => {
     expect(scanned.paths.map((entry) => entry.path)).toEqual(['/p/.git', '/p/.vscode'])
     const looked = await lookThrough('/p', { fs, join: posix.join, links: async () => 1 })
     expect(looked.scan.links).toEqual(scanned.links)
+  })
+
+  it("a protected path's record changes kind with what is at its name: a kept link's entries are not carried to a real folder put there, nor a folder's to a link (sameKind)", async () => {
+    const backend = memoryBackend({ '/p': ROOT_BEFORE, '/p/.husky': ROOT_BEFORE })
+    const old = `(D;;0x1;;;${GROUP})`
+    const base = { folder: '/p', real: '/p', ids: IDS, root: [], label: undefined, grantedAt: 0, refreshedAt: 0 }
+    const asFolder = async (): Promise<ProjectScan> => ({ paths: [{ path: '/p/.husky', kind: 'top', directory: true }], folders: 1, partial: false, unreadable: [] })
+    const asLink = async (): Promise<ProjectScan> => ({ paths: [{ path: '/p/.husky', kind: 'top', directory: false, link: true, identity: 'v:2' }], folders: 1, partial: false, unreadable: [] })
+    const linkRecord: ProjectRecord = { ...base, protected: [{ path: '/p/.husky', added: [old], link: true, identity: 'v:1' }] }
+    const folder = (await refreshProject(backend, linkRecord, { scan: asFolder, linked: async () => ({ files: [], count: 0, partial: false, unreadable: [] }) })).record.protected[0]
+    expect(folder?.added).not.toContain(old)
+    expect(folder?.link).toBeUndefined()
+    const folderRecord: ProjectRecord = { ...base, protected: [{ path: '/p/.husky', added: [old] }] }
+    const link = (await refreshProject(backend, folderRecord, { scan: asLink, linked: async () => ({ files: [], count: 0, partial: false, unreadable: [] }) })).record.protected[0]
+    expect(link).toMatchObject({ link: true, identity: 'v:2' })
+    expect(link?.added).not.toContain(old)
+    // Another link at the name (another identity): its own entries, not the one before's.
+    const other = (await refreshProject(backend, linkRecord, { scan: asLink, linked: async () => ({ files: [], count: 0, partial: false, unreadable: [] }) })).record.protected[0]
+    expect(other?.added).not.toContain(old)
+  })
+
+  it("M5: taking back a kept link's deny where a real folder or file is at its name now counts it gone (Forget, uninstall); anything else still fails", async () => {
+    const notLink = Object.assign(new Error('/p/.husky is not a link now'), { notLink: true })
+    const backend: AclBackend = { read: async () => ROOT_BEFORE, write: async () => undefined, open: async () => { throw notLink } }
+    expect(await removeFromPath(backend, '/p/.husky', [`(D;;0xd0156;;;${GROUP})`], [], undefined, { root: '/p', link: true })).toBe(0)
+    await expect(removeFromPath(backend, '/p/.husky', [`(D;;0xd0156;;;${GROUP})`], [], undefined, { root: '/p' })).rejects.toThrow(/not a link now/)
   })
 
   it('serves a grant and its refresh from that one look', async () => {
@@ -2583,6 +2610,63 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     // The deny project-access.ts gives .envrc (#denyPath): through that name, on the file, which plain.txt is too.
     await addToPath(backend, join(project, '.envrc'), protectedAces({ path: join(project, '.envrc'), kind: 'top', directory: false }, GROUP), undefined, { root: project })
     expect(deniesProtected(await backend.read(plain))).toBe(true)
+  }, 120_000)
+
+  it('H2: a protected folder a command made, turned into a junction in place through a handle it kept (FSCTL_SET_REPARSE_POINT, no name changed), is told as a protected arrival by its attribute note; whether Windows gives that note, said in the log', async () => {
+    const koffiFolder = KOFFI as string
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-links-inplace-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    const target = join(project, 'hook-target')
+    mkdirSync(target, { recursive: true })
+    const granted = grantUnmappedSid(project, 'S-1-4-111-222-3')
+    expect(granted.status, `${String(granted.stdout)}${String(granted.stderr)}`).toBe(0)
+    const koffi = createRequire(import.meta.url)(join(koffiFolder, 'index.cjs')) as { load(name: string): { func(convention: string, name: string, result: string, args: string[]): (...args: unknown[]) => unknown } }
+    const kernel32 = koffi.load('kernel32.dll')
+    const CreateFileW = kernel32.func('__stdcall', 'CreateFileW', 'uintptr_t', ['str16', 'uint32', 'uint32', 'void *', 'uint32', 'uint32', 'void *'])
+    const DeviceIoControl = kernel32.func('__stdcall', 'DeviceIoControl', 'int', ['uintptr_t', 'uint32', 'void *', 'uint32', 'void *', 'uint32', 'void *', 'void *'])
+    const CloseHandle = kernel32.func('__stdcall', 'CloseHandle', 'int', ['uintptr_t'])
+    const GetLastError = kernel32.func('__stdcall', 'GetLastError', 'uint32', [])
+    const notes: string[] = []
+    const arrived: [string, boolean | undefined][] = []
+    const protectedName = (path: string): boolean => path.split('\\')[0]?.toLowerCase() === '.husky' || path.toLowerCase().split('\\').includes('.git')
+    const watch = watchMoves(koffiFolder, project, { moved: () => undefined, arrived: (path, here) => void arrived.push([path, here]), unknown: () => undefined, failed: () => undefined, expected: () => ({ projectSids: ['S-1-4-111-222-3'], groupSid: GROUP, accountSids: [] }), protectedName }, { pollMs: 50, raw: (changes) => notes.push(...changes.map((change) => `${String(change.action)}:${change.name}`)) })
+    const husky = join(project, '.husky')
+    mkdirSync(husky)
+    // The command's handle, kept from before the deny: GENERIC_WRITE, sharing everything, the folder itself.
+    const handle = BigInt(CreateFileW(husky, 0x40000000, 7, null, 3, 0x02200000, null) as bigint | number)
+    expect(handle !== 0xffffffffffffffffn && handle !== 0n, `CreateFileW: ${String(GetLastError())}`).toBe(true)
+    for (let wait = 0; wait < 15; wait += 1) {
+      watch.check()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    const before = arrived.length
+    // A mount point to the folder the command writes: \??\<target>, then the name shown.
+    const substitute = Buffer.from(`\\??\\${target}\0`, 'utf16le')
+    const shown = Buffer.from(`${target}\0`, 'utf16le')
+    const data = Buffer.alloc(8 + 8 + substitute.length + shown.length)
+    data.writeUInt32LE(0xa0000003, 0)
+    data.writeUInt16LE(8 + substitute.length + shown.length, 4)
+    data.writeUInt16LE(0, 8)
+    data.writeUInt16LE(substitute.length - 2, 10)
+    data.writeUInt16LE(substitute.length, 12)
+    data.writeUInt16LE(shown.length - 2, 14)
+    substitute.copy(data, 16)
+    shown.copy(data, 16 + substitute.length)
+    const set = DeviceIoControl(handle, 0x900a4, data, data.length, null, 0, Buffer.alloc(4), null) as number
+    const setError = set === 0 ? GetLastError() : 0
+    CloseHandle(handle)
+    expect(set, `FSCTL_SET_REPARSE_POINT: Windows error ${String(setError)}`).not.toBe(0)
+    expect(lstatSync(husky).isSymbolicLink()).toBe(true)
+    for (let wait = 0; wait < 25 && arrived.length === before; wait += 1) {
+      watch.check()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    watch.close()
+    const attributeNote = notes.some((note) => note === '3:.husky')
+    console.log(`in-place junction: FILE_NOTIFY_CHANGE_ATTRIBUTES ${attributeNote ? 'gives' : 'does not give'} a note for FSCTL_SET_REPARSE_POINT on a folder; notes: ${notes.join(', ')}; arrivals: ${JSON.stringify(arrived)}`)
+    expect(attributeNote).toBe(true)
+    expect(arrived.slice(before)).toContainEqual(['.husky', true])
   }, 120_000)
 
   it('probe: whether NTFS takes .gıt (dotless i) and .huſky (long s) for .git and .husky, said in the log', () => {

@@ -1359,7 +1359,9 @@ export async function removeFromPath(backend: AclBackend, path: string, named: r
   } catch (error) {
     // Gone; or, outside a project (a read grant's tool folder), a link now: what was granted is no longer at that
     // path, and the link is never changed (taken as gone, so that uninstall does not keep failing on it).
-    if (isGone(error) || (root === undefined && isLinkNow(error))) return 0
+    // A kept link's entries (`link`), where no link is at the name now (the person made it a real folder or file): they
+    // went with the link.
+    if (isGone(error) || (root === undefined && isLinkNow(error)) || (link && (error as { notLink?: unknown }).notLink === true)) return 0
     throw error
   }
 }

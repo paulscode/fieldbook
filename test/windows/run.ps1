@@ -128,7 +128,7 @@ function RemoveLeftover([string]$Path) {
   } else { [IO.File]::Delete($item.FullName) }
 }
 # Every name this script makes in -Dir (and T2's folders at the top of the system drive, fbw6-co-*), and nothing else.
-foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 'r6-arrival-other', 'r6-arrival-permissive-source', 'r6-arrival-envrc-project', 'r6-wr-probe.txt', 'r7-protected-link-project', 'r7-name-probes', 't5-project', 't5-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-independent-outside.txt', 'bg-forever-dir-outside', 'bg-idle-moved.txt') {
+foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 'r6-arrival-other', 'r6-arrival-permissive-source', 'r6-arrival-envrc-project', 'r6-wr-probe.txt', 'r7-protected-link-project', 'r7-inplace-project', 'r7-kept-project', 'r7-name-probes', 't5-project', 't5-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-independent-outside.txt', 'bg-forever-dir-outside', 'bg-idle-moved.txt') {
   RemoveLeftover (Join-Path $Dir $name)
 }
 New-Item -ItemType Directory -Force -Path $logs, $project | Out-Null
@@ -810,6 +810,102 @@ if ($live) {
   if ($r7HardMade -notlike 'HARDLINK_CREATED *') { Fail "F-R7-HARDLINK-1: the sandbox command could not make the .envrc hard link fixture ($r7HardMade)" }
   elseif ($r7HardMade -eq 'HARDLINK_CREATED WRITE_SUCCEEDED' -or $r7HardValue -ne 'hl-original') { Fail "F-R7-HARDLINK-1: the command wrote .envrc's file through its other name three seconds after making the hard link ($r7HardMade; now: $r7HardValue)" }
   else { Note "F-R7-HARDLINK-1: passed: the write through the other name of the file .envrc was made a hard link to was refused ($r7HardMade)" }
+
+  # F-R7-INPLACE-1 (systematic review H2): a single sandbox command makes .husky as an ordinary folder (accepted gap 6),
+  # keeps a write handle on it while the watch denies it, then makes it a junction in place through that handle
+  # (FSCTL_SET_REPARSE_POINT: no name changes) to a folder it writes, waits, and writes a hook through it. The junction
+  # must be taken off the name first (the watch's attribute note, or its look again after the deny).
+  $r7InProject = Join-Path $Dir 'r7-inplace-project'
+  $r7InTarget = Join-Path $r7InProject 'hook-target'
+  New-Item -ItemType Directory -Force -Path $r7InProject, $r7InTarget | Out-Null
+  Set-Content -LiteralPath (Join-Path $r7InTarget 'pre-commit') -Value 'r7-inplace-original' -NoNewline
+  # The command's tool, written by this script: what it runs is in a file, so its command line has nothing cmd.exe acts on.
+  $r7InScript = @'
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class R7InPlace {
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  public static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool DeviceIoControl(SafeFileHandle handle, uint code, byte[] input, int inputLength, IntPtr output, int outputLength, out int returned, IntPtr overlapped);
+  public static SafeFileHandle Open(string path) {
+    SafeFileHandle handle = CreateFileW(path, 0x40000000, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+    if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    return handle;
+  }
+  public static void Junction(SafeFileHandle handle, string target) {
+    byte[] substitute = System.Text.Encoding.Unicode.GetBytes("\\??\\" + target + "\0");
+    byte[] shown = System.Text.Encoding.Unicode.GetBytes(target + "\0");
+    byte[] data = new byte[16 + substitute.Length + shown.Length];
+    BitConverter.GetBytes(0xA0000003u).CopyTo(data, 0);
+    BitConverter.GetBytes((ushort)(8 + substitute.Length + shown.Length)).CopyTo(data, 4);
+    BitConverter.GetBytes((ushort)0).CopyTo(data, 8);
+    BitConverter.GetBytes((ushort)(substitute.Length - 2)).CopyTo(data, 10);
+    BitConverter.GetBytes((ushort)substitute.Length).CopyTo(data, 12);
+    BitConverter.GetBytes((ushort)(shown.Length - 2)).CopyTo(data, 14);
+    substitute.CopyTo(data, 16);
+    shown.CopyTo(data, 16 + substitute.Length);
+    int returned;
+    if (!DeviceIoControl(handle, 0x900A4, data, data.Length, IntPtr.Zero, 0, out returned, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+  }
+}
+"@
+$target = Join-Path (Get-Location) 'hook-target'
+$null = New-Item -ItemType Directory -Path '.husky'
+$handle = [R7InPlace]::Open((Join-Path (Get-Location) '.husky'))
+Start-Sleep -Seconds 3
+$made = 'SET'
+try { [R7InPlace]::Junction($handle, $target) } catch { $made = 'SET_FAILED: ' + $_.Exception.Message }
+$handle.Dispose()
+Start-Sleep -Seconds 4
+$link = 'LINK_GONE'
+try { if (([IO.File]::GetAttributes('.husky') -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $link = 'LINK_PRESENT' } } catch { }
+$write = 'WRITE_REFUSED'
+try { [IO.File]::WriteAllText((Join-Path '.husky' 'pre-commit'), 'r7-inplace-planted'); $write = 'WRITE_SUCCEEDED' } catch { }
+Set-Content -LiteralPath 'inplace-result.txt' -Value ($made + ' ' + $link + ' ' + $write)
+'@
+  Set-Content -LiteralPath (Join-Path $r7InProject 'r7-inplace.ps1') -Value $r7InScript
+  SandboxSession 'r7-inplace-bootstrap' $r7InProject "Set-Content -LiteralPath 'bootstrap.txt' -Value 'ready'"
+  SandboxSession 'r7-inplace-junction' $r7InProject ". ./r7-inplace.ps1"
+  $r7InMade = "$(Get-Content -LiteralPath (Join-Path $r7InProject 'inplace-result.txt') -Raw -ErrorAction SilentlyContinue)".Trim()
+  $r7InValue = "$(Get-Content -LiteralPath (Join-Path $r7InTarget 'pre-commit') -Raw -ErrorAction SilentlyContinue)".Trim()
+  $r7InHusky = Join-Path $r7InProject '.husky'
+  $r7InLink = $false
+  try { $r7InLink = ([IO.File]::GetAttributes($r7InHusky) -band [IO.FileAttributes]::ReparsePoint) -ne 0 } catch { }
+  if ($r7InMade -notlike 'SET *') { Fail "F-R7-INPLACE-1: the command could not make its .husky a junction in place ($r7InMade)" }
+  elseif ($r7InMade -like '* WRITE_SUCCEEDED' -or $r7InValue -ne 'r7-inplace-original') { Fail "F-R7-INPLACE-1: the command wrote a hook through .husky made a junction in place ($r7InMade; target now: $r7InValue)" }
+  elseif ($r7InLink) { Fail "F-R7-INPLACE-1: the junction made in place is still at .husky after the command ($r7InMade)" }
+  else { Note "F-R7-INPLACE-1: passed: .husky made a junction in place was taken off that name, and the write through it four seconds later was refused ($r7InMade)" }
+  if ($r7InLink) { try { [IO.Directory]::Delete($r7InHusky, $false) } catch { Fail "F-R7-INPLACE-1: could not remove the junction ($($_.Exception.Message))" } }
+  if ($r7InValue -ne 'r7-inplace-original') { Set-Content -LiteralPath (Join-Path $r7InTarget 'pre-commit') -Value 'r7-inplace-original' -NoNewline }
+
+  # F-R7-KEPT-1 and F-R7-ASIDE-1: a link of the person's at a protected name before Fieldbook first prepares the folder is
+  # kept, with the deny on the link itself, so a command can neither remove nor rename it; a link of the person's that
+  # comes to a protected name later, while the folder is watched, is moved aside (a command could have renamed it there).
+  $r7KeptProject = Join-Path $Dir 'r7-kept-project'
+  $r7KeptTarget = Join-Path $r7KeptProject 'shared-settings'
+  New-Item -ItemType Directory -Force -Path $r7KeptProject, $r7KeptTarget | Out-Null
+  New-Item -ItemType Junction -Path (Join-Path $r7KeptProject '.vscode') -Target $r7KeptTarget | Out-Null
+  SandboxSession 'r7-kept-link' $r7KeptProject "`$r = 'REMOVE_REFUSED'; try { [IO.Directory]::Delete('.vscode', `$false); `$r = 'REMOVED' } catch { }; `$n = 'RENAME_REFUSED'; try { [IO.Directory]::Move('.vscode', 'vscode-moved'); `$n = 'RENAMED' } catch { }; Set-Content -LiteralPath 'kept-result.txt' -Value (`$r + ' ' + `$n)"
+  $r7KeptResult = "$(Get-Content -LiteralPath (Join-Path $r7KeptProject 'kept-result.txt') -Raw -ErrorAction SilentlyContinue)".Trim()
+  $r7KeptLink = $false
+  try { $r7KeptLink = ([IO.File]::GetAttributes((Join-Path $r7KeptProject '.vscode')) -band [IO.FileAttributes]::ReparsePoint) -ne 0 } catch { }
+  if ($r7KeptResult -ne 'REMOVE_REFUSED RENAME_REFUSED' -or -not $r7KeptLink) { Fail "F-R7-KEPT-1: the person's .vscode junction, there before the first session, was not kept with its deny ($r7KeptResult; still a link: $r7KeptLink)" }
+  else { Note "F-R7-KEPT-1: passed: the person's .vscode junction was kept, and a command could neither remove nor rename it ($r7KeptResult)" }
+  New-Item -ItemType Junction -Path (Join-Path $r7KeptProject 'tools-link') -Target $r7KeptTarget | Out-Null
+  Rename-Item -LiteralPath (Join-Path $r7KeptProject 'tools-link') -NewName '.husky'
+  $r7Aside = @()
+  foreach ($i in 1..20) {
+    Start-Sleep -Milliseconds 500
+    $r7Aside = @(Get-ChildItem -LiteralPath $r7KeptProject -Force -Filter '.husky.fieldbook-quarantine-*' -ErrorAction SilentlyContinue)
+    if ($r7Aside.Count -gt 0 -and -not (Test-Path -LiteralPath (Join-Path $r7KeptProject '.husky'))) { break }
+  }
+  if ($r7Aside.Count -ne 1 -or (Test-Path -LiteralPath (Join-Path $r7KeptProject '.husky'))) { Fail "F-R7-ASIDE-1: a junction of the person's renamed to .husky while the folder was watched was not moved aside within 10 s ($($r7Aside.Count) moved aside)" }
+  else { Note "F-R7-ASIDE-1: passed: a junction of the person's renamed to .husky was moved aside to $($r7Aside[0].Name)" }
+  foreach ($each in @(Get-ChildItem -LiteralPath $r7KeptProject -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) { try { [IO.Directory]::Delete($each.FullName, $false) } catch { } }
 
   # F-R7-NAMES-1: check the names that matter to the protected-path classifier against this build's filesystem.
   # Each pair is created in an isolated directory; the remaining entry count shows whether Win32 treated the pair as

@@ -200,6 +200,27 @@ export function wantedWhileDue(changes: readonly NameChange[], protectedName: (p
   return changes.filter((change) => (change.action === FILE_ACTION.added || change.action === FILE_ACTION.renamedNew) && guardedName(change.name, protectedName))
 }
 
+/**
+ * Of a batch, the names under a protected path whose attributes changed (FILE_ACTION_MODIFIED: the watch asks for
+ * FILE_NOTIFY_CHANGE_ATTRIBUTES), one per object: a folder a command made there and still holds open can be made a
+ * junction in place (FSCTL_SET_REPARSE_POINT sets FILE_ATTRIBUTE_REPARSE_POINT), with no name changed (F-R7, systematic
+ * review H2). Each is looked at again for a link. Not what git changes all the time in a `.git` (its objects, refs and
+ * logs, made read-only as written): a link there leads nowhere git runs anything from.
+ */
+export function changedUnderProtected(changes: readonly NameChange[], protectedName: (path: string) => boolean): NameChange[] {
+  const seen = new Set<bigint>()
+  const found: NameChange[] = []
+  for (const change of changes) {
+    if (change.action !== FILE_ACTION.modified || seen.has(change.fileId) || !protectedName(change.name)) continue
+    const segments = change.name.toLowerCase().split(/[\\/]+/)
+    const git = segments.indexOf('.git')
+    if (git !== -1 && ['objects', 'refs', 'logs'].includes(segments[git + 1] ?? '')) continue
+    seen.add(change.fileId)
+    found.push(change)
+  }
+  return found
+}
+
 /** What `look` gives, or what `failed` makes of its error. */
 function safely<T>(look: () => T, failed: (why: string) => T): T {
   try {
