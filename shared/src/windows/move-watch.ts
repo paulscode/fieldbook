@@ -58,6 +58,16 @@ export type Arrival = 'inherits' | 'own' | 'ownProtected' | 'gone' | 'unknown'
  */
 export const LOOKUPS_PER_MINUTE = 100_000
 
+/**
+ * The most objects that came into the folder looked at in one minute (each also counts against LOOKUPS_PER_MINUTE).
+ * Looking at one that was just made costs about half a millisecond (measured on GitHub's Windows runners: 0.50 ms each
+ * for 18,931 files, 0.62 ms for 50,249, made by another process as an install makes them; an antivirus looks at each
+ * new file too), against 5 to 10 microseconds for a delete's lookup. So past this (about a second of the supervisor's
+ * time in a minute), the rest count as "cannot tell" and the folder is due for a renewal, as an install of many
+ * thousands of files makes it anyway (Windows' notes overflow: 20,000 files made in 11 s overflowed them).
+ */
+export const ARRIVALS_PER_MINUTE = 2_000
+
 /** What a batch of Windows' notes comes to: the names of objects moved out, of those moved in with permissions of their own, or why it cannot be told. */
 export interface Classified {
   readonly moved: readonly string[]
@@ -77,10 +87,11 @@ export function filetimeMs(filetime: bigint): number {
 /**
  * The objects a batch of notes says left a name, looked for by ID: those moved out; and every one that came in,
  * looked at: those with permissions of their own. One that came in and also left a name in the same batch was already
- * in the folder (its permissions inherited here): not looked at as an arrival, unless it came under a protected path. `budget`
+ * in the folder (its permissions inherited here): not looked at as an arrival, unless it came under a protected path.
+ * `arrivalBudget` counts the arrivals left to look at this minute; more at once, and the batch is `unknown` too. `budget`
  * counts the lookups left this minute; more than that at once, and the batch is `unknown` (none looked at).
  */
-export function classifyChanges(changes: readonly NameChange[], { exists, inside, budget, arrival, protectedName = () => false }: { readonly exists: (fileId: bigint) => Existence; readonly inside: (path: string) => boolean; readonly budget: { left: number }; readonly arrival?: ((fileId: bigint, name: string) => Arrival) | undefined; readonly protectedName?: (path: string) => boolean }): Classified {
+export function classifyChanges(changes: readonly NameChange[], { exists, inside, budget, arrivalBudget, arrival, protectedName = () => false }: { readonly exists: (fileId: bigint) => Existence; readonly inside: (path: string) => boolean; readonly budget: { left: number }; readonly arrivalBudget?: { left: number } | undefined; readonly arrival?: ((fileId: bigint, name: string) => Arrival) | undefined; readonly protectedName?: (path: string) => boolean }): Classified {
   const left = new Map<bigint, string>()
   const came = new Map<bigint, string>()
   const guarded = new Set<bigint>()
@@ -104,7 +115,14 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
     budget.left = 0
     return { moved: [], arrived: [], unknown: `${String(count)} names left or came into the folder at once, more than Fieldbook looks at one by one`, lookups: 0 }
   }
+  // Those under a protected name are looked at whatever is left (their deny is given at once).
+  const ordinary = [...came.keys()].filter((fileId) => !guarded.has(fileId)).length
+  if (arrivalBudget !== undefined && ordinary > arrivalBudget.left) {
+    arrivalBudget.left = 0
+    return { moved: [], arrived: [], unknown: `${String(ordinary)} files or folders came into the folder at once, more than Fieldbook looks at one by one in a minute`, lookups: 0 }
+  }
   budget.left -= count
+  if (arrivalBudget !== undefined) arrivalBudget.left -= ordinary
   const moved: string[] = []
   for (const [fileId, name] of left) {
     // One that cannot be looked at (an error thrown) cannot be told: moved out.

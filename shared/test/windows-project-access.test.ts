@@ -9,7 +9,7 @@ import type { RunningCommand, WindowsProjectAccessOptions } from '../src/windows
 import { WindowsCommandNotes } from '../src/windows/older-commands.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import type { MoveEvents } from '../src/windows/acl-native.ts'
-import { classifyChanges, FILE_ACTION, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from '../src/windows/move-watch.ts'
+import { ARRIVALS_PER_MINUTE, classifyChanges, FILE_ACTION, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from '../src/windows/move-watch.ts'
 import type { Arrival, Existence, NameChange } from '../src/windows/move-watch.ts'
 import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MOVE_SETTLE_MS, WATCH_IDLE_MS, MOVE_SETTLE_MOST_MS, BACKSTOP_MS, BACKSTOP_IDLE_MS, HELD_BACKOFF_MOST_MS, heldBackoffMs, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
@@ -1128,6 +1128,23 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(outcome.moved).toEqual([])
     expect(outcome.arrived).toEqual(['.git\\hooks\\pre-commit'])
     expect(asked).toEqual(['.git\\hooks\\pre-commit', '.git\\index.lock'])
+  })
+
+  it('arrivals have a budget of their own (each costs about half a millisecond): past it the batch cannot be told; what comes under a protected name is looked at whatever is left', () => {
+    const protectedName = (name: string): boolean => name.toLowerCase().split('\\').includes('.git')
+    const asked: string[] = []
+    const arrival = (_id: bigint, name: string): Arrival => (asked.push(name), 'inherits')
+    const arrivalBudget = { left: 2 }
+    const many = classifyChanges([1, 2, 3].map((id) => change(FILE_ACTION.added, 200 + id, `n${String(id)}.js`)), { exists: () => ({ state: 'gone' }), inside: () => true, budget: { left: 100 }, arrivalBudget, arrival, protectedName })
+    expect(many.unknown).toMatch(/3 files or folders came into the folder at once/)
+    expect(asked).toEqual([])
+    expect(arrivalBudget.left).toBe(0)
+    classifyChanges([change(FILE_ACTION.renamedNew, 210, '.git\\hooks\\pre-commit')], { exists: () => ({ state: 'gone' }), inside: () => true, budget: { left: 100 }, arrivalBudget, arrival, protectedName })
+    expect(asked).toEqual(['.git\\hooks\\pre-commit'])
+    const some = { left: 5 }
+    classifyChanges([change(FILE_ACTION.added, 220, 'a.js'), change(FILE_ACTION.added, 221, 'b.js')], { exists: () => ({ state: 'gone' }), inside: () => true, budget: { left: 100 }, arrivalBudget: some, arrival, protectedName })
+    expect(some.left).toBe(3)
+    expect(ARRIVALS_PER_MINUTE).toBeGreaterThanOrEqual(1_000)
   })
 
   it('while the folder is due for a renewal anyway, only what comes under a protected name is looked at (its deny now; the renewal is not done yet)', () => {

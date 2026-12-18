@@ -26,7 +26,8 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   for a big one), and what you move out while no turn runs there is renewed away before the next turn's commands run;
   what is moved in with permissions of its own, or into `.git` or another protected name, renews it too (I look at
   everything that comes in, whatever its creation time says, and count as its own any entry that would let any
-  command write it, or, under a protected name, a deny that does not cover every write); a protected file or folder
+  command write it, or, under a protected name, a deny that does not cover every write; more than 2,000 new files in
+  a minute, an install, renew the folder after the turn instead of being looked at one by one); a protected file or folder
   that does not exist yet (`.envrc`, `.vscode` and the like) can still be made by a command: there only its first
   write lands before the deny (on Linux it stays writable for that command's run; a Mac refuses it), and the turn's
   summary warns about it; every four

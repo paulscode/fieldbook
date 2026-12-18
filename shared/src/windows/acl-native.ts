@@ -11,7 +11,7 @@
 import { createRequire } from 'node:module'
 import { win32 } from 'node:path'
 import type { AclBackend, AclTarget } from './acl.ts'
-import { classifyChanges, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from './move-watch.ts'
+import { ARRIVALS_PER_MINUTE, classifyChanges, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from './move-watch.ts'
 import type { Expected } from './move-watch.ts'
 import type { Arrival, Existence, NameChange } from './move-watch.ts'
 
@@ -1151,7 +1151,11 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
   let final = ops.finalPath(handle)
   if (typeof final !== 'string') refuse(`${folder}: its path could not be read back`)
   const budget = { left: LOOKUPS_PER_MINUTE }
-  const refill = setInterval(() => (budget.left = LOOKUPS_PER_MINUTE), 60_000)
+  const arrivalBudget = { left: ARRIVALS_PER_MINUTE }
+  const refill = setInterval(() => {
+    budget.left = LOOKUPS_PER_MINUTE
+    arrivalBudget.left = ARRIVALS_PER_MINUTE
+  }, 60_000)
   refill.unref()
   const cost = { lookups: 0, busyMs: 0, notes: 0, arrivals: 0, arrivalMs: 0 }
   const descriptor = Buffer.alloc(24)
@@ -1318,7 +1322,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         const now = ops.finalPath(handle)
         if (typeof now === 'string') final = now
         folders = new Map()
-        const outcome = classifyChanges(looked, { exists, inside: (path) => insideFolder(final as string, path), budget, arrival, ...(events.protectedName === undefined ? {} : { protectedName: events.protectedName }) })
+        const outcome = classifyChanges(looked, { exists, inside: (path) => insideFolder(final as string, path), budget, arrivalBudget, arrival, ...(events.protectedName === undefined ? {} : { protectedName: events.protectedName }) })
         cost.lookups += outcome.lookups
         for (const path of outcome.moved) events.moved(path)
         for (const path of outcome.arrived) events.arrived?.(path, outcome.protectedArrivals?.includes(path) === true)

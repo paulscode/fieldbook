@@ -220,7 +220,9 @@ What is different on Windows:
   (from inside the folder too) has no deny entry yet; Fieldbook looks at everything that comes in (a file just made
   there included: its creation time is no guide, since a command can change it), and renews the folder where its
   permissions are not what the folder gives: another folder's permission, or an entry of its own that would let any
-  of the agent's commands write it (Everyone's, say), or, under a protected name, no deny that covers every write. And every four hours a folder's permissions are renewed anyway, once
+  of the agent's commands write it (Everyone's, say), or, under a protected name, no deny that covers every write.
+  Looking at a new file takes about half a millisecond, so when more than 2,000 come in within a minute (an install)
+  Fieldbook stops looking and renews the folder once the turn ends, as it would for thousands of files gone at once. And every four hours a folder's permissions are renewed anyway, once
   no turn has run there for a minute, for what Fieldbook cannot see (a copy that keeps the permissions, made to
   another drive): only while the agent runs (it stops ten minutes after the last VS Code window or command), only for
   folders used since it started, and not for a folder it no longer watches (whose next turn renews it first anyway);

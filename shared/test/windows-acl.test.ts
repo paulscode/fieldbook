@@ -15,6 +15,7 @@ import type { LinkedFiles } from '../src/linked-files.ts'
 import type { AclBackend, AclTarget, InnerRecord, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
 import { accessRecordFile, linkedLookups, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { testFolder } from './test-folder.ts'
+import { ARRIVALS_PER_MINUTE } from '../src/windows/move-watch.ts'
 
 /** An inheritable Modify entry for a SID no account has (a project SID), as a grant gives it: icacls cannot name one. */
 function grantUnmappedSid(path: string, sid: string): ReturnType<typeof spawnSync> {
@@ -2492,9 +2493,9 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     watch.close()
   }, 600_000)
 
-  it('looks at every file an install makes in the folder (each an arrival: F-R6-ARRIVAL-1), and finds each inherits: what that costs, said in the log', async () => {
+  it('looks at the files an install makes in the folder (each an arrival: F-R6-ARRIVAL-1) up to its budget, and finds each inherits: what that costs, said in the log', async () => {
     const koffi = KOFFI as string
-    const counts = (process.env['FIELDBOOK_TEST_ARRIVAL_COUNTS'] ?? '20000,100000').split(',').map(Number)
+    const counts = (process.env['FIELDBOOK_TEST_ARRIVAL_COUNTS'] ?? '20000').split(',').map(Number)
     for (const count of counts) {
       const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-arrivals-')))
       cleanup.push(() => rmSync(base, { recursive: true, force: true }))
@@ -2520,9 +2521,13 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
       }
       const { notes, lookups, busyMs, arrivals, arrivalMs } = watch.cost
       console.log(`move watch arrivals: ${String(count)} files (and ${String(count / 100)} folders) made in ${made.toFixed(0)} ms by another process; the watch read ${String(notes)} notes, looked at ${String(arrivals)} arrivals in ${arrivalMs.toFixed(0)} ms (${arrivals > 0 ? ((arrivalMs * 1000) / arrivals).toFixed(1) : '-'} us each), ${String(lookups)} lookups in all, busy ${busyMs.toFixed(0)} ms; arrivals with permissions of their own ${String(arrived.length)} (${arrived.slice(0, 3).join(', ')}); cannot tell ${String(unknown.length)} (${[...new Set(unknown)].slice(0, 3).join(' | ')})`)
-      // Each file made there inherits: none is an arrival (no renewal for an install), whatever was not looked at.
+      // Each file looked at inherits: none is an arrival. Past the arrivals' budget (or when Windows' notes overflow)
+      // the rest cannot be told, and the folder is renewed, as an install of many thousands of files makes it anyway.
       expect(arrived).toEqual([])
+      expect(arrivals).toBeLessThanOrEqual(ARRIVALS_PER_MINUTE)
       watch.close()
+      // Removed here, not in afterEach (whose hook has ten seconds).
+      rmSync(base, { recursive: true, force: true })
     }
   }, 900_000)
 
