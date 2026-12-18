@@ -766,12 +766,13 @@ export function inProtectedPath(real: string, path: string): boolean {
 }
 
 /**
- * Whether two names are one to Windows (NTFS compares names upper-cased by its own table): upper-cased here as
- * JavaScript does, which takes the dotless ı to I and the long ſ to S as well, so that `.gıt` or `.huſky` is taken as
- * the name it may be to NTFS (a probe on CI says whether it is; taking it so where it is not only protects one more).
+ * Whether two names are one to Windows, for the ASCII names compared here (NTFS compares names upper-cased by its own
+ * table): measured on GitHub's Windows runners (Server 2025), `.GIT` is `.git` there, but `.gıt` (dotless ı) and
+ * `.huſky` (long ſ) are names of their own, which neither git nor Windows takes for `.git` or `.husky`; so JavaScript's
+ * upper-casing, which would take them so, is not used.
  */
 export function sameNameOnWindows(a: string, b: string): boolean {
-  return a.toUpperCase() === b.toUpperCase()
+  return a.toLowerCase() === b.toLowerCase()
 }
 
 /** What a scan found. */

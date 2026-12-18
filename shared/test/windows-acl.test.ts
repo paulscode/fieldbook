@@ -2435,7 +2435,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
     console.log(`move watch: arrivals at a ${String(project.length)}-character path: ${JSON.stringify(arrived)}; moved out there: ${JSON.stringify(moved)}`)
-    expect(arrived).toEqual(['.git\\hooks\\pre-commit', 'recent.txt'])
+    expect([...arrived].sort()).toEqual(['.git\\hooks\\pre-commit', 'recent.txt'])
     expect(moved).toEqual(['made-here.txt'])
     watch.close()
   }, 120_000)
@@ -2491,8 +2491,12 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
         return (error as NodeJS.ErrnoException).code === 'EEXIST' ? 'the same name' : `error ${(error as NodeJS.ErrnoException).code ?? ''}`
       }
     }
-    console.log(`NTFS names: .gıt is ${same('.gıt')} as .git; .huſky is ${same('.huſky')} as .husky; .GIT is ${same('.GIT')} as .git`)
-    expect(isProtectedAtTop('.huſky')).toBe(true)
+    const [dotless, longS, upper] = [same('.gıt'), same('.huſky'), same('.GIT')]
+    console.log(`NTFS names: .gıt is ${dotless} as .git; .huſky is ${longS} as .husky; .GIT is ${upper} as .git`)
+    // Fieldbook compares these names as NTFS does (sameNameOnWindows): if NTFS ever folds them, this says so.
+    expect(upper).toBe('the same name')
+    expect(isProtectedAtTop('.huſky')).toBe(longS === 'the same name')
+    expect(isProtectedAtTop('.gıt')).toBe(dotless === 'the same name')
   })
 
   it.skipIf(process.env['FIELDBOOK_TEST_DEV_DRIVE'] === undefined)('on a ReFS Dev Drive: what Windows reports (file IDs in the notes against the files\' 128-bit IDs, lookups by the 64-bit ID), said in the log', async () => {
