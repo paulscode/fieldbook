@@ -596,7 +596,12 @@ Privacy panel say whether it does). In the sandbox, commands:
   `UV_LINK_MODE=copy`);
 - cannot see Fieldbook's own files (the token among them) or your desktop session (the screen, keyboard and clipboard
   of the session you are logged in to);
-- see the project's `.git` and editor settings as read-only;
+- see the project's `.git` and editor settings as read-only. That holds for what is already there. A protected file
+  or folder that does not exist yet (`.envrc`, `.vscode`, `.devcontainer`, `.devcontainer.json`, `.husky`, a
+  `.code-workspace` file) can be created by a command: on Linux it stays writable for the rest of that command's run
+  (a name that is not there cannot be mounted read-only), on Windows only the first write lands and the deny follows
+  at once, and on a Mac it is refused. The summary at the end of the turn warns about changes to these files, so check
+  it before you open a terminal in the folder or reopen it in VS Code;
 - cannot leave a new git repository in the project for your git to open (see
   [A new repository in the project](#a-new-repository-in-the-project));
 - have **no network of their own**. How they reach the network is your choice.

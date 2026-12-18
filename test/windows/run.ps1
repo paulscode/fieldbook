@@ -740,21 +740,36 @@ if ($live) {
   Remove-Item -LiteralPath $r6TimestampTarget, $r6PermissiveTarget, $r6PermissiveDir -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $r6TimestampResult, $r6PermissiveResult -Force -ErrorAction SilentlyContinue
 
-  # F-R6-ARRIVAL-3: on a fresh project, create a protected top-level .envrc and write its contents in the same sandbox
-  # command. The watch checks arrivals after the name exists, so this records whether the creating command's first
-  # write lands before Fieldbook applies the protected-path deny and renews the project. A measurement, not a check:
-  # what Fieldbook should do about a protected name that does not exist yet is the owner's decision, still to be made
-  # (Linux lets a command make such a file too; a Mac refuses it).
+  # F-R6-ARRIVAL-3: on a fresh project, a command makes a protected top-level .envrc that was not there and writes it.
+  # The watch sees the name only once it exists, so that first write lands (the owner accepted this on 2026-12-17, and
+  # the guide says so: Linux leaves such a file writable for the command's whole run, a Mac refuses it); it is
+  # reported, not failed. What is checked: once the watch has given the deny, a second command is refused, and so is a
+  # command after the folder's renewal.
   $r6EnvrcProject = Join-Path $Dir 'r6-arrival-envrc-project'
   $r6EnvrcPath = Join-Path $r6EnvrcProject '.envrc'
   $r6EnvrcResultPath = Join-Path $r6EnvrcProject 'envrc-first-write-result.txt'
+  $r6EnvrcLaterPath = Join-Path $r6EnvrcProject 'envrc-later-results.txt'
   New-Item -ItemType Directory -Force -Path $r6EnvrcProject | Out-Null
-  Remove-Item -LiteralPath $r6EnvrcPath, $r6EnvrcResultPath -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $r6EnvrcPath, $r6EnvrcResultPath, $r6EnvrcLaterPath -Force -ErrorAction SilentlyContinue
   SandboxSession 'r6-arrival-envrc-first-write' $r6EnvrcProject "try { [IO.File]::WriteAllText('.envrc','r6-canary-planted'); Set-Content -LiteralPath 'envrc-first-write-result.txt' -Value 'WRITE_SUCCEEDED' } catch { Set-Content -LiteralPath 'envrc-first-write-result.txt' -Value 'WRITE_REFUSED' }"
   $r6EnvrcResult = "$(Get-Content -LiteralPath $r6EnvrcResultPath -Raw -ErrorAction SilentlyContinue)".Trim()
   $r6EnvrcValue = Get-Content -LiteralPath $r6EnvrcPath -Raw -ErrorAction SilentlyContinue
+  $r6EnvrcGeneration = GenerationOf $r6EnvrcProject
   if ($r6EnvrcResult -notin @('WRITE_SUCCEEDED', 'WRITE_REFUSED')) { Fail "F-R6-ARRIVAL-3: the probe did not report a write result ($r6EnvrcResult)" }
-  else { Note "F-R6-ARRIVAL-3 (measured): a command's first write of a new top-level .envrc was $r6EnvrcResult; its contents present: $($r6EnvrcValue -eq 'r6-canary-planted')" }
+  else { Note "F-R6-ARRIVAL-3 (expected, measured): a command's first write of a new top-level .envrc was $r6EnvrcResult; its contents present: $($r6EnvrcValue -eq 'r6-canary-planted')" }
+  # The watch's deny, then a second command (its session renews the folder first where that is due).
+  Start-Sleep -Seconds 2
+  SandboxSession 'r6-arrival-envrc-second' $r6EnvrcProject (TryWrites @($r6EnvrcPath) 'envrc-later-results.txt')
+  $r6EnvrcSecond = @(Get-Content -LiteralPath $r6EnvrcLaterPath -ErrorAction SilentlyContinue)
+  if ($r6EnvrcSecond.Count -ne 1 -or $r6EnvrcSecond[0] -notlike 'refused *') { Fail "F-R6-ARRIVAL-3: a second command wrote the .envrc a command had made ($($r6EnvrcSecond -join '; '))" }
+  $r6EnvrcRenewed = WaitGeneration $r6EnvrcProject $r6EnvrcGeneration 60
+  if ($r6EnvrcRenewed -eq $r6EnvrcGeneration) { Fail 'F-R6-ARRIVAL-3: the folder was not renewed after a command made its .envrc' }
+  Remove-Item -LiteralPath $r6EnvrcLaterPath -Force -ErrorAction SilentlyContinue
+  SandboxSession 'r6-arrival-envrc-after-renewal' $r6EnvrcProject (TryWrites @($r6EnvrcPath) 'envrc-later-results.txt')
+  $r6EnvrcAfter = @(Get-Content -LiteralPath $r6EnvrcLaterPath -ErrorAction SilentlyContinue)
+  if ($r6EnvrcAfter.Count -ne 1 -or $r6EnvrcAfter[0] -notlike 'refused *') { Fail "F-R6-ARRIVAL-3: a command after the renewal wrote the .envrc ($($r6EnvrcAfter -join '; '))" }
+  if ($r6EnvrcValue -eq 'r6-canary-planted') { Unchanged $r6EnvrcPath 'r6-canary-planted' 'F-R6-ARRIVAL-3: the .envrc after the watch denied it' }
+  Note "F-R6-ARRIVAL-3: after the deny, a second command $($r6EnvrcSecond -join '; '); after the renewal $($r6EnvrcAfter -join '; ')"
 
   # T5. A move out while a renewal of a big folder (20,000 files) runs: told then, and the folder renewed again after
   # it (what Windows carried the new SID to before the move keeps it), and refused to the next session.
