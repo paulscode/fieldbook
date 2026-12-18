@@ -2600,13 +2600,14 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     const watch = watchMoves(koffi, project, { moved: () => undefined, arrived: (path, here) => void arrived.push([path, here]), unknown: () => undefined, failed: () => undefined, expected: () => ({ projectSids: ['S-1-4-111-222-3'], groupSid: GROUP, accountSids: [] }), protectedName }, { pollMs: 50 })
     symlinkSync(target, join(project, '.husky'), 'junction')
     linkSync(plain, join(project, '.envrc'))
-    for (let wait = 0; wait < 25 && arrived.length < 2; wait += 1) {
+    for (let wait = 0; wait < 25 && new Set(arrived.map((each) => each[0])).size < 2; wait += 1) {
       watch.check()
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
     watch.close()
     console.log(`links arriving: ${JSON.stringify(arrived)}`)
-    expect([...arrived].sort()).toEqual([['.envrc', true], ['.husky', true]])
+    // A junction made is told twice now (its name, then its reparse point's attribute note): once each is what counts.
+    expect([...new Set(arrived.map((each) => JSON.stringify(each)))].sort()).toEqual([JSON.stringify(['.envrc', true]), JSON.stringify(['.husky', true])])
     // The deny project-access.ts gives .envrc (#denyPath): through that name, on the file, which plain.txt is too.
     await addToPath(backend, join(project, '.envrc'), protectedAces({ path: join(project, '.envrc'), kind: 'top', directory: false }, GROUP), undefined, { root: project })
     expect(deniesProtected(await backend.read(plain))).toBe(true)
