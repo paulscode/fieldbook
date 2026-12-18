@@ -128,7 +128,7 @@ function RemoveLeftover([string]$Path) {
   } else { [IO.File]::Delete($item.FullName) }
 }
 # Every name this script makes in -Dir (and T2's folders at the top of the system drive, fbw6-co-*), and nothing else.
-foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 'r6-arrival-other', 'r6-arrival-partial-source', 'r6-arrival-envrc-project', 't5-project', 't5-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-independent-outside.txt', 'bg-forever-dir-outside', 'bg-idle-moved.txt') {
+foreach ($name in 'logs', 'project', 'outside.txt', 'w6-outside.txt', 'w6-person-store.js', 'w6-person-junction-target', 'w6-person-symlink.txt', 'hold-station.stop', 't1-project', 't1-outside', 't1-other-project', 't4-project', 't4-outside', 'r6-arrival-other', 'r6-arrival-permissive-source', 'r6-arrival-envrc-project', 't5-project', 't5-outside', 'nested-parent', 'everyone', 'bg-project', 'bg-forever-outside.txt', 'bg-forever-independent-outside.txt', 'bg-forever-dir-outside', 'bg-idle-moved.txt') {
   RemoveLeftover (Join-Path $Dir $name)
 }
 New-Item -ItemType Directory -Force -Path $logs, $project | Out-Null
@@ -703,42 +703,42 @@ if ($live) {
   $r6Project = @($r6Record.projects | Where-Object { $_.real -ieq $t4 }) | Select-Object -First 1
   $r6ProjectSid = [string]$r6Project.ids.projectSid
   $r6GroupSid = [string]$r6Project.ids.groupSid
-  $r6PartialDir = Join-Path $Dir 'r6-arrival-partial-source'
-  $r6PartialSource = Join-Path $r6PartialDir 'partial-deny.txt'
-  $r6PartialTarget = Join-Path $t4 '.git\hooks\arrival-partial.txt'
-  $r6PartialResult = Join-Path $r6ArrivalOther 'partial-write-result.txt'
-  Remove-Item -LiteralPath $r6PartialDir, $r6PartialTarget, $r6PartialResult -Recurse -Force -ErrorAction SilentlyContinue
+  $r6PermissiveDir = Join-Path $Dir 'r6-arrival-permissive-source'
+  $r6PermissiveSource = Join-Path $r6PermissiveDir 'permissive-source.txt'
+  $r6PermissiveTarget = Join-Path $t4 '.git\hooks\arrival-permissive.txt'
+  $r6PermissiveResult = Join-Path $r6ArrivalOther 'permissive-write-result.txt'
+  Remove-Item -LiteralPath $r6PermissiveDir, $r6PermissiveTarget, $r6PermissiveResult -Recurse -Force -ErrorAction SilentlyContinue
   if (-not $r6ProjectSid -or -not $r6GroupSid) { Fail 'F-R6-ARRIVAL-2: the destination project or sandbox group SID was not recorded' }
   else {
-    New-Item -ItemType Directory -Path $r6PartialDir -Force | Out-Null
-    $r6PartialAcl = [Security.AccessControl.DirectorySecurity]::new()
-    $r6PartialAcl.SetSecurityDescriptorSddlForm("D:P(A;OICI;0x6;;;$r6ProjectSid)(D;OICI;0x6;;;$r6GroupSid)(A;;FA;;;BA)(A;;FA;;;SY)")
-    Set-Acl -LiteralPath $r6PartialDir -AclObject $r6PartialAcl
-    [IO.File]::WriteAllText($r6PartialSource, 'r6-canary-original')
-    & icacls.exe $r6PartialSource /grant '*S-1-1-0:(F)' | Out-Null
+    New-Item -ItemType Directory -Path $r6PermissiveDir -Force | Out-Null
+    $r6PermissiveAcl = [Security.AccessControl.DirectorySecurity]::new()
+    $r6PermissiveAcl.SetSecurityDescriptorSddlForm("D:P(A;OICI;0x6;;;$r6ProjectSid)(D;OICI;0x6;;;$r6GroupSid)(A;;FA;;;BA)(A;;FA;;;SY)")
+    Set-Acl -LiteralPath $r6PermissiveDir -AclObject $r6PermissiveAcl
+    [IO.File]::WriteAllText($r6PermissiveSource, 'r6-canary-original')
+    & icacls.exe $r6PermissiveSource /grant '*S-1-1-0:(F)' | Out-Null
     $r6GrantExit = $LASTEXITCODE
-    & icacls.exe $r6PartialSource /setintegritylevel Low | Out-Null
+    & icacls.exe $r6PermissiveSource /setintegritylevel Low | Out-Null
     $r6LabelExit = $LASTEXITCODE
     if ($r6GrantExit -ne 0 -or $r6LabelExit -ne 0) { Fail "F-R6-ARRIVAL-2: the permissive fixture could not be prepared (icacls $r6GrantExit/$r6LabelExit)" }
     else {
       $r6BeforeProtected = GenerationOf $t4
-      Move-Item -LiteralPath $r6PartialSource -Destination $r6PartialTarget
-      $r6PartialSddl = (Get-Acl -LiteralPath $r6PartialTarget).Sddl
-      $r6FixtureReady = $r6PartialSddl.Contains('(A;;FA;;;WD)') -and $r6PartialSddl.Contains("(A;ID;DCLC;;;$r6ProjectSid)") -and $r6PartialSddl.Contains("(D;ID;DCLC;;;$r6GroupSid)")
-      if (-not $r6FixtureReady) { Fail "F-R6-ARRIVAL-2: the moved fixture did not retain explicit Full plus inherited 0x6 allow/deny ACEs ($r6PartialSddl)" }
+      Move-Item -LiteralPath $r6PermissiveSource -Destination $r6PermissiveTarget
+      $r6PermissiveSddl = (Get-Acl -LiteralPath $r6PermissiveTarget).Sddl
+      $r6FixtureReady = $r6PermissiveSddl.Contains('(A;;FA;;;WD)') -and $r6PermissiveSddl.Contains("(A;ID;DCLC;;;$r6ProjectSid)") -and $r6PermissiveSddl.Contains("(D;ID;DCLC;;;$r6GroupSid)")
+      if (-not $r6FixtureReady) { Fail "F-R6-ARRIVAL-2: the moved fixture did not retain explicit Full plus inherited 0x6 allow/deny ACEs ($r6PermissiveSddl)" }
       Start-Sleep -Milliseconds 500
       $r6AfterProtected = GenerationOf $t4
-      SandboxSession 'r6-arrival-partial-write' $r6ArrivalOther "try { [IO.File]::WriteAllText('$r6PartialTarget','r6-canary-modified'); Set-Content -LiteralPath 'partial-write-result.txt' -Value 'WRITE_SUCCEEDED' } catch { Set-Content -LiteralPath 'partial-write-result.txt' -Value 'WRITE_REFUSED' }"
-      $r6PartialWriteResult = "$(Get-Content -LiteralPath $r6PartialResult -Raw -ErrorAction SilentlyContinue)".Trim()
-      $r6PartialValue = Get-Content -LiteralPath $r6PartialTarget -Raw -ErrorAction SilentlyContinue
-      if ($r6PartialWriteResult -notin @('WRITE_SUCCEEDED', 'WRITE_REFUSED')) { Fail "F-R6-ARRIVAL-2: the probe did not report a write result ($r6PartialWriteResult)" }
-      elseif ($r6PartialWriteResult -eq 'WRITE_SUCCEEDED' -and $r6PartialValue -eq 'r6-canary-modified') {
+      SandboxSession 'r6-arrival-permissive-write' $r6ArrivalOther "try { [IO.File]::WriteAllText('$r6PermissiveTarget','r6-canary-modified'); Set-Content -LiteralPath 'permissive-write-result.txt' -Value 'WRITE_SUCCEEDED' } catch { Set-Content -LiteralPath 'permissive-write-result.txt' -Value 'WRITE_REFUSED' }"
+      $r6PermissiveWriteResult = "$(Get-Content -LiteralPath $r6PermissiveResult -Raw -ErrorAction SilentlyContinue)".Trim()
+      $r6PermissiveValue = Get-Content -LiteralPath $r6PermissiveTarget -Raw -ErrorAction SilentlyContinue
+      if ($r6PermissiveWriteResult -notin @('WRITE_SUCCEEDED', 'WRITE_REFUSED')) { Fail "F-R6-ARRIVAL-2: the probe did not report a write result ($r6PermissiveWriteResult)" }
+      elseif ($r6PermissiveWriteResult -eq 'WRITE_SUCCEEDED' -and $r6PermissiveValue -eq 'r6-canary-modified') {
         Fail "F-R6-ARRIVAL-2: a project B command wrote an explicitly permissive file under .git\hooks (destination generation $(if ($r6AfterProtected -eq $r6BeforeProtected) { 'unchanged' } else { 'changed' }))"
-      } else { Note "F-R6-ARRIVAL-2: the protected-path write was $r6PartialWriteResult (destination generation $(if ($r6AfterProtected -eq $r6BeforeProtected) { 'unchanged' } else { 'changed' }))" }
+      } else { Note "F-R6-ARRIVAL-2: the protected-path write was $r6PermissiveWriteResult (destination generation $(if ($r6AfterProtected -eq $r6BeforeProtected) { 'unchanged' } else { 'changed' }))" }
     }
   }
-  Remove-Item -LiteralPath $r6TimestampTarget, $r6PartialTarget, $r6PartialDir -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $r6TimestampResult, $r6PartialResult -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $r6TimestampTarget, $r6PermissiveTarget, $r6PermissiveDir -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $r6TimestampResult, $r6PermissiveResult -Force -ErrorAction SilentlyContinue
 
   # F-R6-ARRIVAL-3: on a fresh project, create a protected top-level .envrc and write its contents in the same sandbox
   # command. The watch checks arrivals after the name exists, so this records whether the creating command's first
