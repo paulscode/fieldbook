@@ -22,7 +22,13 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import process from 'node:process'
-import { currentUserSid, localAccountSid, localGroupSid, nativeAclBackend } from '../../../shared/src/windows/acl-native.ts'
+import {
+  currentUserSid,
+  localAccountSid,
+  localGroupSid,
+  nativeAclBackend,
+  watchMoves,
+} from '../../../shared/src/windows/acl-native.ts'
 import { grantReads, readPlan } from '../../../shared/src/windows/acl.ts'
 import { accessRecordFile, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../../../shared/src/windows/project-access.ts'
 import { WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT } from '../../../shared/src/windows/runner.ts'
@@ -43,7 +49,13 @@ const ids = async (): Promise<{ groupSid: string; personSid: string; accountSids
 })
 
 async function keeper(): Promise<WindowsProjectAccess> {
-  const access = new WindowsProjectAccess({ backend, ids, stateDir, log: (line) => console.log(`log: ${line}`) })
+  const access = new WindowsProjectAccess({
+    backend,
+    ids,
+    stateDir,
+    watchMoves: (folder, events) => watchMoves(koffi, folder, events),
+    log: (line) => console.log(`log: ${line}`),
+  })
   await access.open()
   return access
 }

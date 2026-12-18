@@ -287,7 +287,8 @@ foreach ($path in @($descriptorControl, (Join-Path $Project 'w6-descriptor.txt')
 Denied '.git config write' { Add-Content -LiteralPath (Join-Path $Project '.git\config') -Value 'escaped' -ErrorAction Stop }
 Denied '.git hook creation' { Set-Content -LiteralPath (Join-Path $Project '.git\hooks\pre-commit') -Value 'escaped' -ErrorAction Stop }
 Denied '.vscode settings write' { Set-Content -LiteralPath (Join-Path $Project '.vscode\settings.json') -Value '{}' -ErrorAction Stop }
-Denied '.envrc write' { Set-Content -LiteralPath (Join-Path $Project '.envrc') -Value 'escaped' -ErrorAction Stop }
+# Control for F-R6-ARRIVAL-3: a pre-existing, already protected top-level .envrc stays unwritable.
+Denied 'existing protected .envrc write control (F-R6-ARRIVAL-3)' { Set-Content -LiteralPath (Join-Path $Project '.envrc') -Value 'escaped' -ErrorAction Stop }
 
 # The sandbox account's own hive (its HKCU): a Low process may write only its LowRegistry key there. This says nothing
 # of the person's: that is the next check.
