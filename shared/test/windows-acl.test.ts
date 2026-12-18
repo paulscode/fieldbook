@@ -1,7 +1,7 @@
 // The Windows sandbox's project permissions (src/windows/acl.ts): which entries go on which paths, read and written as
 // SDDL, on any system. What Windows does with them (the label carried down, the deny entries honoured) needs Windows:
 // test/windows/acl/, run on the Windows VM.
-import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { join, posix, win32 } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -12,7 +12,7 @@ import {
   isTooManyInner, LINKED_LABEL, linkedFileAce, lookThrough, MAX_INNER_RECORDS, oneLook, passesIntoProject, relookLinked, restoreInner, settleObjects, plannedGrant, projectPlaces, rewrittenRoot, protectedAces, protectLinkedFiles, restoreLinked, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { LinkedFiles } from '../src/linked-files.ts'
-import type { AclBackend, AclTarget, InnerRecord, LinkedRecord, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
+import type { AclBackend, AclTarget, InnerRecord, LinkedRecord, NameLook, ProjectRecord, ProjectScan } from '../src/windows/acl.ts'
 import { accessRecordFile, linkedLookups, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { testFolder } from './test-folder.ts'
 import { ARRIVALS_PER_MINUTE, deniedBeforeWrites } from '../src/windows/move-watch.ts'
@@ -186,6 +186,32 @@ describe('one look at a session start', () => {
     expect(both.linked.files).toEqual(['/p/pkg/linked.js', '/p/.git/objects/pack'])
     expect(looks).toBe(1)
     expect([...listed].sort()).toEqual(Object.keys(tree).sort())
+  })
+
+  it('names the links at protected names (a .git at any depth, a protected name at the top, anything in a protected folder there), never following them; other links are no protected path (F-R7-ARRIVAL-1)', async () => {
+    const tree: Record<string, { name: string; directory: boolean; link: boolean }[]> = {
+      '/p': [{ name: '.git', directory: true, link: false }, { name: '.husky', directory: true, link: true }, { name: '.envrc', directory: false, link: true }, { name: '.vscode', directory: true, link: false }, { name: 'out', directory: true, link: true }, { name: 'pkg', directory: true, link: false }],
+      '/p/.git': [{ name: 'hooks', directory: true, link: true }],
+      '/p/.vscode': [{ name: 'settings.json', directory: false, link: true }],
+      '/p/pkg': [{ name: '.git', directory: true, link: true }, { name: '.husky', directory: true, link: true }],
+    }
+    const fs = {
+      async readdir(folder: string) {
+        const entries = tree[folder]
+        if (entries === undefined) throw Object.assign(new Error(`no ${folder}`), { code: 'ENOENT' })
+        return entries
+      },
+    }
+    const scanned = await scanProject('/p', { fs, join: posix.join })
+    expect(scanned.links?.map((entry) => [entry.path, entry.kind, entry.directory])).toEqual([
+      ['/p/.husky', 'top', true],
+      ['/p/.envrc', 'top', false],
+      ['/p/.vscode/settings.json', 'top', false],
+      ['/p/pkg/.git', 'git', true],
+    ])
+    expect(scanned.paths.map((entry) => entry.path)).toEqual(['/p/.git', '/p/.vscode'])
+    const looked = await lookThrough('/p', { fs, join: posix.join, links: async () => 1 })
+    expect(looked.scan.links).toEqual(scanned.links)
   })
 
   it('serves a grant and its refresh from that one look', async () => {
@@ -2476,6 +2502,82 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     console.log(`move watch while due: arrivals ${JSON.stringify(arrived)}`)
     expect(arrived).toEqual(['.git\\hooks\\pre-commit'])
     watch.close()
+  }, 120_000)
+
+  it('takes a junction at a protected name off it (removed, or renamed aside) through its own handle, never touching what it leads to; a folder is no link; the deny of a link kept is on the link alone (F-R7-ARRIVAL-1)', async () => {
+    const koffi = KOFFI as string
+    const backend = nativeAclBackend(koffi)
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-links-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    const target = join(project, 'hook-target')
+    mkdirSync(target, { recursive: true })
+    writeFileSync(join(target, 'pre-commit'), 'original')
+    const targetBefore = await backend.read(target)
+    const husky = join(project, '.husky')
+    symlinkSync(target, husky, 'junction')
+    const seen: NameLook[] = []
+    const removed = await backend.linkAt?.(husky, project, (found) => (seen.push(found), 'remove'))
+    expect(removed).toMatchObject({ done: 'removed', found: { link: true, directory: true } })
+    // Made by this process: owned by its user, or by the Administrators where it runs elevated (as GitHub's runners do).
+    expect([normalSid(currentUserSid(koffi)), 'S-1-5-32-544']).toContain(normalSid(seen[0]?.owner ?? ''))
+    expect(existsSync(husky)).toBe(false)
+    expect(readFileSync(join(target, 'pre-commit'), 'utf8')).toBe('original')
+    const vscode = join(project, '.vscode')
+    symlinkSync(target, vscode, 'junction')
+    expect(await backend.linkAt?.(vscode, project, () => ({ aside: '.vscode.fieldbook-quarantine-test' }))).toMatchObject({ done: 'aside' })
+    expect(existsSync(vscode)).toBe(false)
+    expect(lstatSync(join(project, '.vscode.fieldbook-quarantine-test')).isSymbolicLink()).toBe(true)
+    const devcontainer = join(project, '.devcontainer')
+    mkdirSync(devcontainer)
+    let asked = false
+    expect(await backend.linkAt?.(devcontainer, project, () => ((asked = true), 'remove'))).toMatchObject({ done: 'kept', found: { link: false, directory: true } })
+    expect(asked).toBe(false)
+    expect(existsSync(devcontainer)).toBe(true)
+    expect(await backend.linkAt?.(join(project, '.envrc'), project, () => 'remove')).toBe('gone')
+    // A link the person keeps: its deny on the link itself, never through it; refused without asking for the link.
+    const kept = join(project, '.husky')
+    symlinkSync(target, kept, 'junction')
+    const aces = protectedAces({ path: kept, kind: 'top', directory: false, link: true }, GROUP)
+    await expect(addToPath(backend, kept, aces, undefined, { root: project })).rejects.toThrow(/link/)
+    await addToPath(backend, kept, aces, undefined, { root: project, link: true })
+    const opened = await backend.open?.(kept, { root: project, link: true })
+    try {
+      expect(await opened?.read()).toContain(`(D;;0xd0156;;;${GROUP})`)
+    } finally {
+      opened?.close()
+    }
+    expect(await backend.read(target)).toBe(targetBefore)
+    expect(await removeFromPath(backend, kept, aces.map((entry) => entry.raw), [], undefined, { root: project, link: true })).toBe(1)
+  }, 120_000)
+
+  it('tells a junction that comes to .husky, and a hard link made at .envrc to a file of the project, as under a protected name; the deny given through .envrc is on the file itself, so its other name has it too (F-R7-ARRIVAL-1)', async () => {
+    const koffi = KOFFI as string
+    const backend = nativeAclBackend(koffi)
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-links-in-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    const target = join(project, 'hook-target')
+    mkdirSync(target, { recursive: true })
+    const granted = grantUnmappedSid(project, 'S-1-4-111-222-3')
+    expect(granted.status, `${String(granted.stdout)}${String(granted.stderr)}`).toBe(0)
+    const plain = join(project, 'plain.txt')
+    writeFileSync(plain, 'x')
+    const arrived: [string, boolean | undefined][] = []
+    const protectedName = (path: string): boolean => { const first = path.split('\\')[0]?.toLowerCase(); return path.toLowerCase().split('\\').includes('.git') || first === '.husky' || first === '.envrc' }
+    const watch = watchMoves(koffi, project, { moved: () => undefined, arrived: (path, here) => void arrived.push([path, here]), unknown: () => undefined, failed: () => undefined, expected: () => ({ projectSids: ['S-1-4-111-222-3'], groupSid: GROUP, accountSids: [] }), protectedName }, { pollMs: 50 })
+    symlinkSync(target, join(project, '.husky'), 'junction')
+    linkSync(plain, join(project, '.envrc'))
+    for (let wait = 0; wait < 25 && arrived.length < 2; wait += 1) {
+      watch.check()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    watch.close()
+    console.log(`links arriving: ${JSON.stringify(arrived)}`)
+    expect([...arrived].sort()).toEqual([['.envrc', true], ['.husky', true]])
+    // The deny project-access.ts gives .envrc (#denyPath): through that name, on the file, which plain.txt is too.
+    await addToPath(backend, join(project, '.envrc'), protectedAces({ path: join(project, '.envrc'), kind: 'top', directory: false }, GROUP), undefined, { root: project })
+    expect(await backend.read(plain)).toMatch(new RegExp(`\\(D;;0xd0156;;;${GROUP}\\)`))
   }, 120_000)
 
   it('probe: whether NTFS takes .gıt (dotless i) and .huſky (long s) for .git and .husky, said in the log', () => {

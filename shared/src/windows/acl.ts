@@ -392,10 +392,19 @@ export interface ProtectedPath {
   readonly path: string
   readonly kind: 'git' | 'top' | 'holder' | 'both'
   readonly directory: boolean
+  /**
+   * A link (a junction, a symbolic link) the person made, left at its protected name (project-access.ts, F-R7-ARRIVAL-1):
+   * the deny is on the link itself, never carried to what it leads to, so that no command can change where it leads,
+   * rename it or remove it. `identity`: the link's (volume:file ID), to tell it from another put at its name later.
+   */
+  readonly link?: true | undefined
+  readonly identity?: string | undefined
 }
 
 /** The DACL entries for a protected path. */
 export function protectedAces(entry: ProtectedPath, groupSid: string): Ace[] {
+  // A link's deny is on the link alone (nothing in it to carry anything to).
+  if (entry.link === true) return [ace('D', [], RIGHTS.protectedPath, groupSid)]
   if (entry.kind === 'holder') return [ace('D', [], RIGHTS.deleteAndChild, groupSid)]
   if (entry.kind === 'both') return [ace('D', [], RIGHTS.deleteAndChild, groupSid), ace('D', entry.directory ? INHERIT : [], RIGHTS.protectedPath, groupSid)]
   return [ace('D', entry.directory ? INHERIT : [], RIGHTS.protectedPath, groupSid)]
@@ -784,6 +793,12 @@ export interface ProjectScan {
   readonly partial: boolean
   /** Folders that could not be read (and so not looked into), with why: at most 20. */
   readonly unreadable: readonly string[]
+  /**
+   * The links (junctions, symbolic links: what Node calls links) at a protected name: a `.git` at any depth, a protected
+   * name at the top, or anything in a protected folder at the top. Not followed; project-access.ts decides on each
+   * (F-R7-ARRIVAL-1). Directory: whether Node says it leads to a folder (a junction, a folder's link).
+   */
+  readonly links?: readonly ProtectedPath[]
 }
 
 /** How a scan reads folders: node:fs by default (tests give their own). */
@@ -845,6 +860,7 @@ export function findProjectLinkedFiles(project: string): Promise<LinkedFiles> {
  */
 export async function scanProject(project: string, { fs = nodeScanFs, join = win32.join, maxFolders = MAX_SCANNED_FOLDERS }: { fs?: ScanFs; join?: (...parts: string[]) => string; maxFolders?: number } = {}): Promise<ProjectScan> {
   const found = new Map<string, ProtectedPath>()
+  const links: ProtectedPath[] = []
   const unreadable: string[] = []
   const queue: { folder: string; chain: readonly string[] }[] = [{ folder: project, chain: [] }]
   let folders = 0
@@ -874,8 +890,11 @@ export async function scanProject(project: string, { fs = nodeScanFs, join = win
     }
     const top = next.folder === project
     for (const entry of entries) {
-      if (entry.link) continue
       const path = join(next.folder, entry.name)
+      if (entry.link) {
+        if (linkAtProtectedName(project, path)) links.push({ path, kind: sameNameOnWindows(entry.name, '.git') ? 'git' : 'top', directory: entry.directory })
+        continue
+      }
       if (sameNameOnWindows(entry.name, '.git')) {
         add({ path, kind: 'git', directory: entry.directory })
         for (const holder of [...next.chain, next.folder]) add({ path: holder, kind: 'holder', directory: true })
@@ -887,7 +906,18 @@ export async function scanProject(project: string, { fs = nodeScanFs, join = win
   }
   // The project's own folder is not a protected path: its own entries say what it gets.
   found.delete(project.toLowerCase())
-  return { paths: [...found.values()].sort((a, b) => a.path.localeCompare(b.path)), folders, partial, unreadable }
+  return { paths: [...found.values()].sort((a, b) => a.path.localeCompare(b.path)), folders, partial, unreadable, links }
+}
+
+/**
+ * Whether a link found at `path` in a project is at a protected name: a `.git` at any depth, a protected name at the
+ * top, or anything in a protected folder at the top (where a command could only have made it in the moment before that
+ * folder's deny). Any separator.
+ */
+export function linkAtProtectedName(project: string, path: string): boolean {
+  const rest = path.slice(project.replace(/[\\/]+$/, '').length)
+  const segments = rest.split(/[\\/]+/).filter((segment) => segment !== '')
+  return segments.some((segment) => sameNameOnWindows(segment, '.git')) || (segments[0] !== undefined && isProtectedAtTop(segments[0]))
 }
 
 /**
@@ -898,6 +928,7 @@ export async function scanProject(project: string, { fs = nodeScanFs, join = win
  */
 export async function lookThrough(project: string, { fs = nodeScanFs, join = win32.join, maxFolders = Number.POSITIVE_INFINITY, links = nodeLinkFs.links }: { fs?: ScanFs; join?: (...parts: string[]) => string; maxFolders?: number; links?: LinkFs['links'] } = {}): Promise<Look> {
   const found = new Map<string, ProtectedPath>()
+  const protectedLinks: ProtectedPath[] = []
   // Every folder listed, with its modification time just before it was (relook), and every thing in the project that
   // is not a link (settleObjects).
   const mtimes = new Map<string, number | undefined>()
@@ -929,8 +960,11 @@ export async function lookThrough(project: string, { fs = nodeScanFs, join = win
     }
     folders += 1
     for (const entry of entries) {
-      if (entry.link) continue
       const path = join(folder, entry.name)
+      if (entry.link) {
+        if (linkAtProtectedName(project, path)) protectedLinks.push({ path, kind: sameNameOnWindows(entry.name, '.git') ? 'git' : 'top', directory: entry.directory })
+        continue
+      }
       if (sameNameOnWindows(entry.name, '.git')) {
         add({ path, kind: 'git', directory: entry.directory })
         for (const holder of chain) add({ path: holder, kind: 'holder', directory: true })
@@ -956,7 +990,7 @@ export async function lookThrough(project: string, { fs = nodeScanFs, join = win
   }
   const linked = await findLinkedFiles(project, { fs: tapped, join, limit: Number.POSITIVE_INFINITY })
   found.delete(project.toLowerCase())
-  return { scan: { paths: [...found.values()].sort((a, b) => a.path.localeCompare(b.path)), folders, partial: partial || linked.partial, unreadable }, linked, mtimes, objects }
+  return { scan: { paths: [...found.values()].sort((a, b) => a.path.localeCompare(b.path)), folders, partial: partial || linked.partial, unreadable, links: protectedLinks }, linked, mtimes, objects }
 }
 
 /** What one look through a project found (lookThrough). */
@@ -1090,7 +1124,14 @@ export interface AclBackend {
    * Open `path` with reparse-point-safe, handle-relative semantics (relative to `root` when given) and hold it open so
    * read, write and owner changes operate on the same verified object.
    */
-  open?(path: string, options?: { readonly root?: string | undefined }): Promise<AclTarget>
+  open?(path: string, options?: { readonly root?: string | undefined; readonly link?: boolean | undefined }): Promise<AclTarget>
+  /**
+   * What is at `path` itself (relative to `root`: each folder on the way opened in the one before it, held so that none
+   * can be renamed meanwhile, never through a link): `gone`, or what it is. Where it is a link (a name-surrogate reparse
+   * point: a junction, a symbolic link, WSL's), `decide` is asked what to do with it, and that is done through the same
+   * handle: removed (the link itself, never what it leads to), renamed aside in the same folder, or kept.
+   */
+  linkAt?(path: string, root: string, decide: (found: NameLook) => LinkAction | Promise<LinkAction>): Promise<LinkOutcome>
   /**
    * Open many paths under `root`, one after another (never two at once), as `open` does with that root, keeping the
    * root and the folders on the way to the last one open between them: a walk through a big folder opens each folder
@@ -1109,6 +1150,23 @@ export interface AclBackend {
   exists?(identity: string, near: string): Promise<'present' | 'gone' | 'unknown'>
 }
 
+/** What AclBackend.linkAt found at a name. */
+export interface NameLook {
+  /** A name-surrogate reparse point: a junction, a symbolic link (what leads elsewhere). */
+  readonly link: boolean
+  readonly directory: boolean
+  /** Its owner's SID; undefined where it could not be read. */
+  readonly owner?: string | undefined
+  /** Its volume and file ID, as AclTarget.identity gives them. */
+  readonly identity?: string | undefined
+}
+
+/** What to do with a link at a protected name: remove it, rename it to `aside` (in the same folder), or keep it. */
+export type LinkAction = 'remove' | { readonly aside: string } | 'keep'
+
+/** What AclBackend.linkAt did. */
+export type LinkOutcome = 'gone' | { readonly found: NameLook; readonly done: 'removed' | 'aside' | 'kept' }
+
 /** A path's DACL and label (SDDL) and its owner where the backend tells it, opened as `open` does (relative to `root`, never through a link). */
 export async function readSecurityOf(backend: AclBackend, path: string, root: string): Promise<{ readonly security: string; readonly owner: string | undefined }> {
   return withTarget(backend, path, { root }, async (target) => {
@@ -1120,7 +1178,7 @@ export async function readSecurityOf(backend: AclBackend, path: string, root: st
   })
 }
 
-async function withTarget<T>(backend: AclBackend, path: string, options: { readonly root?: string | undefined } | undefined, body: (target: AclTarget) => Promise<T>): Promise<T> {
+async function withTarget<T>(backend: AclBackend, path: string, options: { readonly root?: string | undefined; readonly link?: boolean | undefined } | undefined, body: (target: AclTarget) => Promise<T>): Promise<T> {
   if (backend.open !== undefined) {
     const target = await backend.open(path, options)
     try {
@@ -1144,6 +1202,9 @@ export interface PathRecord {
   readonly path: string
   /** The entries added, as SDDL. */
   readonly added: readonly string[]
+  /** On a link the person made, the link itself (ProtectedPath.link), and its identity. */
+  readonly link?: true | undefined
+  readonly identity?: string | undefined
 }
 
 /** What Fieldbook did to one project. */
@@ -1244,8 +1305,8 @@ export const EMPTY_RECORD: AccessRecord = { v: 1, projects: [], reads: [] }
  * @returns the entries added (SDDL), and the label it had before, where one was set.
  * @throws where the path has no DACL (null DACL: everyone may do anything there; it is left as it is), or Windows refused.
  */
-export async function addToPath(backend: AclBackend, path: string, wanted: readonly Ace[], label?: Ace, { root, before, exactIfFlat = false }: { readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined; readonly exactIfFlat?: boolean } = {}): Promise<{ readonly added: readonly string[]; readonly labelBefore: string | undefined; readonly labelSet: boolean }> {
-  return withTarget(backend, path, root === undefined ? undefined : { root }, async (target) => {
+export async function addToPath(backend: AclBackend, path: string, wanted: readonly Ace[], label?: Ace, { root, before, exactIfFlat = false, link = false }: { readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined; readonly exactIfFlat?: boolean; readonly link?: boolean | undefined } = {}): Promise<{ readonly added: readonly string[]; readonly labelBefore: string | undefined; readonly labelSet: boolean }> {
+  return withTarget(backend, path, root === undefined ? undefined : { root, ...(link ? { link } : {}) }, async (target) => {
     const now = parseSddl(await target.read())
     if (now.dacl === null) throw new Error(`${path} has no access control list (anyone may do anything there): Fieldbook leaves it as it is`)
     const merged = mergeAces(now.dacl, wanted)
@@ -1267,9 +1328,9 @@ export async function addToPath(backend: AclBackend, path: string, wanted: reado
  * Take entries off a path's DACL: those named (SDDL, compared as grants), and any explicit entry for one of `sids`.
  * A path that is gone is left. @returns how many were taken off.
  */
-export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }, { rewrite = false, root, before, exactIfFlat = false, sidsFlatOnly = false }: { readonly rewrite?: boolean; readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined; readonly exactIfFlat?: boolean; readonly sidsFlatOnly?: boolean } = {}): Promise<number> {
+export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }, { rewrite = false, root, before, exactIfFlat = false, sidsFlatOnly = false, link = false }: { readonly rewrite?: boolean; readonly root?: string | undefined; readonly before?: (() => Promise<void>) | undefined; readonly exactIfFlat?: boolean; readonly sidsFlatOnly?: boolean; readonly link?: boolean | undefined } = {}): Promise<number> {
   try {
-    return await withTarget(backend, path, root === undefined ? undefined : { root }, async (target) => {
+    return await withTarget(backend, path, root === undefined ? undefined : { root, ...(link ? { link } : {}) }, async (target) => {
       const text = await target.read()
       const now = parseSddl(text)
       const wanted = named.map(parseAce)
@@ -1836,7 +1897,7 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
   const failed = [...outcome.failed]
   for (const entry of earlier.protected) {
     try {
-      await removeFromPath(backend, entry.path, entry.added.filter((text) => !text.endsWith(`;${ids.groupSid})`)), [earlier.ids.groupSid].filter((sid) => sid !== ids.groupSid), undefined, { root: real })
+      await removeFromPath(backend, entry.path, entry.added.filter((text) => !text.endsWith(`;${ids.groupSid})`)), [earlier.ids.groupSid].filter((sid) => sid !== ids.groupSid), undefined, { root: real, link: entry.link === true })
     } catch (error) {
       failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -1953,8 +2014,12 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
     const earlier = before.get(entry.path.toLowerCase())
     seen.add(entry.path.toLowerCase())
     try {
-      const { added } = await addToPath(backend, entry.path, protectedAces(entry, record.ids.groupSid), undefined, { root: record.real, before: entry.directory ? () => linkedUnder(entry.path) : undefined })
-      paths.push({ path: entry.path, added: unique([...(earlier?.added ?? []), ...added]) })
+      // A link the person made (left at its name): the deny on the link itself, nothing carried down.
+      const link = entry.link === true
+      // A record of a link (or not) at this name, where it is no longer that: its entries are on another object now.
+      const sameKind = earlier !== undefined && (earlier.link === true) === link && (!link || earlier.identity === entry.identity)
+      const { added } = await addToPath(backend, entry.path, protectedAces(entry, record.ids.groupSid), undefined, { root: record.real, before: entry.directory && !link ? () => linkedUnder(entry.path) : undefined, link })
+      paths.push({ path: entry.path, added: unique([...(sameKind ? (earlier?.added ?? []) : []), ...added]), ...(link ? { link: true as const, ...(entry.identity === undefined ? {} : { identity: entry.identity }) } : {}) })
     } catch (error) {
       if (earlier !== undefined) paths.push(earlier)
       failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
@@ -1968,7 +2033,7 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
       continue
     }
     try {
-      await removeFromPath(backend, earlier.path, earlier.added, [], undefined, { root: record.real, before: () => linkedUnder(earlier.path) })
+      await removeFromPath(backend, earlier.path, earlier.added, [], undefined, { root: record.real, before: earlier.link === true ? undefined : () => linkedUnder(earlier.path), link: earlier.link === true })
     } catch (error) {
       paths.push(earlier)
       failed.push(`${earlier.path}: ${error instanceof Error ? error.message : String(error)}`)
@@ -2085,7 +2150,7 @@ export async function removeProjectAccess(backend: AclBackend, record: ProjectRe
   }
   for (const entry of record.protected) {
     try {
-      await removeFromPath(backend, entry.path, entry.added, groupSids, undefined, { root: record.real })
+      await removeFromPath(backend, entry.path, entry.added, groupSids, undefined, { root: record.real, link: entry.link === true })
     } catch (error) {
       failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
     }

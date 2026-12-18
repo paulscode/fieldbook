@@ -31,7 +31,12 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   that does not exist yet (`.envrc`, `.vscode` and the like) can still be made by a command: it stays writable until
   my watch denies it, usually within a second, and what was put in a new folder by then stays, as does what the
   command that made it still has open (on Linux it stays writable for that command's run; a Mac refuses it), and the
-  turn's summary warns about it; a file or folder moved under a protected name is denied once my watch sees it, not
+  turn's summary warns about it; a link (a junction or a symbolic link) at a protected name is taken off that name,
+  since a deny on a link does not stop a command going through it: one a command made is removed (the link, never what
+  it leads to), one of yours that comes there while the agent runs is moved aside, and one of yours found as a session
+  starts is kept, with the deny on the link itself, and named in doctor; a link that cannot be taken off stops the
+  folder's commands until it can; a hard link made at a protected name gets the deny on the file itself, so its
+  other names are refused too; a file or folder moved under a protected name is denied once my watch sees it, not
   behind another folder's renewal, and when changes come too fast to look at one by one I look through the protected
   names again at once; what a renewal cannot put right is said in doctor; every four
   hours it is renewed anyway once idle a minute; where I cannot watch a folder (not NTFS on this computer: a share,

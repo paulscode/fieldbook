@@ -1923,6 +1923,159 @@ describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)
   })
 })
 
+/** A link as the stand-in for AclBackend.linkAt has it: its owner, whether it leads to a folder, its identity. */
+interface FakeLink {
+  readonly owner?: string | undefined
+  readonly directory: boolean
+  readonly identity?: string
+}
+
+/**
+ * A memory backend with links (AclBackend.linkAt as the native one: what is at the name itself, and what `decide` says
+ * done to it); `hold` makes removing or renaming one fail (a command holding it open without sharing its removal).
+ * What a link leads to is in `state` under its own path, never touched by linkAt.
+ */
+function withLinks(backend: ReturnType<typeof memoryBackend>, links: Map<string, FakeLink>, { hold, directories = new Set() }: { hold?: (path: string) => boolean; directories?: ReadonlySet<string> } = {}): ReturnType<typeof memoryBackend> {
+  return {
+    ...backend,
+    state: backend.state,
+    async linkAt(path, _root, decide) {
+      const link = links.get(path)
+      if (link === undefined) return backend.state.has(path) ? { found: { link: false, directory: directories.has(path) }, done: 'kept' } : 'gone'
+      const found = { link: true, directory: link.directory, owner: link.owner, ...(link.identity === undefined ? {} : { identity: link.identity }) }
+      const action = await decide(found)
+      if (action === 'keep') return { found, done: 'kept' }
+      if (hold?.(path) === true) throw Object.assign(new Error('Windows error 32 (a sharing violation)'), { code: 32 })
+      links.delete(path)
+      if (action !== 'remove') links.set(`${path.slice(0, path.lastIndexOf('\\'))}\\${action.aside}`, link)
+      return { found, done: action === 'remove' ? 'removed' : 'aside' }
+    },
+  }
+}
+
+describe('links at protected names (F-R7-ARRIVAL-1)', () => {
+  const SANDBOX = 'S-1-5-21-1-2-3-1020'
+  const TARGET = `${PROJECT}\\hook-target`
+  const TARGET_DACL = `D:AI(A;ID;0x1301bf;;;S-1-4-1-2-3)`
+
+  it('removes a junction a command made at .husky as soon as the watch tells it came, never what it leads to; said in the log and in doctor', async () => {
+    const husky = `${PROJECT}\\.husky`
+    const links = new Map<string, FakeLink>([[husky, { owner: SANDBOX, directory: true }]])
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [TARGET]: TARGET_DACL }), links)
+    const { access, watches, logs } = keeper(backend, { runningCommands: async () => [], accountSids: [SANDBOX], readLink: async () => TARGET })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    watches.arrive(PROJECT, '.husky', true)
+    await access.settled()
+    expect(links.has(husky)).toBe(false)
+    expect(backend.state.get(TARGET)).toBe(TARGET_DACL)
+    expect(logs.some((line) => line.includes('.husky (to C:\\Users\\you\\proj\\hook-target): a link a command made, removed'))).toBe(true)
+    expect(access.findings().find((finding) => finding.code === 'windows-access-link')?.message).toContain('Fieldbook removed the link (not what it led to)')
+    await access.stopped(PROJECT, 's1')
+    access.close()
+  })
+
+  it("moves aside a link of the person's that comes to a protected name while watched (a command can rename one there); keeps the one found as a session starts, its deny on the link itself, and says so", async () => {
+    const vscode = `${PROJECT}\\.vscode`
+    const husky = `${PROJECT}\\.husky`
+    const links = new Map<string, FakeLink>([[vscode, { owner: PERSON, directory: true, identity: 'v:1' }]])
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [vscode]: BEFORE }), links)
+    const scan = async (folder: string): Promise<ProjectScan> => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [], links: [...links.keys()].filter((path) => path === vscode).map((path) => ({ path, kind: 'top' as const, directory: true })) })
+    const { access, watches, marker } = keeper(backend, { runningCommands: async () => [], accountSids: [SANDBOX], scan, readLink: async () => 'D:\\shared\\settings' })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    expect(marker(PROJECT)).toMatch(/^ready /)
+    expect(links.has(vscode)).toBe(true)
+    // Its deny on the link itself, not carried down (it has nothing in it), recorded as a link's, with its identity.
+    expect(backend.state.get(vscode)).toMatch(new RegExp(`^D:AI\\(D;;0xd0156;;;${GROUP}\\)`))
+    expect(access.record.projects[0]?.protected.find((entry) => entry.path === vscode)).toMatchObject({ link: true, identity: 'v:1' })
+    expect(access.findings().some((finding) => finding.code === 'windows-access-link' && finding.message.includes('.vscode is a link you made'))).toBe(true)
+    // The same link told again (its name added back): kept. Another of the person's renamed to .husky: moved aside.
+    watches.arrive(PROJECT, '.vscode', true)
+    links.set(husky, { owner: PERSON, directory: true, identity: 'h:2' })
+    // (The folder is due by now: as the real watch, what comes under a protected name is still told: wantedWhileDue.)
+    watches.events(PROJECT)?.arrived?.('.husky', true)
+    await access.settled()
+    expect(links.has(vscode)).toBe(true)
+    expect(links.has(husky)).toBe(false)
+    expect([...links.keys()].some((path) => path.startsWith(`${husky}.fieldbook-quarantine-`))).toBe(true)
+    await access.stopped(PROJECT, 's1')
+    // Forget takes the link's deny back, from the link itself.
+    expect((await removeAllAccess(backend, access.record)).failed).toEqual([])
+    expect(backend.state.get(vscode)).not.toContain(GROUP)
+    access.close()
+  })
+
+  it("removes, as a session starts, a link a command made at a protected name while no watch saw it (a .git link at any depth), before the folder's commands run", async () => {
+    const nested = `${PROJECT}\\packages\\app\\.git`
+    const links = new Map<string, FakeLink>([[nested, { owner: SANDBOX, directory: true }]])
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE }), links)
+    const scan = async (folder: string): Promise<ProjectScan> => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 3, partial: false, unreadable: [], links: links.has(nested) ? [{ path: nested, kind: 'git', directory: true }] : [] })
+    const { access, marker } = keeper(backend, { runningCommands: async () => [], accountSids: [SANDBOX], scan })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    expect(links.has(nested)).toBe(false)
+    expect(marker(PROJECT)).toMatch(/^ready /)
+    access.close()
+  })
+
+  it("stops the folder's commands and keeps new ones from running where a command's link cannot be taken off its name (held open without sharing its removal); a session's start that can take it off lets them run again", async () => {
+    const husky = `${PROJECT}\\.husky`
+    const links = new Map<string, FakeLink>([[husky, { owner: SANDBOX, directory: true }]])
+    let holding = true
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE }), links, { hold: () => holding })
+    const generationNow = (): string => access.record.projects[0]?.generation ?? ''
+    const running: RunningCommand[] = []
+    const ended: string[] = []
+    const scan = async (folder: string): Promise<ProjectScan> => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [], links: links.has(husky) ? [{ path: husky, kind: 'top', directory: true }] : [] })
+    const { access, watches, marker, logs } = keeper(backend, { runningCommands: async () => running, accountSids: [SANDBOX], scan, stopCommand: async (each) => (ended.push(each.file), 'stopped') })
+    await access.open()
+    links.delete(husky)
+    await access.started(PROJECT, 's1')
+    expect(marker(PROJECT)).toMatch(/^ready /)
+    running.push({ file: 'r1', generation: generationNow(), command: 'pwsh -c loop' } as RunningCommand)
+    links.set(husky, { owner: SANDBOX, directory: true })
+    watches.arrive(PROJECT, '.husky', true)
+    await access.settled()
+    expect(links.has(husky)).toBe(true)
+    expect(ended).toContain('r1')
+    expect(marker(PROJECT)).toMatch(/^failed /)
+    expect(logs.some((line) => line.includes('could not be taken off it'))).toBe(true)
+    await access.stopped(PROJECT, 's1')
+    // Still held at the next session's start: its commands do not run.
+    running.splice(0)
+    await access.started(PROJECT, 's2')
+    expect(marker(PROJECT)).toMatch(/^failed /)
+    await access.stopped(PROJECT, 's2')
+    holding = false
+    await access.started(PROJECT, 's3')
+    expect(links.has(husky)).toBe(false)
+    expect(marker(PROJECT)).toMatch(/^ready /)
+    access.close()
+  }, 20_000)
+
+  it("removes a command's link found when its watch could not tell what came (a top protected name), and one in a folder that came under a protected name", async () => {
+    const envrc = `${PROJECT}\\.envrc`
+    const devcontainer = `${PROJECT}\\.devcontainer`
+    const inner = `${devcontainer}\\devcontainer.json`
+    const links = new Map<string, FakeLink>([[envrc, { owner: SANDBOX, directory: false }], [inner, { owner: undefined, directory: false }]])
+    const backend = withLinks(memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [devcontainer]: `D:AI(A;ID;0x1301bf;;;S-1-4-1-2-3)` }), links, { directories: new Set([devcontainer]) })
+    const listFolder = async (path: string): Promise<readonly FolderEntry[]> => (path === PROJECT ? [{ name: '.envrc', kind: 'link' }] : path === devcontainer ? [{ name: 'devcontainer.json', kind: 'link' }] : [])
+    const { access, watches } = keeper(backend, { runningCommands: async () => [], accountSids: [SANDBOX], listFolder, kindOf: async (path) => (path === devcontainer ? 'directory' : 'file') })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    watches.unknown(PROJECT)
+    watches.events(PROJECT)?.arrived?.('.devcontainer', true)
+    await access.settled()
+    expect(links.has(envrc)).toBe(false)
+    // Its owner could not be read: taken for a command's.
+    expect(links.has(inner)).toBe(false)
+    expect(backend.state.get(devcontainer)).toContain(`(D;OICI;0xd0156;;;${GROUP})`)
+    await access.stopped(PROJECT, 's1')
+    access.close()
+  })
+})
+
 describe("the runner's notes", () => {
   it('go to the log, oldest first, each once, and anything else in their folder is left alone', async () => {
     const { access, stateDir, logs } = keeper(memoryBackend({}))

@@ -99,14 +99,14 @@
 // uninstall` runs before setup's elevated step removes the group). After setup made the group anew (its SID changes
 // with a new install), every recorded folder is granted again under the new SID and the old entries taken off
 // (reapplyAccess), at setup and when the supervisor finds the SID changed.
-import { mkdir, open, readdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, readlink, rm } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { dirname, join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
 import { LockTimeoutError, withLock } from '../agent/lock.ts'
-import { addToPath, EMPTY_RECORD, grantProject, isProtectedAtTop, sameNameOnWindows, protectedAces, readSecurityOf, removeFromPath, grantReads, isTooManyInner, oneLook, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
-import type { AccessIds, AccessRecord, AclBackend, HeldGeneration, LinkedRecord, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
+import { addToPath, EMPTY_RECORD, grantProject, isProtectedAtTop, normalSid, sameNameOnWindows, scanProject, protectedAces, readSecurityOf, removeFromPath, grantReads, isTooManyInner, oneLook, parseAce, plannedGrant, projectWayPlan, readPlan, refreshProject, removeProjectAccess, removeReads, sameAce, withPlannedReads } from './acl.ts'
+import type { AccessIds, AccessRecord, AclBackend, HeldGeneration, LinkedRecord, NameLook, PathRecord, ProjectRecord, ProjectScan, ProtectedPath } from './acl.ts'
 import type { LinkedFiles } from '../linked-files.ts'
 import { isGeneration, newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NAME, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
 import { commandLabel, WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
@@ -114,6 +114,7 @@ import type { OlderCommand, StopOutcome, UnwatchedFolders, WindowsCommandNotes }
 import type { MoveEvents, MoveWatch } from './acl-native.ts'
 import { parseWindowsCommandLine, windowsProcesses } from '../agent/windows-processes.ts'
 import { deniedBeforeWrites, inheritsHere, insideFolder } from './move-watch.ts'
+import { quarantineName } from '../nested-git.ts'
 
 /** The control request a window sends for "Forget this folder" (the supervisor answers it; forgetWindowsFolder asks). */
 export const WINDOWS_FORGET_REQUEST = 'windows-forget'
@@ -143,6 +144,20 @@ export const MOVE_SETTLE_MOST_MS = 30_000
  */
 /** The most things that came in with permissions of their own a folder keeps to look at again after its renewal. */
 const FLAGGED_MOST = 100
+
+/** How many times a link at a protected name is tried (LINK_RETRY_MS apart) before the folder's commands are stopped. */
+const LINK_TRIES = 5
+const LINK_RETRY_MS = 100
+
+/** How many links taken off protected names doctor names for one folder (the last ones). */
+const LINKS_SAID_MOST = 5
+
+/**
+ * How a link at a protected name was found: it came there while the folder was watched, or what a look while watched
+ * found (`arrived`: one of the person's is moved aside unless it is the one kept); or the look as a session starts
+ * (`grant`: one of the person's is kept, with the deny on the link itself).
+ */
+type LinkFound = 'arrived' | 'grant'
 
 /** The most things looked at, for their deny, in a folder that came under a protected name, or in one look through a folder's protected paths. */
 export const DENY_INSIDE_MOST = 2_000
@@ -674,6 +689,8 @@ export interface WindowsProjectAccessOptions {
   readonly unwatchedFolders?: () => Promise<UnwatchedFolders>
   /** What is at a path, not following a link (node:fs's lstat by default; tests give their own). */
   readonly kindOf?: ((path: string) => Promise<'file' | 'directory' | 'link' | undefined>) | undefined
+  /** Where a link leads, for the log (node:fs's readlink by default; tests give their own). */
+  readonly readLink?: ((path: string) => Promise<string>) | undefined
   /** What is in a folder, each a file, a folder or a link (not followed): a stand-in for tests. */
   readonly listFolder?: ((path: string) => Promise<readonly FolderEntry[]>) | undefined
   /** How often at most a folder's protected paths are looked through again after its watch could not tell (ms). */
@@ -826,6 +843,8 @@ export class WindowsProjectAccess {
   #closed = false
   /** Problems of the last grant or refresh, by folder: doctor's "worth a look". */
   readonly #problems = new Map<string, CheckFinding>()
+  /** What doctor says of the links taken off protected names, the last LINKS_SAID_MOST of each folder's. */
+  readonly #linksSaid = new Map<string, string[]>()
   /** The sessions seen in each folder, and each session's root (SESSIONS_SEEN_NAME), read when first needed. */
   #seen: Promise<{ readonly folders: Map<string, string[]>; readonly roots: Map<string, string> }> | undefined
   /** Sessions in Full access running now (not sandboxed, but a turn all the same), with their folder and root. */
@@ -1281,7 +1300,10 @@ export class WindowsProjectAccess {
       return
     }
     this.#groupSidSeen = record.ids.groupSid
-    const kind = await (this.#options.kindOf ?? defaultKindOf)(path).catch(() => undefined)
+    // A link at that name (F-R7-ARRIVAL-1) is taken off it; anything else gets the deny.
+    const named = await this.#offProtectedName(state, path, 'arrived')
+    if (named === 'gone' || (named !== undefined && named.look.link)) return
+    const kind = named !== undefined ? (named.look.directory ? 'directory' : 'file') : await (this.#options.kindOf ?? defaultKindOf)(path).catch(() => undefined)
     if (kind === undefined || kind === 'link') return
     try {
       await this.#denyPath(state, path, kind === 'directory')
@@ -1310,12 +1332,134 @@ export class WindowsProjectAccess {
   }
 
   /**
+   * A link (a junction, a symbolic link: a name-surrogate reparse point) at a protected name, or in a protected folder
+   * (F-R7-ARRIVAL-1). A deny on the link does not stop a command going through it to what it leads to (Windows checks
+   * no right of the link on the way), and what it leads to has none of the protected name's deny: so the link must not
+   * stay at that name. Looked at by AclBackend.linkAt (the folders on the way held, the name itself opened, never
+   * followed), and, through the same handle:
+   * - one a command made (its owner is not the person, SYSTEM, the Administrators or a service: a sandbox account,
+   *   or an owner that cannot be read) is removed: the link itself, never what it leads to;
+   * - one the person owns that came to the name while the folder was watched (`arrived`: a command can rename the
+   *   person's own link, a pnpm junction say, to that name) is renamed aside in the same folder
+   *   (`<name>.fieldbook-quarantine-<time>-<random>`, as the guard against planted repositories does), unless it is the
+   *   one kept at the folder's last look (its identity recorded), or it is in a `.git` (whose deny it has; no command
+   *   can make anything there);
+   * - one the person owns found as a session starts (`grant`) is kept, with the deny on the link itself (so that no
+   *   command can change where it leads, rename it or remove it), and said in doctor: what it leads to is not protected.
+   * Each said in the log and in doctor. One that cannot be removed or renamed (a command holds it open without sharing
+   * its removal, or keeps Fieldbook out of it) is tried again a few times, then the folder's commands are stopped and its
+   * marker says failed: no command runs there until a session's start can take it off (#linksAtGrant).
+   * @returns what was there (and done); `gone`; or undefined where the backend cannot look (a test's stand-in).
+   */
+  async #offProtectedName(state: FolderState, path: string, how: LinkFound): Promise<{ readonly look: NameLook; readonly done: 'removed' | 'aside' | 'kept' | 'failed' } | 'gone' | undefined> {
+    const backend = this.#options.backend
+    if (backend.linkAt === undefined) return undefined
+    const record = this.#find(state.real)
+    if (record === undefined) return 'gone'
+    const relative = path.slice(state.real.replace(/[\\/]+$/, '').length + 1)
+    let target: string | undefined
+    let decided: 'remove' | 'aside' | 'keep' = 'keep'
+    let looked = false
+    let aside = ''
+    const decide = async (found: NameLook): Promise<'remove' | 'keep' | { readonly aside: string }> => {
+      looked = true
+      // Where it leads, for the log and doctor only (read by its path: what it says is never acted on).
+      target = await (this.#options.readLink ?? readlink)(path).catch(() => undefined)
+      if (!ownedByPerson(found.owner, record.ids.personSid)) return (decided = 'remove')
+      if (how === 'grant' || insideGit(relative)) return (decided = 'keep')
+      const kept = record.protected.find((entry) => entry.link === true && entry.path.toLowerCase() === path.toLowerCase())
+      if (kept !== undefined && kept.identity !== undefined && kept.identity === found.identity) return (decided = 'keep')
+      decided = 'aside'
+      aside = quarantineName(new Date(this.#now()), win32.basename(path))
+      return { aside }
+    }
+    let lastError: unknown
+    for (let attempt = 0; attempt < LINK_TRIES; attempt += 1) {
+      try {
+        const outcome = await backend.linkAt(path, state.real, decide)
+        if (outcome === 'gone') return 'gone'
+        if (!outcome.found.link) return { look: outcome.found, done: outcome.done }
+        this.#problems.delete(`${keyOf(state.real)}:link:${path.toLowerCase()}`)
+        const leads = target === undefined ? '' : ` (to ${target.slice(0, 200)})`
+        if (outcome.done === 'removed') this.#saidLink(state, `${relative}${leads}: a link a command made, removed`, `the agent's commands made ${relative} a link${leads}; Fieldbook removed the link (not what it led to): what a link at a protected name leads to is not protected from the agent's commands. What a command wrote through it before then is where the link led`)
+        else if (outcome.done === 'aside') this.#saidLink(state, `${relative}${leads}: a link of yours that came to that name while the agent ran, moved aside to ${aside}`, `${relative}${leads}, a link you own, came to that name while the agent's commands could run there (a command can rename a link of yours), so Fieldbook moved it aside to ${aside}: what a link at a protected name leads to is not protected from the agent's commands. If you put it there, put it back while the agent is not running; Fieldbook keeps a link of yours it finds there as a session starts`)
+        return { look: outcome.found, done: outcome.done }
+      } catch (error) {
+        lastError = error
+        if (looked && decided === 'keep') break
+        await sleep(LINK_RETRY_MS)
+      }
+    }
+    // Not even looked at (the folders on the way, or the name, could not be opened): what it is cannot be told here, and
+    // the caller goes on as before (a link is left to the next look; anything else gets its deny).
+    if (!looked) {
+      this.#options.log(`windows access: ${state.real}: ${relative.slice(0, 200)} under a protected name could not be looked at (${messageOf(lastError)})`)
+      return undefined
+    }
+    if (decided === 'keep') return 'gone'
+    await this.#linkStuck(state, path, relative, messageOf(lastError))
+    return { look: { link: true, directory: false }, done: 'failed' }
+  }
+
+  /**
+   * A link at a protected name that could not be taken off it: the folder's commands (every generation's: they share
+   * the folder) are stopped, and its marker says failed, so that none runs there until a session's start takes the link
+   * off; said in the log and in doctor.
+   */
+  async #linkStuck(state: FolderState, path: string, relative: string, why: string): Promise<void> {
+    const message = windowsAccessMessage('incomplete', { folder: state.real, detail: `${relative} is a link at a protected name (its target has none of that name's protection) and Fieldbook could not take it off that name (${why}). Fieldbook stopped the agent's commands in the folder, and none runs there until it can; a program may be holding the link open (Task Manager, or restarting Windows, ends it)` })
+    this.#problems.set(`${keyOf(state.real)}:link:${path.toLowerCase()}`, { code: WINDOWS_ACCESS_CODES.link, message, warning: true })
+    this.#options.onFindings?.(this.findings())
+    this.#options.log(`windows access: ${state.real}: ${relative.slice(0, 200)} is a link at a protected name that could not be taken off it (${why}): the folder's commands stopped, and none runs there until it can be`)
+    const running = await this.#runningCommands(state.real)
+    if (running !== 'unknown') {
+      for (const command of running) await (this.#options.stopCommand ?? stopRunner)(command).catch(() => 'refused' as const)
+    }
+    await this.#mark(state.real, { failed: message }).catch(() => undefined)
+  }
+
+  /** A link taken off a protected name: said in the log, and in doctor (the last few of the folder's). */
+  #saidLink(state: FolderState, line: string, finding: string): void {
+    this.#options.log(`windows access: ${state.real}: ${line.slice(0, 400)}`)
+    const key = `${keyOf(state.real)}:links`
+    const said = [...(this.#linksSaid.get(key) ?? []), finding].slice(-LINKS_SAID_MOST)
+    this.#linksSaid.set(key, said)
+    this.#problems.set(key, { code: WINDOWS_ACCESS_CODES.link, message: `In ${state.real}: ${said.join('. ')}.`, warning: true })
+    this.#options.onFindings?.(this.findings())
+  }
+
+  /**
+   * As a session starts, the links the folder's look found at protected names (ProjectScan.links): each taken off its
+   * name or kept (#offProtectedName, `grant`); those kept given the deny on the link itself, as protected paths of their
+   * own (ProtectedPath.link), and said in doctor. One that could not be taken off is in `stuck`: the folder's commands
+   * do not run.
+   */
+  async #linksAtGrant(state: FolderState, found: ProjectScan, stuck: string[]): Promise<ProjectScan> {
+    const kept: ProtectedPath[] = []
+    for (const link of found.links ?? []) {
+      const named = await this.#offProtectedName(state, link.path, 'grant')
+      if (named === undefined) continue
+      if (named === 'gone') continue
+      if (named.done === 'failed') stuck.push(`${link.path}: a link at a protected name that could not be removed`)
+      else if (named.look.link && named.done === 'kept') kept.push({ path: link.path, kind: link.kind, directory: false, link: true, ...(named.look.identity === undefined ? {} : { identity: named.look.identity }) })
+    }
+    const key = `${keyOf(state.real)}:keptLinks`
+    if (kept.length === 0) this.#problems.delete(key)
+    else {
+      const names = kept.slice(0, 5).map((entry) => entry.path.slice(state.real.length + 1)).join(', ') + (kept.length > 5 ? `, and ${String(kept.length - 5)} more` : '')
+      this.#problems.set(key, { code: WINDOWS_ACCESS_CODES.link, message: `In ${state.real}, ${names} ${kept.length === 1 ? 'is a link' : 'are links'} you made at a protected name. Fieldbook keeps the agent's commands from changing, renaming or removing ${kept.length === 1 ? 'it' : 'them'}, but not what ${kept.length === 1 ? 'it leads' : 'they lead'} to: where that is in the project, or anywhere else the agent's commands may write, they can change what your tools read there (a git hook, an editor's settings). Make ${kept.length === 1 ? 'it a real folder or file' : 'them real folders or files'} if that matters.`, warning: true })
+    }
+    this.#options.onFindings?.(this.findings())
+    return kept.length === 0 ? found : { ...found, paths: [...found.paths, ...kept] }
+  }
+
+  /**
    * What is in a folder under a protected name that its deny, carried down, does not hold off: a thing with entries of
    * its own that let a command write before the inherited deny, or a protected DACL that inherits nothing
    * (deniedBeforeWrites). Each given the deny of its own; links are neither followed nor changed. At most
    * DENY_INSIDE_MOST things looked at (`more`: the rest left to the renewal, and said).
    */
-  async #denyInside(state: FolderState, folder: string, budget = { left: DENY_INSIDE_MOST }): Promise<{ denied: number; more: boolean }> {
+  async #denyInside(state: FolderState, folder: string, budget = { left: DENY_INSIDE_MOST }, how: LinkFound = 'arrived'): Promise<{ denied: number; more: boolean }> {
     const record = this.#find(state.real)
     if (record === undefined) return { denied: 0, more: false }
     let denied = 0
@@ -1329,18 +1473,25 @@ export class WindowsProjectAccess {
           return
         }
         budget.left -= 1
-        if (entry.kind === 'link') continue
         const path = win32.join(dir, entry.name)
+        let kind = entry.kind
+        if (kind === 'link') {
+          // A link in what came under a protected name: taken off its name (never followed). Node calls every reparse
+          // point a link: one that leads nowhere else (a cloud file's placeholder) is denied as what it is.
+          const named = await this.#offProtectedName(state, path, how)
+          if (named === undefined || named === 'gone' || named.look.link) continue
+          kind = named.look.directory ? 'directory' : 'file'
+        }
         try {
           const { security, owner } = await readSecurityOf(this.#options.backend, path, state.real)
           if (!deniedBeforeWrites(security, { groupSid: record.ids.groupSid, personSid: record.ids.personSid, owner, accountSids: this.#accountSids ?? [] })) {
-            await this.#denyPath(state, path, entry.kind === 'directory')
+            await this.#denyPath(state, path, kind === 'directory')
             denied += 1
           }
         } catch {
           // Gone, or not to be read: the renewal due covers what inherits; what does not is said after it.
         }
-        if (entry.kind === 'directory') await walk(path)
+        if (kind === 'directory') await walk(path)
       }
     }
     await walk(folder)
@@ -1388,22 +1539,37 @@ export class WindowsProjectAccess {
           more ||= inside.more
           return
         }
-        // A .git: what is directly in it, and its hooks and info folders whole.
+        // A .git: what is directly in it, and its hooks and info folders whole. A link in it that a command made is
+        // removed; one the person made there (a hooks folder kept elsewhere) has the .git's deny already.
         for (const entry of await list(path).catch(() => [])) {
           const upper = entry.name.toUpperCase()
-          if (entry.kind === 'link' || (entry.kind === 'directory' && upper !== 'HOOKS' && upper !== 'INFO')) continue
+          if (entry.kind === 'link') {
+            const named = await this.#offProtectedName(state, win32.join(path, entry.name), 'arrived')
+            if (named === undefined || named === 'gone' || named.look.link) continue
+            await look(win32.join(path, entry.name), named.look.directory ? 'directory' : 'file', true)
+            continue
+          }
+          if (entry.kind === 'directory' && upper !== 'HOOKS' && upper !== 'INFO') continue
           await look(win32.join(path, entry.name), entry.kind, true)
         }
       }
+      /** A protected name that is (or Node takes for) a link: taken off its name, or looked at as what it is. */
+      const linkAt = async (path: string, whole: boolean): Promise<void> => {
+        const named = await this.#offProtectedName(state, path, 'arrived')
+        if (named === undefined || named === 'gone' || named.look.link) return
+        await look(path, named.look.directory ? 'directory' : 'file', whole)
+      }
       for (const entry of await list(state.real).catch(() => [])) {
-        if (entry.kind === 'link' || !isProtectedAtTop(entry.name) || entry.name.toUpperCase() === '.GIT') continue
-        await look(win32.join(state.real, entry.name), entry.kind, true)
+        if (!isProtectedAtTop(entry.name) || entry.name.toUpperCase() === '.GIT') continue
+        if (entry.kind === 'link') await linkAt(win32.join(state.real, entry.name), true)
+        else await look(win32.join(state.real, entry.name), entry.kind, true)
       }
       const gits = new Map<string, string>()
       for (const path of [win32.join(state.real, '.git'), ...record.protected.map((entry) => entry.path).filter((path) => win32.basename(path).toUpperCase() === '.GIT')]) gits.set(path.toLowerCase(), path)
       for (const git of gits.values()) {
         const kind = await (this.#options.kindOf ?? defaultKindOf)(git).catch(() => undefined)
         if (kind === 'directory' || kind === 'file') await look(git, kind, false)
+        else if (kind === 'link') await linkAt(git, false)
       }
       if (denied > 0 || more) this.#options.log(`windows access: ${state.real}: its watch could not tell what came into it, so its protected paths were looked through again: ${String(denied)} denied to the sandbox now${more ? `; more than ${String(DENY_INSIDE_MOST)} things, the rest left to the renewal` : ''}`)
     })
@@ -1955,7 +2121,15 @@ export class WindowsProjectAccess {
       }
       // One walk through the folder for its hard-linked files and its protected paths both (oneLook), where no test
       // gives its own; Windows' own walk, carrying the folder's entries down, is apart.
-      const look = this.#options.scan === undefined && this.#options.linked === undefined ? oneLook(real) : { scan: this.#options.scan, linked: this.#options.linked, relook: this.#options.relook, objects: this.#options.objects }
+      const looked = this.#options.scan === undefined && this.#options.linked === undefined ? oneLook(real) : { scan: this.#options.scan, linked: this.#options.linked, relook: this.#options.relook, objects: this.#options.objects }
+      // The links its look finds at protected names, taken off them (or kept, the person's) before the protected paths
+      // are denied (F-R7-ARRIVAL-1); one that cannot be taken off keeps the folder's commands from running.
+      const stuck: string[] = []
+      const scanned = looked.scan ?? ((path: string) => scanProject(path))
+      const look = { ...looked, scan: async (path: string): Promise<ProjectScan> => {
+        const found = await scanned(path)
+        return keyOf(path) === keyOf(real) ? this.#linksAtGrant(this.#state(real), found, stuck) : found
+      } }
       const outcome =
         first || earlier === undefined
           ? await grantProject(this.#options.backend, { folder, real, ids, generation, earlier, now, scan: look.scan, linked: look.linked, knownOriginal: this.#knownOriginal(real), keep: this.#keep(real), projectRoots: this.#projectRoots(real), accountSids, rootBefore, relook: look.relook, objects: look.objects, held, recordInner: (inner) => this.#commit((latest) => { const now = latest.projects.find((project) => keyOf(project.real) === keyOf(real)); return now === undefined ? latest : withProject(latest, { ...now, inner }) }) })
@@ -2007,7 +2181,7 @@ export class WindowsProjectAccess {
       }
       // A protected path that could not be denied leaves a way out: no command runs there until it can be. Nor where the
       // folder could not be looked through whole (a .git past what was looked at would have no deny entry).
-      const unprotected = failedHere.filter((line) => !line.startsWith('could not look in'))
+      const unprotected = [...failedHere.filter((line) => !line.startsWith('could not look in')), ...stuck]
       const whole = unprotected.length === 0 && outcome.record.ids.projectSid === ids.projectSid && outcome.record.pendingProjectSid === undefined
       await this.#mark(real, whole ? (after === 'ready' ? { ready: generation } : 'stale') : { failed: windowsAccessMessage('incomplete', { folder: real, detail: (unprotected.length > 0 ? unprotected : failedHere).slice(0, 3).join('; ') }) })
       return whole
@@ -2182,6 +2356,23 @@ function withReadsOf(reads: readonly PathRecord[], granted: readonly PathRecord[
 /** Whether two lists of reads say the same (paths and entries, in order). */
 function sameReads(a: readonly PathRecord[], b: readonly PathRecord[]): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
+}
+
+/**
+ * Whether an owner is the person, or one no command's token can be (SYSTEM, the Administrators, a service): a link it
+ * owns was not made by a command. Any other owner (a sandbox account, a logon session's, Everyone, one that could not be
+ * read) is taken for a command's.
+ */
+function ownedByPerson(owner: string | undefined, personSid: string): boolean {
+  if (owner === undefined) return false
+  const sid = normalSid(owner)
+  return sid === normalSid(personSid) || sid === 'S-1-5-18' || sid === 'S-1-5-32-544' || /^S-1-5-80-/.test(sid)
+}
+
+/** Whether a path in a project (relative to it) is inside a `.git` (below it, not the `.git` itself). */
+function insideGit(relative: string): boolean {
+  const segments = relative.split(/[\\/]+/).filter((segment) => segment !== '')
+  return segments.slice(0, -1).some((segment) => sameNameOnWindows(segment, '.git'))
 }
 
 /** One thing in a folder, as #denyInside reads it. */

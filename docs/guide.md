@@ -609,7 +609,18 @@ Privacy panel say whether it does). In the sandbox, commands:
   (a name that is not there cannot be mounted read-only), on Windows a command can create it and write it until
   Fieldbook's watch denies it, usually within a second (longer while a renewal of a big folder runs): a folder keeps
   what was put in it by then, and the command that made the file can go on writing through what it already has open;
-  on a Mac it is refused. The summary at the end of the turn warns about changes to these files, so check
+  on a Mac it is refused. On Windows a command can also make that name a link (a junction or a symbolic link) to a
+  folder or file it may write: a deny on a link does not stop anything going through it, so Fieldbook takes the link
+  off the name as soon as its watch sees it (within the same second or so): a link a command made is removed (the link
+  only, never what it leads to), and a link of yours that comes there while the agent works in the folder is moved
+  aside (`<name>.fieldbook-quarantine-…`), since a command could have renamed it there. Until then the command can
+  write through the link, and what it wrote stays where the link led, no longer under the protected name; a command
+  that makes the link again and again keeps one there part of the time for as long as it runs, as on Linux. A link
+  that cannot be removed (a program holding it open) stops the folder's commands, and none runs there until Fieldbook
+  can remove it. A link of yours that Fieldbook finds at a protected name as a session starts is kept, and commands
+  cannot change, rename or remove it; but what it leads to is not protected, and `fieldbook doctor` names it. A hard
+  link made at a protected name gets the deny on the file itself, so writing it through its other names is refused
+  too. The summary at the end of the turn warns about changes to these files, so check
   it before you open a terminal in the folder or reopen it in VS Code;
 - cannot leave a new git repository in the project for your git to open (see
   [A new repository in the project](#a-new-repository-in-the-project));

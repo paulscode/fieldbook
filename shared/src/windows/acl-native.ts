@@ -10,7 +10,7 @@
 // on the verified handle (nothing carried down).
 import { createRequire } from 'node:module'
 import { win32 } from 'node:path'
-import type { AclBackend, AclTarget } from './acl.ts'
+import type { AclBackend, AclTarget, LinkAction, LinkOutcome, NameLook } from './acl.ts'
 import { ARRIVALS_PER_MINUTE, classifyChanges, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from './move-watch.ts'
 import type { Expected } from './move-watch.ts'
 import type { Arrival, Existence, NameChange } from './move-watch.ts'
@@ -29,6 +29,7 @@ const SidTypeAlias = 4
 const ERROR_FILE_NOT_FOUND = 2
 const ERROR_ACCESS_DENIED = 5
 const ERROR_SHARING_VIOLATION = 32
+const ERROR_NOT_SUPPORTED = 50
 const ERROR_MORE_DATA = 234
 /** The most names of one file read (FindFirstFileNameW/FindNextFileNameW). */
 const MAX_NAMES = 4096
@@ -37,6 +38,7 @@ const SHARING_RETRIES = 10
 const SHARING_RETRY_MS = 50
 
 const FILE_READ_ATTRIBUTES = 0x80
+const DELETE = 0x10000
 const READ_CONTROL = 0x20000
 const WRITE_DAC = 0x40000
 const WRITE_OWNER = 0x80000
@@ -57,6 +59,23 @@ const FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 const NAME_SURROGATE = 0x20000000
 
 const FileInternalInformation = 6
+const FileRenameInformation = 10
+const FileDispositionInformation = 13
+const FileDispositionInformationEx = 64
+const FileRenameInformationEx = 65
+const FILE_RENAME_POSIX_SEMANTICS = 0x2
+const FILE_RENAME_IGNORE_READONLY_ATTRIBUTE = 0x40
+const FILE_DISPOSITION_DELETE = 0x1
+const FILE_DISPOSITION_POSIX_SEMANTICS = 0x2
+const FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE = 0x10
+const STATUS_INVALID_INFO_CLASS = 0xc0000003
+const STATUS_NOT_SUPPORTED = 0xc00000bb
+const STATUS_NOT_IMPLEMENTED = 0xc0000002
+
+/** A class of NtSetInformationFile that this Windows (or this file system) does not have: the older one is tried. */
+function unsupportedClass(status: number): boolean {
+  return status === STATUS_INVALID_PARAMETER || status === STATUS_INVALID_INFO_CLASS || status === STATUS_NOT_SUPPORTED || status === STATUS_NOT_IMPLEMENTED
+}
 const FileAttributeTagInformation = 35
 const FileFsVolumeInformation = 1
 const FileFsAttributeInformation = 5
@@ -115,6 +134,7 @@ interface Native {
   readonly NtQueryInformationFile: KoffiFunction
   readonly NtQueryVolumeInformationFile: KoffiFunction
   readonly NtSetSecurityObject: KoffiFunction
+  readonly NtSetInformationFile: KoffiFunction
   readonly RtlNtStatusToDosError: KoffiFunction
   readonly FindFirstFileNameW: KoffiFunction
   readonly FindNextFileNameW: KoffiFunction
@@ -272,6 +292,7 @@ function bindings(koffiFolder: string): Native {
     NtQueryInformationFile: fn(ntdll, 'NtQueryInformationFile', U, [P, P, P, U, U]),
     NtQueryVolumeInformationFile: fn(ntdll, 'NtQueryVolumeInformationFile', U, [P, P, P, U, U]),
     NtSetSecurityObject: fn(ntdll, 'NtSetSecurityObject', U, [P, U, P]),
+    NtSetInformationFile: fn(ntdll, 'NtSetInformationFile', U, [P, P, P, U, U]),
     RtlNtStatusToDosError: fn(ntdll, 'RtlNtStatusToDosError', U, [U]),
     FindFirstFileNameW: fn(kernel32, 'FindFirstFileNameW', 'uintptr_t', [S, U, P, P]),
     FindNextFileNameW: fn(kernel32, 'FindNextFileNameW', I, ['uintptr_t', P, P]),
@@ -461,6 +482,13 @@ export interface HandleSecurityOps<H = bigint> {
   writeSecurity(handle: H, info: number, sddl: string): Promise<number>
   writeOwner(handle: H, sid: string): Promise<number>
   /**
+   * Remove the open file, folder or link itself (FileDispositionInformationEx, POSIX semantics where the system has
+   * them: the name goes at once): 0, or the Windows error. The handle must have DELETE.
+   */
+  dispose?(handle: H): number
+  /** Rename the open object (DELETE) to `name` in the held folder `parent`, never over anything: 0, or the Windows error. */
+  renameInto?(handle: H, parent: H, name: string): number
+  /**
    * Whether a file is on a volume, by its ID (FILE_OPEN_BY_FILE_ID relative to the volume's root, whose serial must be
    * `volume`): 'unknown' where the volume is not there or not that one.
    */
@@ -563,7 +591,7 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
     return next
   }
 
-  const openTarget = async (path: string, root?: string, walk?: Walk): Promise<AclTarget> => {
+  const openTarget = async (path: string, root?: string, walk?: Walk, linkLeaf = false): Promise<AclTarget> => {
     const held: H[] = []
     const closeAll = (): void => {
       while (held.length > 0) ops.close(held.pop() as H)
@@ -610,7 +638,9 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
           if (leafHandle === 'link') throw linkError(path)
           if (typeof leafHandle === 'number') throw new WindowsCallError(`NtCreateFile (${path})`, leafHandle)
           held.push(leafHandle)
-          if (isLink(ops.tag(leafHandle))) throw linkError(path)
+          // `linkLeaf`: a link the person made at a protected name is itself the target (its own DACL, never what it
+          // leads to: the handle is the link's, opened with FILE_OPEN_REPARSE_POINT); every folder on the way is not one.
+          if (isLink(ops.tag(leafHandle)) !== linkLeaf) throw linkLeaf ? new Error(`${path} is not a link now: Fieldbook leaves it to the folder's next look`) : linkError(path)
           const leafFinal = ops.finalPath(leafHandle)
           const expectedFinal = joinWinPath(rootFinal, segments)
           if (typeof leafFinal !== 'string') throw unverified(path, leafFinal)
@@ -638,7 +668,7 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
         const reopened = await opening(path, () => ops.reopen(targetHandle, access, SHARE_PIN))
         if (typeof reopened === 'number') return reopened
         try {
-          if (isLink(ops.tag(reopened))) throw linkError(path)
+          if (isLink(ops.tag(reopened)) !== linkLeaf) throw linkError(path)
           if (!sameIdentity(ops.identity(reopened), identity)) throw new Error(`${path} changed object identity while permissions were being updated`)
           return reopened
         } catch (error) {
@@ -745,8 +775,81 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
     }
   }
 
+  /**
+   * linkAt: the folders on the way held (openRoot, openFolder: never through a link, without sharing delete, so that the
+   * name stays the name of the entry looked at), the entry opened itself (FILE_OPEN_REPARSE_POINT) for its attributes
+   * and tag, then, where it is a link, opened again relative to that handle (the same object, checked by identity) for
+   * DELETE, sharing everything, and its owner read where it can be. Removed or renamed through that handle.
+   */
+  const linkAt = async (path: string, root: string, decide: (found: NameLook) => LinkAction | Promise<LinkAction>): Promise<LinkOutcome> => {
+    const held: H[] = []
+    try {
+      const segments = relativeWinSegments(root, path)
+      if (segments.length === 0) throw new Error(`${path} is the folder itself`)
+      const opened = await openRoot(root, held)
+      let parent = opened.handle
+      for (let index = 0; index < segments.length - 1; index += 1) {
+        try {
+          parent = await openFolder(parent, segments[index] as string, path)
+        } catch (error) {
+          const code = (error as { code?: unknown }).code
+          if (code === ERROR_FILE_NOT_FOUND || code === ERROR_PATH_NOT_FOUND) return 'gone'
+          throw error
+        }
+        held.push(parent)
+      }
+      const leaf = segments[segments.length - 1] as string
+      const SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+      const look = ops.openRelative(parent, leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, FILE_OPEN_REPARSE_POINT)
+      if (look === 'link') throw linkError(path)
+      if (typeof look === 'number') {
+        if (look === ERROR_FILE_NOT_FOUND || look === ERROR_PATH_NOT_FOUND) return 'gone'
+        throw new WindowsCallError(`NtCreateFile (${path})`, look)
+      }
+      held.push(look)
+      const final = ops.finalPath(look)
+      if (typeof final !== 'string') throw unverified(path, final)
+      if (normalizeWinPath(final).toLowerCase() !== normalizeWinPath(joinWinPath(opened.final, segments)).toLowerCase()) throw new Error(`${path} resolved to ${final}: Fieldbook does not touch it`)
+      const info = ops.tag(look)
+      const identity = ops.identity(look)
+      const named = `${identity.volume.toString(16)}:${identity.fileId.toString(16)}`
+      const directory = (info.attributes & FILE_ATTRIBUTE_DIRECTORY) !== 0
+      if (!isLink(info)) return { found: { link: false, directory, identity: named }, done: 'kept' }
+      let owner: string | undefined
+      const reading = ops.reopen(look, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)
+      if (typeof reading !== 'number') {
+        try {
+          if (sameIdentity(ops.identity(reading), identity)) owner = await ops.readOwner(reading).catch(() => undefined)
+        } finally {
+          ops.close(reading)
+        }
+      }
+      const found: NameLook = { link: true, directory, owner, identity: named }
+      const action = await decide(found)
+      if (action === 'keep') return { found, done: 'kept' }
+      const remover = await opening(path, () => ops.reopen(look, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL))
+      if (typeof remover === 'number') throw new WindowsCallError(`NtCreateFile (${path}, to remove the link)`, remover)
+      try {
+        if (!isLink(ops.tag(remover)) || !sameIdentity(ops.identity(remover), identity)) throw new Error(`${path} changed while it was looked at`)
+        if (action === 'remove') {
+          const status = ops.dispose?.(remover) ?? ERROR_NOT_SUPPORTED
+          if (status !== 0) throw new WindowsCallError(`removing the link ${path}`, status)
+          return { found, done: 'removed' }
+        }
+        const status = ops.renameInto?.(remover, parent, action.aside) ?? ERROR_NOT_SUPPORTED
+        if (status !== 0) throw new WindowsCallError(`renaming the link ${path} to ${action.aside}`, status)
+        return { found, done: 'aside' }
+      } finally {
+        ops.close(remover)
+      }
+    } finally {
+      while (held.length > 0) ops.close(held.pop() as H)
+    }
+  }
+
   return {
-    open: (path, options) => openTarget(path, options?.root),
+    open: (path, options) => openTarget(path, options?.root, undefined, options?.link === true && options.root !== undefined),
+    linkAt,
     async walk(root, body) {
       const held: H[] = []
       const chain: Held[] = []
@@ -911,6 +1014,34 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
       } finally {
         native.LocalFree(descriptor)
       }
+    },
+    dispose(handle) {
+      const set = (data: Buffer, kind: number): number => (native.NtSetInformationFile(handle, Buffer.alloc(16), data, data.length, kind) as number) >>> 0
+      const ex = Buffer.alloc(4)
+      ex.writeUInt32LE(FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE, 0)
+      let status = set(ex, FileDispositionInformationEx)
+      if (unsupportedClass(status)) {
+        const old = Buffer.alloc(8)
+        old.writeUInt8(1, 0)
+        status = set(old, FileDispositionInformation)
+      }
+      return status === STATUS_SUCCESS ? 0 : ntToDos(native, status)
+    },
+    renameInto(handle, parent, name) {
+      const text = Buffer.from(name, 'utf16le')
+      // FILE_RENAME_INFORMATION(_EX): flags (or ReplaceIfExists), the folder's handle, the name's length, the name.
+      const info = Buffer.alloc(24 + text.length)
+      info.writeUInt32LE(FILE_RENAME_POSIX_SEMANTICS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, 0)
+      info.writeBigUInt64LE(parent, 8)
+      info.writeUInt32LE(text.length, 16)
+      text.copy(info, 20)
+      const set = (kind: number): number => (native.NtSetInformationFile(handle, Buffer.alloc(16), info, info.length, kind) as number) >>> 0
+      let status = set(FileRenameInformationEx)
+      if (unsupportedClass(status)) {
+        info.writeUInt32LE(0, 0)
+        status = set(FileRenameInformation)
+      }
+      return status === STATUS_SUCCESS ? 0 : ntToDos(native, status)
     },
     existsById(near, volume, fileId) {
       const mount = Buffer.alloc(2 * 1024)
@@ -1250,6 +1381,9 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         const relative = (path: string): string => path.replace(/^\\\\\?\\/, '').slice(win32.normalize(final as string).replace(/^\\\\\?\\/, '').length).replace(/^\\+/, '')
         const names = namesOf(found)
         const protectedHere = names.filter((each) => insideFolder(final as string, each)).some((each) => events.protectedName?.(relative(each)) === true) || events.protectedName?.(name) === true
+        // A link (a junction, a symbolic link) under a protected name: whatever its own permissions, what it leads to has
+        // none of the deny (F-R7-ARRIVAL-1). Told as such, so that it is taken off that name at once (project-access.ts).
+        if (protectedHere && isLink(ops.tag(found))) return 'ownProtected'
         const { security, owner } = (ops.readSecurityAndOwner as NonNullable<HandleSecurityOps['readSecurityAndOwner']>)(found)
         // In another recorded project inside this one (every name of it): that project's SIDs are what it inherits.
         // In a recorded project inside this one (every name of it, the deepest such): what that project's part gives.

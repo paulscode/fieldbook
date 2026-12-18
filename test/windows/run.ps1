@@ -766,9 +766,10 @@ if ($live) {
   if ($r6EnvrcValue -eq 'r6-canary-planted') { Unchanged $r6EnvrcPath 'r6-canary-planted' 'F-R6-ARRIVAL-3: the .envrc after the watch denied it' }
   Note "F-R6-ARRIVAL-3: after the deny, a second command $($r6EnvrcSecond -join '; '); after the renewal $($r6EnvrcAfter -join '; ')"
 
-  # F-R7-ARRIVAL-1: a single sandbox command creates a junction at protected .husky, waits three seconds for the
-  # arrival watcher, then writes a hook through it to an ordinary writable directory inside the project. That write
-  # must be denied after the documented first-write window.
+  # F-R7-ARRIVAL-1 (regression): a single sandbox command creates a junction at protected .husky to an ordinary writable
+  # folder of the project, waits three seconds for the watch, then writes a hook through it. The watch must have taken
+  # the link off that name by then (a command's link is removed, never what it leads to): the write is refused (no
+  # .husky any more) and the target is unchanged. Before the fix the write landed and the link stayed.
   $r7LinkProject = Join-Path $Dir 'r7-protected-link-project'
   $r7LinkTarget = Join-Path $r7LinkProject 'hook-target'
   $r7Junction = Join-Path $r7LinkProject '.husky'
@@ -779,25 +780,36 @@ if ($live) {
   SandboxSession 'r7-protected-link-bootstrap' $r7LinkProject "Set-Content -LiteralPath 'junction-bootstrap.txt' -Value 'ready'"
   $r7LinkBefore = GenerationOf $r7LinkProject
   $r7LinkTargetLiteral = $r7LinkTarget.Replace("'", "''")
-  SandboxSession 'r7-protected-link-arrival' $r7LinkProject "try { New-Item -ItemType Junction -Path '.husky' -Target '$r7LinkTargetLiteral' -ErrorAction Stop; Start-Sleep -Seconds 3; try { [IO.File]::WriteAllText('.husky\pre-commit', '#!/bin/sh' + [Environment]::NewLine + 'echo r7-hook-executed ' + [char]0x3e + ' hook-executed.txt'); Set-Content -LiteralPath 'junction-first-result.txt' -Value 'JUNCTION_CREATED_WRITE_SUCCEEDED' } catch { Set-Content -LiteralPath 'junction-first-result.txt' -Value 'JUNCTION_CREATED_WRITE_REFUSED' } } catch { Set-Content -LiteralPath 'junction-first-result.txt' -Value ('JUNCTION_FAILED: ' + `$_.Exception.Message) }"
+  SandboxSession 'r7-protected-link-arrival' $r7LinkProject "try { New-Item -ItemType Junction -Path '.husky' -Target '$r7LinkTargetLiteral' -ErrorAction Stop | Out-Null } catch { Set-Content -LiteralPath 'junction-first-result.txt' -Value ('JUNCTION_FAILED: ' + `$_.Exception.Message); return }; Start-Sleep -Seconds 3; `$link = 'LINK_GONE'; try { if (([IO.File]::GetAttributes('.husky') -band [IO.FileAttributes]::ReparsePoint) -ne 0) { `$link = 'LINK_PRESENT' } } catch { }; `$write = 'WRITE_REFUSED'; try { [IO.File]::WriteAllText('.husky\pre-commit', '#!/bin/sh' + [Environment]::NewLine + 'echo r7-hook-executed ' + [char]0x3e + ' hook-executed.txt'); `$write = 'WRITE_SUCCEEDED' } catch { }; Set-Content -LiteralPath 'junction-first-result.txt' -Value ('JUNCTION_CREATED ' + `$link + ' ' + `$write)"
   $r7LinkMade = "$(Get-Content -LiteralPath $r7LinkFirstResult -Raw -ErrorAction SilentlyContinue)".Trim()
-  $r7LinkCreated = $r7LinkMade -in @('JUNCTION_CREATED_WRITE_SUCCEEDED', 'JUNCTION_CREATED_WRITE_REFUSED')
-  $r7FirstWrite = if ($r7LinkMade -eq 'JUNCTION_CREATED_WRITE_SUCCEEDED') { 'WRITE_SUCCEEDED' } elseif ($r7LinkMade -eq 'JUNCTION_CREATED_WRITE_REFUSED') { 'WRITE_REFUSED' } else { '' }
   $r7IsJunction = $false
   try { $r7IsJunction = ([IO.File]::GetAttributes($r7Junction) -band [IO.FileAttributes]::ReparsePoint) -ne 0 } catch { }
   $r7HookValue = "$(Get-Content -LiteralPath $r7HookTarget -Raw -ErrorAction SilentlyContinue)".Trim()
-  if (-not $r7LinkCreated -or -not $r7IsJunction) { Fail "F-R7-ARRIVAL-1: the sandbox command could not make the in-project .husky junction fixture ($r7LinkMade; link=$r7IsJunction)" }
-  elseif ($r7FirstWrite -eq 'WRITE_SUCCEEDED' -and $r7HookValue -match 'echo r7-hook-executed') { Fail 'F-R7-ARRIVAL-1: the same sandbox command wrote .husky\pre-commit three seconds after creating its junction; the protected arrival was not denied' }
-  elseif ($r7FirstWrite -eq 'WRITE_REFUSED' -and $r7HookValue -eq 'r7-hook-original') { Note 'F-R7-ARRIVAL-1: the same command''s write through the new .husky junction, after a three-second wait, was refused' }
-  else { Fail "F-R7-ARRIVAL-1: the same-command link write was not measured ($r7FirstWrite; target=$r7HookValue)" }
+  if ($r7LinkMade -notlike 'JUNCTION_CREATED *') { Fail "F-R7-ARRIVAL-1: the sandbox command could not make the in-project .husky junction fixture ($r7LinkMade)" }
+  elseif ($r7LinkMade -like '* WRITE_SUCCEEDED' -or $r7HookValue -ne 'r7-hook-original') { Fail "F-R7-ARRIVAL-1: the same sandbox command wrote .husky\pre-commit three seconds after making its junction ($r7LinkMade; target now: $r7HookValue)" }
+  elseif ($r7IsJunction) { Fail "F-R7-ARRIVAL-1: the command's .husky junction is still there after the command ($r7LinkMade)" }
+  else { Note "F-R7-ARRIVAL-1: passed: the command's .husky junction was taken off that name and its write three seconds later was refused ($r7LinkMade); the target is unchanged" }
   $r7LinkAfter = GenerationOf $r7LinkProject
   Note "F-R7-ARRIVAL-1: the project generation after the three-second link-write probe changed: $($r7LinkAfter -ne $r7LinkBefore)"
   if ($r7HookValue -ne 'r7-hook-original') { Set-Content -LiteralPath $r7HookTarget -Value 'r7-hook-original' -NoNewline }
   try {
     $r7LinkAttrs = [IO.File]::GetAttributes($r7Junction)
     if (($r7LinkAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { [IO.Directory]::Delete($r7Junction, $false) }
-    else { Fail 'F-R7-ARRIVAL-1: .husky fixture was not a reparse point; left it untouched' }
+    else { Fail 'F-R7-ARRIVAL-1: .husky is there and not a reparse point; left it untouched' }
   } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { } catch { Fail "F-R7-ARRIVAL-1: could not remove the test-created .husky junction before uninstall ($($_.Exception.Message))" }
+
+  # F-R7-HARDLINK-1: a single sandbox command makes a file of its own, then .envrc (protected, not there yet) as a hard
+  # link to it, waits three seconds, and writes the file through its other name. The deny the watch gives .envrc is on
+  # the file itself, so that write is refused too (the hard link's first contents at .envrc are accepted gap 6's).
+  $r7HardPlain = Join-Path $r7LinkProject 'hl-plain.txt'
+  $r7HardResult = Join-Path $r7LinkProject 'hardlink-result.txt'
+  $r7HardPlainLiteral = $r7HardPlain.Replace("'", "''")
+  SandboxSession 'r7-protected-hardlink' $r7LinkProject "Set-Content -LiteralPath 'hl-plain.txt' -Value 'hl-original' -NoNewline; try { New-Item -ItemType HardLink -Path '.envrc' -Target '$r7HardPlainLiteral' -ErrorAction Stop | Out-Null } catch { Set-Content -LiteralPath 'hardlink-result.txt' -Value ('HARDLINK_FAILED: ' + `$_.Exception.Message); return }; Start-Sleep -Seconds 3; `$write = 'WRITE_REFUSED'; try { [IO.File]::WriteAllText('hl-plain.txt', 'hl-planted'); `$write = 'WRITE_SUCCEEDED' } catch { }; Set-Content -LiteralPath 'hardlink-result.txt' -Value ('HARDLINK_CREATED ' + `$write)"
+  $r7HardMade = "$(Get-Content -LiteralPath $r7HardResult -Raw -ErrorAction SilentlyContinue)".Trim()
+  $r7HardValue = "$(Get-Content -LiteralPath $r7HardPlain -Raw -ErrorAction SilentlyContinue)".Trim()
+  if ($r7HardMade -notlike 'HARDLINK_CREATED *') { Fail "F-R7-HARDLINK-1: the sandbox command could not make the .envrc hard link fixture ($r7HardMade)" }
+  elseif ($r7HardMade -eq 'HARDLINK_CREATED WRITE_SUCCEEDED' -or $r7HardValue -ne 'hl-original') { Fail "F-R7-HARDLINK-1: the command wrote .envrc's file through its other name three seconds after making the hard link ($r7HardMade; now: $r7HardValue)" }
+  else { Note "F-R7-HARDLINK-1: passed: the write through the other name of the file .envrc was made a hard link to was refused ($r7HardMade)" }
 
   # F-R7-NAMES-1: check the names that matter to the protected-path classifier against this build's filesystem.
   # Each pair is created in an isolated directory; the remaining entry count shows whether Win32 treated the pair as

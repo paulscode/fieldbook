@@ -27,6 +27,12 @@ export const WINDOWS_ACCESS_CODES = {
    * (fieldbook.windows.unwatchedFolders). A note.
    */
   unwatched: 'windows-access-unwatched',
+  /**
+   * A link (a junction, a symbolic link) at a protected name: one a command made was removed, one of the person's that
+   * came there while the agent ran was moved aside, or one the person made is kept (what it leads to is not protected);
+   * or one could not be taken off its name (the folder's commands do not run).
+   */
+  link: 'windows-access-link',
 } as const
 
 /** A command as the note names it: what it runs, where the runner said. */
