@@ -11,7 +11,7 @@
 import { createRequire } from 'node:module'
 import { win32 } from 'node:path'
 import type { AclBackend, AclTarget } from './acl.ts'
-import { classifyChanges, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE } from './move-watch.ts'
+import { classifyChanges, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from './move-watch.ts'
 import type { Expected } from './move-watch.ts'
 import type { Arrival, Existence, NameChange } from './move-watch.ts'
 
@@ -1046,7 +1046,10 @@ export interface MoveEvents {
   unknown(why: string): void
   /** The watch stopped working (the folder gone, a drive unplugged): nothing more is told; it is closed. */
   failed(why: string): void
-  /** Whether anything is to be looked at now: false while a renewal is due and none runs (the notes are only read). */
+  /**
+   * Whether everything is to be looked at now: false while a renewal is due and none runs (the notes are read, and only
+   * what comes under a protected name is looked at, for its deny now).
+   */
   wanted?(): boolean
   /**
    * The folder's project SIDs a thing in it may inherit now (its generation's, one being given, held ones), the
@@ -1306,19 +1309,23 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     const againError = again ? 0 : (native.GetLastError() as number)
     raw?.(changes)
     if (length === 0) events.unknown("more changed in it at once than Windows' notes could hold")
-    else if (events.wanted?.() !== false) {
-      try {
+    else {
+      // While the folder is due anyway, only what came under a protected name is looked at (its deny given now).
+      const looked = events.wanted?.() !== false ? changes : events.protectedName === undefined ? [] : wantedWhileDue(changes, events.protectedName)
+      if (looked.length > 0) {
+        try {
         // The folder's path as it is now (the person may have renamed it).
         const now = ops.finalPath(handle)
         if (typeof now === 'string') final = now
         folders = new Map()
-        const outcome = classifyChanges(changes, { exists, inside: (path) => insideFolder(final as string, path), budget, arrival, ...(events.protectedName === undefined ? {} : { protectedName: events.protectedName }) })
+        const outcome = classifyChanges(looked, { exists, inside: (path) => insideFolder(final as string, path), budget, arrival, ...(events.protectedName === undefined ? {} : { protectedName: events.protectedName }) })
         cost.lookups += outcome.lookups
         for (const path of outcome.moved) events.moved(path)
         for (const path of outcome.arrived) events.arrived?.(path, outcome.protectedArrivals?.includes(path) === true)
         if (outcome.unknown !== undefined) events.unknown(outcome.unknown)
-      } catch (error) {
-        events.unknown(`what left it could not be looked at (${error instanceof Error ? error.message : String(error)})`)
+        } catch (error) {
+          events.unknown(`what left it could not be looked at (${error instanceof Error ? error.message : String(error)})`)
+        }
       }
     }
     if (!again) {

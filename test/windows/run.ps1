@@ -979,7 +979,7 @@ if ($renewal) {
   $independentInside = Join-Path $bg 'bg-forever-independent.txt'
   $independentOutside = Join-Path $Dir 'bg-forever-independent-outside.txt'
   Remove-Item -LiteralPath $foreverOutside, $independentOutside -Force -ErrorAction SilentlyContinue
-  foreach ($temporaryFile in (Join-Path $bg 'bg-ticks.txt'), (Join-Path $bg 'bg-misses.txt'), (Join-Path $bg 'bg-holder-outside.txt'), $independentInside, (Join-Path $bg 'bg-forever-independent-result.txt')) {
+  foreach ($temporaryFile in (Join-Path $bg 'bg-ticks.txt'), (Join-Path $bg 'bg-misses.txt'), (Join-Path $bg 'bg-holder-outside.txt'), (Join-Path $bg 'bg-forever-independent-result.txt')) {
     if (Test-Path -LiteralPath $temporaryFile) { Remove-Item -LiteralPath $temporaryFile -Force }
   }
   $markers = Join-Path $root 'state\windows-access'

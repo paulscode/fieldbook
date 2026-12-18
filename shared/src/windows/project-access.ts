@@ -1126,7 +1126,8 @@ export class WindowsProjectAccess {
         },
         unknown: (why) => this.#moved(state, undefined, why),
         failed: (why) => this.#watchFailed(state, why),
-        // Nothing looked at while a renewal is due and none runs (one begun takes what is due: #beginCovering).
+        // Only what comes under a protected name looked at while a renewal is due and none runs (one begun takes what
+        // is due: #beginCovering): its deny is given at once all the same.
         wanted: () => state.moved === undefined,
         // The folder's SIDs a thing in it may inherit now: the generation's, the one being given (while Windows
         // carries it down, what is made meanwhile may have either), and those held for older commands.

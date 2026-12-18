@@ -9,7 +9,7 @@ import type { RunningCommand, WindowsProjectAccessOptions } from '../src/windows
 import { WindowsCommandNotes } from '../src/windows/older-commands.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import type { MoveEvents } from '../src/windows/acl-native.ts'
-import { classifyChanges, FILE_ACTION, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE } from '../src/windows/move-watch.ts'
+import { classifyChanges, FILE_ACTION, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from '../src/windows/move-watch.ts'
 import type { Arrival, Existence, NameChange } from '../src/windows/move-watch.ts'
 import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MOVE_SETTLE_MS, WATCH_IDLE_MS, MOVE_SETTLE_MOST_MS, BACKSTOP_MS, BACKSTOP_IDLE_MS, HELD_BACKOFF_MOST_MS, heldBackoffMs, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { newGeneration, projectMarkerName, projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
@@ -1128,6 +1128,12 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(outcome.moved).toEqual([])
     expect(outcome.arrived).toEqual(['.git\\hooks\\pre-commit'])
     expect(asked).toEqual(['.git\\hooks\\pre-commit', '.git\\index.lock'])
+  })
+
+  it('while the folder is due for a renewal anyway, only what comes under a protected name is looked at (its deny now; the renewal is not done yet)', () => {
+    const protectedName = (name: string): boolean => name.toLowerCase().split('\\').includes('.git')
+    const batch = [change(FILE_ACTION.removed, 60, 'gone.txt'), change(FILE_ACTION.added, 61, 'src\\new.ts'), change(FILE_ACTION.renamedNew, 62, '.git\\hooks\\pre-commit'), change(FILE_ACTION.added, 63, 'GIT~1\\x'), change(FILE_ACTION.renamedOld, 64, '.git\\hooks\\old')]
+    expect(wantedWhileDue(batch, protectedName).map((each) => each.name)).toEqual(['.git\\hooks\\pre-commit', 'GIT~1\\x'])
   })
 
   it('an object that comes to what may be a short (8.3) name is looked at too: what it is, its own names say', () => {

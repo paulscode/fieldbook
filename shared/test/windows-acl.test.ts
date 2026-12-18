@@ -16,6 +16,13 @@ import type { AclBackend, AclTarget, InnerRecord, LinkedRecord, ProjectRecord, P
 import { accessRecordFile, linkedLookups, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
 import { testFolder } from './test-folder.ts'
 
+/** An inheritable Modify entry for a SID no account has (a project SID), as a grant gives it: icacls cannot name one. */
+function grantUnmappedSid(path: string, sid: string): ReturnType<typeof spawnSync> {
+  const quoted = path.replace(/'/g, "''")
+  const script = `$a = Get-Acl -LiteralPath '${quoted}'; $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier '${sid}'), 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))); Set-Acl -LiteralPath '${quoted}' -AclObject $a`
+  return spawnSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8' })
+}
+
 const cleanup: (() => void)[] = []
 afterEach(() => {
   for (const step of cleanup.splice(0)) step()
@@ -2381,8 +2388,8 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect(project.length).toBeGreaterThan(260)
     // The folder gives a project SID, as a grant does (given at the first of its folders, a short path, and carried
     // down): what is made in it inherits that; what is outside does not.
-    const granted = spawnSync('icacls.exe', [join(base, 'folder-with-a-long-name-0-' + 'x'.repeat(30)), '/grant', '*S-1-4-111-222-3:(OI)(CI)(M)'], { encoding: 'utf8' })
-    expect(granted.status, granted.stdout + granted.stderr).toBe(0)
+    const granted = grantUnmappedSid(join(base, 'folder-with-a-long-name-0-' + 'x'.repeat(30)), 'S-1-4-111-222-3')
+    expect(granted.status, `${String(granted.stdout)}${String(granted.stderr)}`).toBe(0)
     const arrived: string[] = []
     const moved: string[] = []
     const watch = watchMoves(koffi, project, { moved: (path) => void moved.push(path), arrived: (path) => void arrived.push(path), unknown: () => undefined, failed: () => undefined, expected: () => ({ projectSids: ['S-1-4-111-222-3'], groupSid: 'S-1-5-21-999999999-888888888-777777777-5555' }), protectedName: (path) => path.toLowerCase().split('\\').includes('.git') }, { pollMs: 50 })
@@ -2493,8 +2500,8 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
       cleanup.push(() => rmSync(base, { recursive: true, force: true }))
       const project = join(base, 'project')
       mkdirSync(project)
-      const granted = spawnSync('icacls.exe', [project, '/grant', '*S-1-4-111-222-3:(OI)(CI)(M)'], { encoding: 'utf8' })
-      expect(granted.status, granted.stdout + granted.stderr).toBe(0)
+      const granted = grantUnmappedSid(project, 'S-1-4-111-222-3')
+      expect(granted.status, `${String(granted.stdout)}${String(granted.stderr)}`).toBe(0)
       const arrived: string[] = []
       const unknown: string[] = []
       // On its own timer, as in the supervisor; the files made by another process (as an install is).

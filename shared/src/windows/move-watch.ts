@@ -89,7 +89,7 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
     else if (change.action === FILE_ACTION.added || change.action === FILE_ACTION.renamedNew) {
       // Under a protected name by the note, or by a name that may be a short (8.3) one: what it is, the object's own
       // names say (the arrival's look).
-      if (protectedName(change.name) || /~\d/.test(change.name)) guarded.add(change.fileId)
+      if (guardedName(change.name, protectedName)) guarded.add(change.fileId)
       // Every one, whatever its creation time says (F-R6-ARRIVAL-1).
       came.set(change.fileId, change.name)
     }
@@ -122,6 +122,22 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
     if (found === 'ownProtected') protectedArrivals.push(name)
   }
   return protectedArrivals.length === 0 ? { moved, arrived, lookups: count } : { moved, arrived, protectedArrivals, lookups: count }
+}
+
+/**
+ * Whether a name that came is looked at as under a protected path: by the note's name, or one that may be a short
+ * (8.3) name (what it is, the object's own names say).
+ */
+export function guardedName(name: string, protectedName: (path: string) => boolean): boolean {
+  return protectedName(name) || /~\d/.test(name)
+}
+
+/**
+ * Of a batch, what is looked at while the folder is due for a renewal anyway (MoveEvents.wanted false): only the
+ * names that came under a protected path, whose deny is given at once (a renewal is no help there until it is done).
+ */
+export function wantedWhileDue(changes: readonly NameChange[], protectedName: (path: string) => boolean): NameChange[] {
+  return changes.filter((change) => (change.action === FILE_ACTION.added || change.action === FILE_ACTION.renamedNew) && guardedName(change.name, protectedName))
 }
 
 /** What `look` gives, or what `failed` makes of its error. */
