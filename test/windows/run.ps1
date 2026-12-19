@@ -884,22 +884,64 @@ Set-Content -LiteralPath 'inplace-result.txt' -Value ($made + ' ' + $link + ' ' 
   if ($r7InLink) { try { [IO.Directory]::Delete($r7InHusky, $false) } catch { Fail "F-R7-INPLACE-1: could not remove the junction ($($_.Exception.Message))" } }
   if ($r7InValue -ne 'r7-inplace-original') { Set-Content -LiteralPath (Join-Path $r7InTarget 'pre-commit') -Value 'r7-inplace-original' -NoNewline }
 
-  # F-R7-SCRIPT-POLICY (measured, never failed): whether a sandbox command can run a .ps1 file of the project's, and if
-  # not, PowerShell's own reason. The Server 2019 VM refused one (the message was cut off in the step's log).
+  # F-R7-SCRIPT-POLICY (measured, never failed): whether a sandbox command can run a .ps1 file of the project's, under
+  # pwsh and under Windows PowerShell 5.1 (what a pwsh the sandbox cannot read becomes), in two set-ups: the machine's
+  # policy RemoteSigned (Windows Server's default), and the machine's Restricted with the person's own RemoteSigned
+  # (Windows 11's default, with the usual Set-ExecutionPolicy -Scope CurrentUser). Each set-up is undone after.
+  # The Server 2019 VM refused a local, unmarked file under 5.1's RemoteSigned: "is not digitally signed".
   $r7PolicyResult = Join-Path $r7InProject 'policy-result.txt'
-  Set-Content -LiteralPath (Join-Path $r7InProject 'r7-policy-probe.ps1') -Value '$null = 1'
+  Set-Content -LiteralPath (Join-Path $r7InProject 'r7-policy-probe.ps1') -Value "'RAN'"
+  Set-Content -LiteralPath (Join-Path $r7InProject 'r7-policy-51.ps1') -Value @'
+$r = @('5.1 policy: ' + (Get-ExecutionPolicy))
+foreach ($scope in 'MachinePolicy', 'UserPolicy', 'Process', 'CurrentUser', 'LocalMachine') { $r += '5.1 ' + $scope + ': ' + (Get-ExecutionPolicy -Scope $scope) }
+$p = Join-Path (Get-Location) 'r7-policy-probe.ps1'
+try { $r += '5.1 zone: ' + [System.Security.Policy.Zone]::CreateFromUrl($p).SecurityZone } catch { $r += '5.1 zone: ERROR ' + ($_.Exception.Message -replace '\s+', ' ') }
+try { $null = . $p; $r += '5.1 dot-source: RAN' } catch { $r += '5.1 dot-source: REFUSED: ' + ($_.Exception.Message -replace '\s+', ' ') }
+$r
+'@
   Set-Content -LiteralPath (Join-Path $r7InProject 'r7-policy.ps1') -Value @'
-$r = @('policy: ' + (Get-ExecutionPolicy))
-foreach ($scope in 'MachinePolicy', 'UserPolicy', 'Process', 'CurrentUser', 'LocalMachine') { $r += $scope + ': ' + (Get-ExecutionPolicy -Scope $scope) }
+$r = @('pwsh policy: ' + (Get-ExecutionPolicy))
+foreach ($scope in 'MachinePolicy', 'UserPolicy', 'Process', 'CurrentUser', 'LocalMachine') { $r += 'pwsh ' + $scope + ': ' + (Get-ExecutionPolicy -Scope $scope) }
 $r += 'PSHOME: ' + $PSHOME
 $r += 'streams: ' + ((Get-Item -LiteralPath 'r7-policy-probe.ps1' -Stream *).Stream -join ',')
-try { . (Join-Path (Get-Location) 'r7-policy-probe.ps1'); $r += 'script: RAN' } catch { $r += 'script: REFUSED: ' + ($_.Exception.Message -replace '\s+', ' ') }
+$p = Join-Path (Get-Location) 'r7-policy-probe.ps1'
+try { $null = . $p; $r += 'dot-source: RAN' } catch { $r += 'dot-source: REFUSED: ' + ($_.Exception.Message -replace '\s+', ' ') }
+$ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$r += @(& $ps51 -NoProfile -NonInteractive -Command "Invoke-Expression (Get-Content -Raw -LiteralPath 'r7-policy-51.ps1')" 2>&1 | ForEach-Object { "$_" })
+foreach ($ep in 'RemoteSigned', 'Bypass') { $out = @(& $ps51 -NoProfile -NonInteractive -ExecutionPolicy $ep -File $p 2>&1 | ForEach-Object { "$_" }); $r += "5.1 -ExecutionPolicy $ep -File: " + (($out -join ' ') -replace '\s+', ' ') }
+$env:PSExecutionPolicyPreference = 'RemoteSigned'
+$out = @(& $ps51 -NoProfile -NonInteractive -File $p 2>&1 | ForEach-Object { "$_" }); $r += '5.1 PSExecutionPolicyPreference=RemoteSigned -File: ' + (($out -join ' ') -replace '\s+', ' ')
+Remove-Item Env:PSExecutionPolicyPreference
+$pwshExe = Join-Path $PSHOME 'pwsh.exe'
+if (Test-Path -LiteralPath $pwshExe) { $out = @(& $pwshExe -NoProfile -NonInteractive -File $p 2>&1 | ForEach-Object { "$_" }); $r += 'pwsh -File: ' + (($out -join ' ') -replace '\s+', ' ') }
 Set-Content -LiteralPath 'policy-result.txt' -Value $r
 '@
-  SandboxSession 'r7-script-policy' $r7InProject "Invoke-Expression (Get-Content -Raw -LiteralPath 'r7-policy.ps1')"
-  $r7Policy = @(Get-Content -LiteralPath $r7PolicyResult -ErrorAction SilentlyContinue)
-  if ($r7Policy.Count -eq 0) { Note 'F-R7-SCRIPT-POLICY (measured): the probe wrote no result' }
-  foreach ($line in $r7Policy) { Note "F-R7-SCRIPT-POLICY (measured): $line" }
+  $r7ShellKey = 'SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell'
+  $r7PwshConfig = Join-Path $PSHOME 'powershell.config.json'
+  function R7RegPolicy([Microsoft.Win32.RegistryKey]$Hive, [string]$Value) {
+    $key = $Hive.CreateSubKey($r7ShellKey)
+    try { $old = $key.GetValue('ExecutionPolicy'); if ($null -eq $Value -or $Value -eq '') { $key.DeleteValue('ExecutionPolicy', $false) } else { $key.SetValue('ExecutionPolicy', $Value) }; return $old } finally { $key.Dispose() }
+  }
+  foreach ($r7Setup in @(@{ name = 'server-like'; lm = 'RemoteSigned'; cu = '' }, @{ name = 'client-like'; lm = 'Restricted'; cu = 'RemoteSigned' })) {
+    $r7OldLm = R7RegPolicy ([Microsoft.Win32.Registry]::LocalMachine) $r7Setup.lm
+    $r7OldCu = R7RegPolicy ([Microsoft.Win32.Registry]::CurrentUser) $r7Setup.cu
+    $r7OldConfig = if (Test-Path -LiteralPath $r7PwshConfig) { [IO.File]::ReadAllBytes($r7PwshConfig) } else { $null }
+    try {
+      $config = if ($null -ne $r7OldConfig) { [Text.Encoding]::UTF8.GetString($r7OldConfig) | ConvertFrom-Json -AsHashtable } else { @{} }
+      $config['Microsoft.PowerShell:ExecutionPolicy'] = $r7Setup.lm
+      try { [IO.File]::WriteAllText($r7PwshConfig, ($config | ConvertTo-Json)) } catch { Note "F-R7-SCRIPT-POLICY (measured, $($r7Setup.name)): could not set pwsh's machine policy ($($_.Exception.Message))" }
+      Remove-Item -LiteralPath $r7PolicyResult -Force -ErrorAction SilentlyContinue
+      Note "F-R7-SCRIPT-POLICY (measured, $($r7Setup.name)): outside the sandbox, 5.1 sees $(& (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -Command 'Get-ExecutionPolicy')"
+      SandboxSession "r7-script-policy-$($r7Setup.name)" $r7InProject "Invoke-Expression (Get-Content -Raw -LiteralPath 'r7-policy.ps1')"
+      $r7Policy = @(Get-Content -LiteralPath $r7PolicyResult -ErrorAction SilentlyContinue)
+      if ($r7Policy.Count -eq 0) { Note "F-R7-SCRIPT-POLICY (measured, $($r7Setup.name)): the probe wrote no result" }
+      foreach ($line in $r7Policy) { Note "F-R7-SCRIPT-POLICY (measured, $($r7Setup.name)): $line" }
+    } finally {
+      $null = R7RegPolicy ([Microsoft.Win32.Registry]::LocalMachine) $r7OldLm
+      $null = R7RegPolicy ([Microsoft.Win32.Registry]::CurrentUser) $r7OldCu
+      try { if ($null -ne $r7OldConfig) { [IO.File]::WriteAllBytes($r7PwshConfig, $r7OldConfig) } else { Remove-Item -LiteralPath $r7PwshConfig -Force -ErrorAction SilentlyContinue } } catch { Note "F-R7-SCRIPT-POLICY: could not put pwsh's machine policy back ($($_.Exception.Message))" }
+    }
+  }
 
   # F-R7-KEPT-1 and F-R7-ASIDE-1: a link of the person's at a protected name before Fieldbook first prepares the folder is
   # kept, with the deny on the link itself, so a command can neither remove nor rename it; a link of the person's that
