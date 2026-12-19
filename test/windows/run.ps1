@@ -869,7 +869,9 @@ Set-Content -LiteralPath 'inplace-result.txt' -Value ($made + ' ' + $link + ' ' 
 '@
   Set-Content -LiteralPath (Join-Path $r7InProject 'r7-inplace.ps1') -Value $r7InScript
   SandboxSession 'r7-inplace-bootstrap' $r7InProject "Set-Content -LiteralPath 'bootstrap.txt' -Value 'ready'"
-  SandboxSession 'r7-inplace-junction' $r7InProject ". ./r7-inplace.ps1"
+  # Run as text, not as a script file: on the Server 2019 VM the sandbox's pwsh refused to load a .ps1 file under its
+  # RemoteSigned policy (CI's runners are Unrestricted). F-R7-SCRIPT-POLICY below records why.
+  SandboxSession 'r7-inplace-junction' $r7InProject "Invoke-Expression (Get-Content -Raw -LiteralPath 'r7-inplace.ps1')"
   $r7InMade = "$(Get-Content -LiteralPath (Join-Path $r7InProject 'inplace-result.txt') -Raw -ErrorAction SilentlyContinue)".Trim()
   $r7InValue = "$(Get-Content -LiteralPath (Join-Path $r7InTarget 'pre-commit') -Raw -ErrorAction SilentlyContinue)".Trim()
   $r7InHusky = Join-Path $r7InProject '.husky'
@@ -881,6 +883,23 @@ Set-Content -LiteralPath 'inplace-result.txt' -Value ($made + ' ' + $link + ' ' 
   else { Note "F-R7-INPLACE-1: passed: .husky made a junction in place was taken off that name, and the write through it four seconds later was refused ($r7InMade)" }
   if ($r7InLink) { try { [IO.Directory]::Delete($r7InHusky, $false) } catch { Fail "F-R7-INPLACE-1: could not remove the junction ($($_.Exception.Message))" } }
   if ($r7InValue -ne 'r7-inplace-original') { Set-Content -LiteralPath (Join-Path $r7InTarget 'pre-commit') -Value 'r7-inplace-original' -NoNewline }
+
+  # F-R7-SCRIPT-POLICY (measured, never failed): whether a sandbox command can run a .ps1 file of the project's, and if
+  # not, PowerShell's own reason. The Server 2019 VM refused one (the message was cut off in the step's log).
+  $r7PolicyResult = Join-Path $r7InProject 'policy-result.txt'
+  Set-Content -LiteralPath (Join-Path $r7InProject 'r7-policy-probe.ps1') -Value '$null = 1'
+  Set-Content -LiteralPath (Join-Path $r7InProject 'r7-policy.ps1') -Value @'
+$r = @('policy: ' + (Get-ExecutionPolicy))
+foreach ($scope in 'MachinePolicy', 'UserPolicy', 'Process', 'CurrentUser', 'LocalMachine') { $r += $scope + ': ' + (Get-ExecutionPolicy -Scope $scope) }
+$r += 'PSHOME: ' + $PSHOME
+$r += 'streams: ' + ((Get-Item -LiteralPath 'r7-policy-probe.ps1' -Stream *).Stream -join ',')
+try { . (Join-Path (Get-Location) 'r7-policy-probe.ps1'); $r += 'script: RAN' } catch { $r += 'script: REFUSED: ' + ($_.Exception.Message -replace '\s+', ' ') }
+Set-Content -LiteralPath 'policy-result.txt' -Value $r
+'@
+  SandboxSession 'r7-script-policy' $r7InProject "Invoke-Expression (Get-Content -Raw -LiteralPath 'r7-policy.ps1')"
+  $r7Policy = @(Get-Content -LiteralPath $r7PolicyResult -ErrorAction SilentlyContinue)
+  if ($r7Policy.Count -eq 0) { Note 'F-R7-SCRIPT-POLICY (measured): the probe wrote no result' }
+  foreach ($line in $r7Policy) { Note "F-R7-SCRIPT-POLICY (measured): $line" }
 
   # F-R7-KEPT-1 and F-R7-ASIDE-1: a link of the person's at a protected name before Fieldbook first prepares the folder is
   # kept, with the deny on the link itself, so a command can neither remove nor rename it; a link of the person's that
