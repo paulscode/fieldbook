@@ -900,13 +900,17 @@ Set-Content -LiteralPath 'inplace-result.txt' -Value ($made + ' ' + $link + ' ' 
   $psResult = Join-Path $psProject 'policy-result.txt'
   Set-Content -LiteralPath (Join-Path $psProject 'probe.ps1') -Value "'RAN'"
   Set-Content -LiteralPath (Join-Path $psProject 'policy.ps1') -Value @'
-$r = @('shell: ' + $PSVersionTable.PSEdition, 'variable: ' + $env:PSExecutionPolicyPreference, 'policy: ' + (Get-ExecutionPolicy))
+# One entry a line, each built in parentheses (a comma binds before +), written with no line joined to another.
+$r = [System.Collections.Generic.List[string]]::new()
+$r.Add(('shell: ' + $PSVersionTable.PSEdition))
+$r.Add(('variable: ' + $env:PSExecutionPolicyPreference))
+$r.Add(('policy: ' + (Get-ExecutionPolicy)))
 $p = Join-Path (Get-Location) 'probe.ps1'
-try { $null = . $p; $r += 'dot-source: RAN' } catch { $r += 'dot-source: REFUSED: ' + ($_.Exception.Message -replace '\s+', ' ') }
+try { $null = . $p; $r.Add('dot-source: RAN') } catch { $r.Add(('dot-source: REFUSED: ' + ($_.Exception.Message -replace '\s+', ' '))) }
 $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $out = @(& $ps51 -NoProfile -NonInteractive -File $p 2>&1 | ForEach-Object { "$_" })
-$r += '5.1 -File: ' + (($out -join ' ') -replace '\s+', ' ')
-Set-Content -LiteralPath 'policy-result.txt' -Value $r
+$r.Add(('5.1 -File: ' + (($out -join ' ') -replace '\s+', ' ')))
+[IO.File]::WriteAllLines((Join-Path (Get-Location) 'policy-result.txt'), $r)
 '@
   $psShellKey = 'SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell'
   $psMachineConfig = Join-Path $PSHOME 'powershell.config.json'
