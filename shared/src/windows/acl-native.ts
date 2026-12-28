@@ -1234,6 +1234,8 @@ const ERROR_INVALID_PARAMETER = 87
 const ERROR_IO_INCOMPLETE = 996
 const ERROR_NOTIFY_ENUM_DIR = 1022
 const FileHardLinkInformation = 46
+/** FILE_STANDARD_INFORMATION: its DeletePending byte at 20. */
+const FileStandardInformation = 5
 const FileFsDeviceInformation = 4
 const FILE_REMOTE_DEVICE = 0x10
 const FILE_ATTRIBUTE_DIRECTORY = 0x10
@@ -1368,6 +1370,10 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
       // open), which passes: looked for again (Relooks).
       if (typeof found === 'number') return missing(found) ? { state: 'gone' } : { state: 'unknown', why: `Windows error ${String(found)}`, ...(found === ERROR_ACCESS_DENIED ? { again: true } : {}) }
       try {
+        // Deleted while another program holds it open, with POSIX semantics (DeleteFileW's and a rename over it's on
+        // Windows 10 1809 and later): it opens, and its one name is in the volume's $Extend\$Deleted. Looked for again.
+        const standard = Buffer.alloc(24)
+        if ((native.NtQueryInformationFile(found, Buffer.alloc(16), standard, standard.length, FileStandardInformation) as number) >>> 0 === STATUS_SUCCESS && standard.readUInt8(20) !== 0) return { state: 'unknown', why: 'its delete is pending (another program holds it open)', again: true }
         return { state: 'names', names: namesOf(found) }
       } finally {
         native.CloseHandle(found)

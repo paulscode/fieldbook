@@ -1110,13 +1110,14 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
 
   it('with relook, one refused for a reason that may pass (a delete pending) or with no name left (deleted, still held open) waits to be looked for again, not decided; any other that cannot be told is moved out at once', () => {
     const exists = (found: Record<number, Existence>) => (id: bigint): Existence => found[Number(id)] ?? { state: 'gone' }
-    const found: Record<number, Existence> = { 30: { state: 'unknown', why: 'Windows error 5', again: true }, 31: { state: 'names', names: [] }, 32: { state: 'unknown', why: '2 of its 3 names read' }, 33: { state: 'names', names: ['C:\\Users\\you\\outside\\x'] } }
-    const batch = [change(FILE_ACTION.removed, 30, 'edited.txt'), change(FILE_ACTION.removed, 31, 'held.txt'), change(FILE_ACTION.removed, 32, 'links.txt'), change(FILE_ACTION.removed, 33, 'out.txt')]
+    const found: Record<number, Existence> = { 30: { state: 'unknown', why: 'Windows error 5', again: true }, 31: { state: 'names', names: [] }, 32: { state: 'unknown', why: '2 of its 3 names read' }, 33: { state: 'names', names: ['C:\\Users\\you\\outside\\x'] }, 34: { state: 'names', names: ['\\\\?\\C:\\$Extend\\$Deleted\\001200000000A1B2'] } }
+    // 34: deleted with POSIX semantics (DeleteFileW on Windows 10 1809 and later) while held: its name is in $Extend\$Deleted.
+    const batch = [change(FILE_ACTION.removed, 30, 'edited.txt'), change(FILE_ACTION.removed, 31, 'held.txt'), change(FILE_ACTION.removed, 32, 'links.txt'), change(FILE_ACTION.removed, 33, 'out.txt'), change(FILE_ACTION.removed, 34, 'posix.txt')]
     const outcome = classifyChanges(batch, { exists: exists(found), inside: (path) => insideFolder(ROOT, path), budget: { left: 100 }, relook: true })
     expect(outcome.moved).toEqual(['links.txt', 'out.txt'])
-    expect(outcome.deferred).toEqual([{ fileId: 30n, name: 'edited.txt' }, { fileId: 31n, name: 'held.txt' }])
-    // Without it (as before), both are moved out at once.
-    expect(classifyChanges(batch, { exists: exists(found), inside: (path) => insideFolder(ROOT, path), budget: { left: 100 } }).moved).toEqual(['edited.txt', 'held.txt', 'links.txt', 'out.txt'])
+    expect(outcome.deferred).toEqual([{ fileId: 30n, name: 'edited.txt' }, { fileId: 31n, name: 'held.txt' }, { fileId: 34n, name: 'posix.txt' }])
+    // Without it (as before), they are moved out at once.
+    expect(classifyChanges(batch, { exists: exists(found), inside: (path) => insideFolder(ROOT, path), budget: { left: 100 } }).moved).toEqual(['edited.txt', 'held.txt', 'links.txt', 'out.txt', 'posix.txt'])
   })
 
   it('looked for again RELOOK_MS later: gone by then, a delete; still held (a command keeping its delete pending), there outside the folder (the delete cleared after the first look), no name or an error: moved out', () => {
@@ -1126,7 +1127,7 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     const exists = (id: bigint): Existence => (looks.push(id), state.get(id) ?? { state: 'gone' })
     const inside = (path: string): boolean => insideFolder(ROOT, path)
     const budget = { left: 100 }
-    for (const [id, name] of [[1n, 'replaced.txt'], [2n, 'kept-pending.txt'], [3n, 'cleared.txt'], [4n, 'nameless.txt'], [5n, 'back-inside.txt'], [6n, 'odd.txt']] as const) expect(relooks.add(id, name, 1000)).toBe(true)
+    for (const [id, name] of [[1n, 'replaced.txt'], [2n, 'kept-pending.txt'], [3n, 'cleared.txt'], [4n, 'nameless.txt'], [5n, 'back-inside.txt'], [6n, 'odd.txt'], [7n, 'still-posix.txt']] as const) expect(relooks.add(id, name, 1000)).toBe(true)
     // The old file was let go by the antivirus: no object of that ID any more.
     // A command keeps the one it moved out delete pending past the look again: still refused, moved out.
     state.set(2n, { state: 'unknown', why: 'Windows error 5', again: true })
@@ -1135,14 +1136,15 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     state.set(4n, { state: 'names', names: [] })
     state.set(5n, { state: 'names', names: [`${ROOT}\\back-inside.txt`] })
     state.set(6n, { state: 'unknown', why: 'its names could not be read' })
+    state.set(7n, { state: 'names', names: ['C:\\$Extend\\$Deleted\\0007'] })
     // Not due yet: nothing looked for, nothing decided.
     expect(relooks.nextDue()).toBe(1000 + RELOOK_MS)
     expect(relooks.decide(1000 + RELOOK_MS - 1, { exists, inside, budget })).toEqual({ moved: [], lookups: 0 })
     expect(looks).toEqual([])
     const decided = relooks.decide(1000 + RELOOK_MS, { exists, inside, budget })
-    expect(decided).toEqual({ moved: ['kept-pending.txt', 'cleared.txt', 'nameless.txt', 'odd.txt'], lookups: 6 })
+    expect(decided).toEqual({ moved: ['kept-pending.txt', 'cleared.txt', 'nameless.txt', 'odd.txt', 'still-posix.txt'], lookups: 7 })
     expect(relooks.size).toBe(0)
-    expect(budget.left).toBe(94)
+    expect(budget.left).toBe(93)
   })
 
   it('looks again are bounded: in the order they are due, every one at once with `all`, out of the lookups budget (none left: moved, not looked for), at most RELOOKS_MOST waiting', () => {

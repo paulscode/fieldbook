@@ -2493,7 +2493,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
       replaced = `the rename over it refused (${(error as NodeJS.ErrnoException).code ?? String(error)})`
     }
     const replacedAtOnce = await firstLook()
-    expect(moved).toEqual([])
+    expect(moved, replacedAtOnce).toEqual([])
     closeSync(holder)
     let took = await drained()
     results.push(`${replaced} while held, let go before the look again: ${replacedAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}, cannot tell ${String(unknown.length)}`)
@@ -2508,7 +2508,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     holder = openSync(join(project, 'deleted.txt'), 'r')
     rmSync(join(project, 'deleted.txt'))
     const deletedAtOnce = await firstLook()
-    expect(moved).toEqual([])
+    expect(moved, deletedAtOnce).toEqual([])
     closeSync(holder)
     took = await drained()
     results.push(`deleted while held, let go: ${deletedAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}`)

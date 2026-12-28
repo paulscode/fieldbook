@@ -10,9 +10,10 @@
 // the object out. Anything that cannot be told (refused, an error, a list of names not read whole, too many to look
 // at) counts as moved out: the safe side, a renewal.
 //
-// Looked for again (Relooks): an object that could not be told for a reason that passes, refused (a delete pending:
-// it was deleted, or replaced by a rename over it, while another program, an antivirus or an indexer, still holds it
-// open) or with no name left (deleted, still held open), is looked for once more RELOOK_MS later, and only then
+// Looked for again (Relooks): an object that could not be told for a reason that passes, refused or found with its
+// delete pending (it was deleted, or replaced by a rename over it, while another program, an antivirus or an indexer,
+// still holds it open), with no name left, or with its name in the volume's $Extend\$Deleted (deleted with POSIX
+// semantics, still held open), is looked for once more RELOOK_MS later, and only then
 // decided: gone by then, it was deleted; still there under any name not in the folder, or still not to be told, moved
 // out. Never taken as deleted at the first look: a command could set the delete pending on a file it moved out just
 // as it is looked for, and clear it after, and the file would stay outside, still writable by its project's SID. Only
@@ -226,8 +227,15 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
  */
 function leftVerdict(found: Existence, inside: (path: string) => boolean): 'stays' | 'again' | 'moved' {
   if (found.state === 'gone') return 'stays'
-  if (found.state === 'names') return found.names.length === 0 ? 'again' : found.names.every(inside) ? 'stays' : 'moved'
+  // No name, or one in the volume's $Extend\$Deleted (where NTFS keeps a file deleted with POSIX semantics while it is
+  // held open; only the system writes there): deleted, still held.
+  if (found.state === 'names') return found.names.length === 0 || found.names.some(posixDeleted) ? 'again' : found.names.every(inside) ? 'stays' : 'moved'
   return found.again === true ? 'again' : 'moved'
+}
+
+/** Whether a name is in a volume's `$Extend\$Deleted` (a file deleted with POSIX semantics, still held open). */
+function posixDeleted(path: string): boolean {
+  return /\\\$Extend\\\$Deleted\\/i.test(path)
 }
 
 /**
