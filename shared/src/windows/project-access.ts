@@ -74,8 +74,11 @@
 // out while a session was working there (or a command started before still runs: above), until that session has
 // ended and the folder has been renewed (seconds; under a minute for 100,000 files); what is moved out while no session
 // works there is renewed away before the next session's commands run. A plain delete never renews a folder; a delete
-// to the Recycle Bin is a move, and one of a file another program still holds open, or a flood of them, counts as
-// one. A command can make the folder due after its turn this way (moving its own file to its temporary folder):
+// to the Recycle Bin is a move, and a flood of deletes counts as one. One of a file another program still holds open (an
+// antivirus, an indexer: Windows says the delete is pending, or the file has no name left) is looked for again
+// RELOOK_MS later (move-watch.ts Relooks): gone by then, a delete; still held, or there under a name outside the
+// folder, a move. Every one waiting is decided before a session's commands start (#drain), and counts as moved where
+// it cannot be. A command can make the folder due after its turn this way (moving its own file to its temporary folder):
 // that costs a renewal in the background, which the next turn waits for only if it starts before it is done. Never
 // renewed while a session runs a turn there but at its first since the supervisor started (or to finish one begun and
 // not finished, for a move, or for the setting where no other session runs there): a renewal walks the whole folder
@@ -1240,7 +1243,11 @@ export class WindowsProjectAccess {
     }
   }
 
-  /** All the folder's watch has been told, decided (MoveWatch.drain: in slices), errors said by the watch itself. */
+  /**
+   * All the folder's watch has been told, decided (MoveWatch.drain: in slices, and what left to be looked for again
+   * waited for, RELOOK_MS at most), errors said by the watch itself. Anything it still has undecided after (an object
+   * that left, not yet looked for again) counts as moved out: no session's commands start on what is not decided.
+   */
   async #drain(state: FolderState): Promise<void> {
     const watch = state.watch
     if (watch === undefined) return
@@ -1250,6 +1257,8 @@ export class WindowsProjectAccess {
     } catch {
       // The watch says itself when it fails.
     }
+    const undecided = state.watch === watch ? (watch.undecided ?? 0) : 0
+    if (undecided > 0) this.#moved(state, undefined, `${String(undecided)} files or folders that left it were not looked for again in time`)
   }
 
   /** The person's choice for folders that cannot be watched; the default where it cannot be read. */

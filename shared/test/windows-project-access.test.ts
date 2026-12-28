@@ -9,7 +9,7 @@ import type { RunningCommand, WindowsProjectAccessOptions } from '../src/windows
 import { WindowsCommandNotes } from '../src/windows/older-commands.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import type { MoveEvents } from '../src/windows/acl-native.ts'
-import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, deniedBeforeWrites, FILE_ACTION, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, wantedWhileDue } from '../src/windows/move-watch.ts'
+import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, deniedBeforeWrites, FILE_ACTION, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, RELOOK_MS, RELOOKS_MOST, Relooks, wantedWhileDue } from '../src/windows/move-watch.ts'
 import type { Arrival, Existence, NameChange } from '../src/windows/move-watch.ts'
 import type { FolderEntry } from '../src/windows/project-access.ts'
 import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MOVE_SETTLE_MS, WATCH_IDLE_MS, MOVE_SETTLE_MOST_MS, BACKSTOP_MS, BACKSTOP_IDLE_MS, HELD_BACKOFF_MOST_MS, heldBackoffMs, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
@@ -1108,6 +1108,69 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(insideFolder('C:\\a\\b', 'C:\\a\\bc')).toBe(false)
   })
 
+  it('with relook, one refused for a reason that may pass (a delete pending) or with no name left (deleted, still held open) waits to be looked for again, not decided; any other that cannot be told is moved out at once', () => {
+    const exists = (found: Record<number, Existence>) => (id: bigint): Existence => found[Number(id)] ?? { state: 'gone' }
+    const found: Record<number, Existence> = { 30: { state: 'unknown', why: 'Windows error 5', again: true }, 31: { state: 'names', names: [] }, 32: { state: 'unknown', why: '2 of its 3 names read' }, 33: { state: 'names', names: ['C:\\Users\\you\\outside\\x'] } }
+    const batch = [change(FILE_ACTION.removed, 30, 'edited.txt'), change(FILE_ACTION.removed, 31, 'held.txt'), change(FILE_ACTION.removed, 32, 'links.txt'), change(FILE_ACTION.removed, 33, 'out.txt')]
+    const outcome = classifyChanges(batch, { exists: exists(found), inside: (path) => insideFolder(ROOT, path), budget: { left: 100 }, relook: true })
+    expect(outcome.moved).toEqual(['links.txt', 'out.txt'])
+    expect(outcome.deferred).toEqual([{ fileId: 30n, name: 'edited.txt' }, { fileId: 31n, name: 'held.txt' }])
+    // Without it (as before), both are moved out at once.
+    expect(classifyChanges(batch, { exists: exists(found), inside: (path) => insideFolder(ROOT, path), budget: { left: 100 } }).moved).toEqual(['edited.txt', 'held.txt', 'links.txt', 'out.txt'])
+  })
+
+  it('looked for again RELOOK_MS later: gone by then, a delete; still held (a command keeping its delete pending), there outside the folder (the delete cleared after the first look), no name or an error: moved out', () => {
+    const relooks = new Relooks()
+    const state = new Map<bigint, Existence>()
+    const looks: bigint[] = []
+    const exists = (id: bigint): Existence => (looks.push(id), state.get(id) ?? { state: 'gone' })
+    const inside = (path: string): boolean => insideFolder(ROOT, path)
+    const budget = { left: 100 }
+    for (const [id, name] of [[1n, 'replaced.txt'], [2n, 'kept-pending.txt'], [3n, 'cleared.txt'], [4n, 'nameless.txt'], [5n, 'back-inside.txt'], [6n, 'odd.txt']] as const) expect(relooks.add(id, name, 1000)).toBe(true)
+    // The old file was let go by the antivirus: no object of that ID any more.
+    // A command keeps the one it moved out delete pending past the look again: still refused, moved out.
+    state.set(2n, { state: 'unknown', why: 'Windows error 5', again: true })
+    // A command cleared the delete after the first look: the file is outside, under a name of its own.
+    state.set(3n, { state: 'names', names: ['C:\\Users\\you\\AppData\\Local\\Temp\\cleared.txt'] })
+    state.set(4n, { state: 'names', names: [] })
+    state.set(5n, { state: 'names', names: [`${ROOT}\\back-inside.txt`] })
+    state.set(6n, { state: 'unknown', why: 'its names could not be read' })
+    // Not due yet: nothing looked for, nothing decided.
+    expect(relooks.nextDue()).toBe(1000 + RELOOK_MS)
+    expect(relooks.decide(1000 + RELOOK_MS - 1, { exists, inside, budget })).toEqual({ moved: [], lookups: 0 })
+    expect(looks).toEqual([])
+    const decided = relooks.decide(1000 + RELOOK_MS, { exists, inside, budget })
+    expect(decided).toEqual({ moved: ['kept-pending.txt', 'cleared.txt', 'nameless.txt', 'odd.txt'], lookups: 6 })
+    expect(relooks.size).toBe(0)
+    expect(budget.left).toBe(94)
+  })
+
+  it('looks again are bounded: in the order they are due, every one at once with `all`, out of the lookups budget (none left: moved, not looked for), at most RELOOKS_MOST waiting', () => {
+    const relooks = new Relooks({ delayMs: 100, most: 3 })
+    const looks: bigint[] = []
+    const exists = (id: bigint): Existence => (looks.push(id), { state: 'gone' })
+    expect(relooks.add(1n, 'a', 0)).toBe(true)
+    expect(relooks.add(2n, 'b', 50)).toBe(true)
+    // Leaving again keeps its first time: decided no later for it.
+    expect(relooks.add(1n, 'a', 90)).toBe(true)
+    expect(relooks.add(3n, 'c', 60)).toBe(true)
+    expect(relooks.add(4n, 'd', 60)).toBe(false)
+    expect(relooks.size).toBe(3)
+    expect(relooks.decide(100, { exists, inside: () => true, budget: { left: 10 } })).toEqual({ moved: [], lookups: 1 })
+    expect(looks).toEqual([1n])
+    const empty = { left: 1 }
+    expect(relooks.decide(100, { exists, inside: () => true, budget: empty, all: true })).toEqual({ moved: ['c'], lookups: 1 })
+    expect(looks).toEqual([1n, 2n])
+    expect(empty.left).toBe(0)
+    expect(relooks.nextDue()).toBeUndefined()
+    relooks.add(5n, 'e', 0)
+    relooks.clear()
+    expect(relooks.size).toBe(0)
+    expect(RELOOK_MS).toBeGreaterThanOrEqual(1000)
+    expect(RELOOK_MS).toBeLessThan(MOVE_SETTLE_MS)
+    expect(RELOOKS_MOST).toBeLessThanOrEqual(10_000)
+  })
+
   it('every object that comes in is looked at, however new its creation time says it is (a command can set it: F-R6-ARRIVAL-1); with permissions of its own it is an arrival; one that also left a name in the batch is not looked at', () => {
     const asked: string[] = []
     const arrival = (_id: bigint, name: string): Arrival => (asked.push(name), name.startsWith('own') ? 'own' : 'inherits')
@@ -1407,6 +1470,59 @@ describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)
     await access.stopped(PROJECT, 's3')
     await access.started(PROJECT, 's4')
     expect(generation(access)).toBe(two)
+    access.close()
+  })
+
+  it("a session's start waits for its watch to decide what it looks for again (drain): a delete there keeps the generation, a move renews first, and what it leaves undecided counts as moved", async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let clock = 1_000_000
+    // As the real watch: the drain decides what waits to be looked for again (after a while), or, here, may not.
+    let events: MoveEvents | undefined
+    let waiting: 'gone' | 'moved' | 'left undecided' | undefined
+    let undecided = 0
+    const watchMoves = (_real: string, told: MoveEvents) => {
+      events = told
+      return {
+        check: () => undefined,
+        drain: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 20))
+          if (waiting === 'moved') events?.moved('kept-pending.txt')
+          undecided = waiting === 'left undecided' ? 1 : 0
+          waiting = undefined
+        },
+        close: () => undefined,
+        cost: { lookups: 0, busyMs: 0, notes: 0, arrivals: 0, arrivalMs: 0 },
+        get undecided() {
+          return undecided
+        },
+      }
+    }
+    const { access, logs } = keeper(backend, { now: () => clock, runningCommands: async () => [], watchMoves })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    await access.stopped(PROJECT, 's1')
+    expect(events).toBeDefined()
+    clock += 60_000
+    // A file replaced while an antivirus held it: gone when looked for again; the session keeps the generation.
+    waiting = 'gone'
+    await access.started(PROJECT, 's2')
+    expect(generation(access)).toBe(one)
+    await access.stopped(PROJECT, 's2')
+    clock += 60_000
+    // A command kept the file it moved out delete pending: still held when looked for again, moved out, renewed first.
+    waiting = 'moved'
+    await access.started(PROJECT, 's3')
+    const two = generation(access)
+    expect(two).not.toBe(one)
+    expect(logs.some((line) => line.includes("renewed before this session's commands run: kept-pending.txt was moved out of it"))).toBe(true)
+    await access.stopped(PROJECT, 's3')
+    clock += 60_000
+    // A watch that leaves one undecided after its drain: moved, never a session started on it.
+    waiting = 'left undecided'
+    await access.started(PROJECT, 's4')
+    expect(generation(access)).not.toBe(two)
+    expect(logs.some((line) => line.includes('1 files or folders that left it were not looked for again in time'))).toBe(true)
     access.close()
   })
 

@@ -204,10 +204,12 @@ What is different on Windows:
   that leave it, and looks each one up by its file ID: one that is still on the drive outside the folder was moved
   out; one that is gone was deleted. Deleting files, renaming or moving them inside the folder, and an editor saving a
   file (it writes a new one and renames it over the old) do not cause a renewal; but some deletes are moves (a delete
-  to the Recycle Bin, as Explorer and VS Code do by default, moves the file into the drive's Recycle Bin), a file
-  deleted while another program still has it open (an antivirus scanning new files, an indexer) is still there and
-  counts as moved, and when thousands of files go at once (an install) Fieldbook cannot look at each and counts that
-  as a move too. So **files and folders you move out of a folder stay writable by that folder's commands until its
+  to the Recycle Bin, as Explorer and VS Code do by default, moves the file into the drive's Recycle Bin), and when
+  thousands of files go at once (an install) Fieldbook cannot look at each and counts that as a move too. A file
+  deleted or saved over while another program still has it open (an antivirus scanning new files, an indexer) is still
+  there for a moment: Fieldbook looks for it again about two seconds later, and counts it as deleted only if it is
+  gone by then; one still held open then (or there under another name outside the folder) counts as moved. A turn
+  that starts in the folder within those two seconds waits for that second look. So **files and folders you move out of a folder stay writable by that folder's commands until its
   permissions are next renewed**: what you move out while a turn is working there, until that turn ends and
   Fieldbook has renewed the folder (seconds; under a minute for 100,000 files on a small Windows Server); what you
   move out while no turn runs there is renewed away before the next turn's commands run (that turn waits for it if

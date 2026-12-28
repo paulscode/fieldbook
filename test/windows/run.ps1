@@ -626,13 +626,26 @@ if ($live) {
   Rename-Item -LiteralPath (Join-Path $t4 't4-own.txt') -NewName 't4-own-renamed.txt'
   Set-Content -LiteralPath (Join-Path $t4 'edited.txt.tmp') -Value 'two'
   Move-Item -LiteralPath (Join-Path $t4 'edited.txt.tmp') -Destination (Join-Path $t4 'edited.txt') -Force
+  # The same save while another program still holds the old file open (sharing its delete), as an antivirus or an
+  # indexer holds a file just written: the old file's delete is pending when the watch first looks for it, and it is
+  # gone when the watch looks again (move-watch.ts Relooks), so no renewal either. Held here for a second.
+  Set-Content -LiteralPath (Join-Path $t4 'held-edit.txt') -Value 'one'
+  $t4Held = [IO.File]::Open((Join-Path $t4 'held-edit.txt'), 'Open', 'Read', 'ReadWrite, Delete')
+  $t4HeldHow = 'replaced while held'
+  try {
+    Set-Content -LiteralPath (Join-Path $t4 'held-edit.txt.tmp') -Value 'two'
+    try { Move-Item -LiteralPath (Join-Path $t4 'held-edit.txt.tmp') -Destination (Join-Path $t4 'held-edit.txt') -Force -ErrorAction Stop }
+    catch { $t4HeldHow = "not replaced while held (Windows refused: $($_.Exception.Message)), deleted while held instead"; Remove-Item -LiteralPath (Join-Path $t4 'held-edit.txt') -Force }
+    Start-Sleep -Milliseconds 1000
+  } finally { $t4Held.Close() }
+  Remove-Item -LiteralPath (Join-Path $t4 'held-edit.txt.tmp') -Force -ErrorAction SilentlyContinue
   Start-Sleep -Seconds 8
   SandboxSession 't4-after-deletes' $t4 'Set-Content -LiteralPath t4-after-deletes.txt -Value own'
   Written (Join-Path $t4 't4-after-deletes.txt') 'T4, the session after deletes'
   $t4Said = @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue | Select-Object -Skip $t4LogBefore | Where-Object { $_ -like "*$t4*" -and ($_ -like '*moved out of it*' -or $_ -like '*could not be told*' -or $_ -like '*renewed before this session*') })
   if ((GenerationOf $t4) -ne $t4Quiet) { Fail "T4: deletes, a rename inside and an editor's save renewed the folder ($($t4Said -join ' / '))" }
   elseif ($t4Said.Count -gt 0) { Fail "T4: the supervisor took deletes or a rename inside for a move out: $($t4Said -join ' / ')" }
-  else { Note "T4 (deletes, a rename inside, an editor's save while idle): no renewal, nothing said, the next session kept the generation" }
+  else { Note "T4 (deletes, a rename inside, an editor's save while idle, one of them $t4HeldHow for a second): no renewal, nothing said, the next session kept the generation" }
   # Moved out while a session works there: refused to the next session (the folder renewed when that one ended).
   Set-Content -LiteralPath (Join-Path $t4 'during-turn.txt') -Value 't4 canary' -NoNewline
   $t4Before = GenerationOf $t4

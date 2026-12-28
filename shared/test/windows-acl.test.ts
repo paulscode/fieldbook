@@ -2455,6 +2455,82 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     rmSync(`${parent}-after`, { recursive: true })
   }, 120_000)
 
+  it('looks again for a file deleted or replaced while another program holds it open (a delete pending): gone by then, nothing; still held through the look again (a command keeping it pending), moved; drain decides every one, in time', async () => {
+    const koffi = KOFFI as string
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-relook-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    mkdirSync(project)
+    const moved: string[] = []
+    const unknown: string[] = []
+    const watch = watchMoves(koffi, project, { moved: (path) => void moved.push(path), unknown: (why) => void unknown.push(why), failed: (why) => void unknown.push(`failed: ${why}`) }, { pollMs: 60_000 })
+    const results: string[] = []
+    /** What the watch makes of it at once, read for a while (the first look made while the file is held). */
+    const firstLook = async (): Promise<string> => {
+      for (let wait = 0; wait < 10; wait += 1) {
+        watch.check()
+        await new Promise((resolve) => setTimeout(resolve, 30))
+      }
+      watch.check()
+      return `at once: moved ${JSON.stringify(moved)}, cannot tell ${String(unknown.length)}, waiting ${String(watch.undecided ?? 0)}`
+    }
+    const drained = async (): Promise<number> => {
+      const started = performance.now()
+      await (watch.drain as () => Promise<void>)()
+      return performance.now() - started
+    }
+    // An editor's save over a file an antivirus still has open (Move-Item -Force, run.ps1's T4): the old file is let go
+    // soon after, and is gone when looked for again.
+    writeFileSync(join(project, 'edited.txt'), 'one')
+    watch.check()
+    let holder = openSync(join(project, 'edited.txt'), 'r')
+    writeFileSync(join(project, 'edited.txt.tmp'), 'two')
+    let replaced = 'replaced'
+    try {
+      renameSync(join(project, 'edited.txt.tmp'), join(project, 'edited.txt'))
+    } catch (error) {
+      // Some Windows builds refuse a rename over a file held open (no POSIX semantics): said, not tested there.
+      replaced = `the rename over it refused (${(error as NodeJS.ErrnoException).code ?? String(error)})`
+    }
+    const replacedAtOnce = await firstLook()
+    expect(moved).toEqual([])
+    closeSync(holder)
+    let took = await drained()
+    results.push(`${replaced} while held, let go before the look again: ${replacedAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}, cannot tell ${String(unknown.length)}`)
+    expect(moved).toEqual([])
+    expect(unknown).toEqual([])
+    expect(watch.undecided).toBe(0)
+    rmSync(join(project, 'edited.txt.tmp'), { force: true })
+    watch.check()
+    // A plain delete of a file held open, let go soon after: nothing either.
+    writeFileSync(join(project, 'deleted.txt'), 'x')
+    watch.check()
+    holder = openSync(join(project, 'deleted.txt'), 'r')
+    rmSync(join(project, 'deleted.txt'))
+    const deletedAtOnce = await firstLook()
+    expect(moved).toEqual([])
+    closeSync(holder)
+    took = await drained()
+    results.push(`deleted while held, let go: ${deletedAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}`)
+    expect(moved).toEqual([])
+    expect(unknown).toEqual([])
+    // Held through the look again (as a command could keep a file it moved out delete pending): moved, and the drain
+    // that decides it ends within RELOOK_MS of its start (and a little).
+    writeFileSync(join(project, 'kept.txt'), 'x')
+    watch.check()
+    holder = openSync(join(project, 'kept.txt'), 'r')
+    rmSync(join(project, 'kept.txt'))
+    const keptAtOnce = await firstLook()
+    took = await drained()
+    closeSync(holder)
+    results.push(`deleted while held, still held at the look again: ${keptAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}, cannot tell ${String(unknown.length)}`)
+    expect(moved.includes('kept.txt') || unknown.length > 0).toBe(true)
+    expect(watch.undecided).toBe(0)
+    expect(took).toBeLessThan(5_000)
+    console.log(`move watch, looked for again: ${results.join('; ')}`)
+    watch.close()
+  }, 60_000)
+
   it('tells an object moved in from elsewhere with permissions of its own (not those the folder gives), at any path length, however new its creation time says it is (F-R6-ARRIVAL-1); one made in the folder inherits, and is nothing', async () => {
     const koffi = KOFFI as string
     const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-moves-in-')))

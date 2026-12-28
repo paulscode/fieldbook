@@ -10,6 +10,18 @@
 // the object out. Anything that cannot be told (refused, an error, a list of names not read whole, too many to look
 // at) counts as moved out: the safe side, a renewal.
 //
+// Looked for again (Relooks): an object that could not be told for a reason that passes, refused (a delete pending:
+// it was deleted, or replaced by a rename over it, while another program, an antivirus or an indexer, still holds it
+// open) or with no name left (deleted, still held open), is looked for once more RELOOK_MS later, and only then
+// decided: gone by then, it was deleted; still there under any name not in the folder, or still not to be told, moved
+// out. Never taken as deleted at the first look: a command could set the delete pending on a file it moved out just
+// as it is looked for, and clear it after, and the file would stay outside, still writable by its project's SID. Only
+// "no object of that ID" counts as gone, and an NTFS file ID (its record's number and the record's sequence number,
+// which NTFS changes each time the record is used again) never names another object, so an object that still exists
+// is never taken for gone; one whose ID a new object came to have (65,536 reuses of one record) is found, and counts
+// as moved. Every one waiting is decided before a session's commands start (MoveWatch.drain); at most RELOOKS_MOST
+// wait (past it, the rest count as moved at once), each look again out of the same budget.
+//
 // The other way: a file or folder moved into the project keeps the permissions it had where it was (Windows moves them
 // with it): another project's SID (its commands could still write it here), its own entries if they let others write
 // (an archive unpacked elsewhere), and no deny entry where it lands under a protected path (a `.git`, `.husky`); and so
@@ -42,8 +54,12 @@ export type Existence =
   | { readonly state: 'gone' }
   /** It is there, with these names (absolute paths), all of them. */
   | { readonly state: 'names'; readonly names: readonly string[] }
-  /** It could not be told (refused, deleted but still held open, its names not read whole, an error): taken as moved out. */
-  | { readonly state: 'unknown'; readonly why: string }
+  /**
+   * It could not be told (refused, deleted but still held open, its names not read whole, an error): taken as moved
+   * out. `again`: for a reason that may pass (refused: a delete pending while another program holds it), looked for
+   * again later (Relooks) where the watch does that.
+   */
+  | { readonly state: 'unknown'; readonly why: string; readonly again?: boolean }
 
 /**
  * What looking at an object that came in found: its permissions as the folder gives them, or not (`ownProtected`: not,
@@ -78,6 +94,21 @@ export const ARRIVALS_PER_MINUTE = 2_000
  */
 export const GUARDED_ARRIVALS_PER_MINUTE = 10_000
 
+/**
+ * How long after its first look an object that could not be told for a reason that may pass (a delete pending, no
+ * name left: deleted while another program holds it open) is looked for again (ms): an antivirus's or an indexer's
+ * look at a file just written takes milliseconds to a few hundred; the watch reads every 500 ms, so it is decided
+ * 1.5 to 2 s after it left (well within MOVE_SETTLE_MS, so an idle renewal is not put off by it), and a session that
+ * starts meanwhile waits that long at most.
+ */
+export const RELOOK_MS = 1_500
+
+/**
+ * The most objects waiting to be looked for again in one watch: past it, the rest count as moved out at once (a
+ * renewal). A few hundred bytes each: a flood of files deleted while held open cannot grow the supervisor's memory.
+ */
+export const RELOOKS_MOST = 4_096
+
 /** What a batch of Windows' notes comes to: the names of objects moved out, of those moved in with permissions of their own, or why it cannot be told. */
 export interface Classified {
   readonly moved: readonly string[]
@@ -87,6 +118,8 @@ export interface Classified {
   readonly unknown?: string | undefined
   /** How many objects were looked at by ID (OpenFileById). */
   readonly lookups: number
+  /** With `relook`: those that left and could not be told for a reason that may pass, to be looked for again (Relooks). */
+  readonly deferred?: readonly { readonly fileId: bigint; readonly name: string }[]
 }
 
 /** A FILETIME (100 ns since 1601) as ms since 1970. */
@@ -104,9 +137,10 @@ export function filetimeMs(filetime: bigint): number {
  * `guardedBudget` the arrivals under a protected name left. Past `budget` or `arrivalBudget`, what left and the ordinary
  * arrivals are not looked at and the batch is `unknown` (a renewal); those under a protected name are still looked at,
  * up to `guardedBudget`: past it they are not, and the batch is `unknown` too (the folder's protected paths are then
- * looked through again: project-access.ts).
+ * looked through again: project-access.ts). With `relook`, one that left and could not be told for a reason that may
+ * pass (again, or no name left) is not decided here but `deferred`, to be looked for again (Relooks).
  */
-export function classifyChanges(changes: readonly NameChange[], { exists, inside, budget, arrivalBudget, guardedBudget, arrival, protectedName = () => false, region }: { readonly exists: (fileId: bigint) => Existence; readonly inside: (path: string) => boolean; readonly budget: { left: number }; readonly arrivalBudget?: { left: number } | undefined; readonly guardedBudget?: { left: number } | undefined; readonly arrival?: ((fileId: bigint, name: string) => Arrival) | undefined; readonly protectedName?: (path: string) => boolean; readonly region?: ((name: string) => string) | undefined }): Classified {
+export function classifyChanges(changes: readonly NameChange[], { exists, inside, budget, arrivalBudget, guardedBudget, arrival, protectedName = () => false, region, relook = false }: { readonly exists: (fileId: bigint) => Existence; readonly inside: (path: string) => boolean; readonly budget: { left: number }; readonly arrivalBudget?: { left: number } | undefined; readonly guardedBudget?: { left: number } | undefined; readonly arrival?: ((fileId: bigint, name: string) => Arrival) | undefined; readonly protectedName?: (path: string) => boolean; readonly region?: ((name: string) => string) | undefined; readonly relook?: boolean }): Classified {
   const left = new Map<bigint, string>()
   const came = new Map<bigint, string>()
   const guarded = new Set<bigint>()
@@ -160,14 +194,15 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
     lookGuarded = false
   } else if (guardedBudget !== undefined) guardedBudget.left -= underProtected.length
   const moved: string[] = []
+  const deferred: { fileId: bigint; name: string }[] = []
   if (lookPlain) {
     for (const [fileId, name] of left) {
       // One that cannot be looked at (an error thrown) cannot be told: moved out.
       const found = safely<Existence>(() => exists(fileId), (why) => ({ state: 'unknown', why }))
-      if (found.state === 'gone') continue
-      // Every name of it in the folder: a rename there, or one of its hard links' names removed.
-      if (found.state === 'names' && found.names.length > 0 && found.names.every(inside)) continue
-      moved.push(name)
+      const verdict = leftVerdict(found, inside)
+      if (verdict === 'stays') continue
+      if (verdict === 'again' && relook) deferred.push({ fileId, name })
+      else moved.push(name)
     }
   }
   const arrived: string[] = []
@@ -181,7 +216,85 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
     if (found === 'ownProtected' || (found === 'unknown' && guarded.has(fileId))) protectedArrivals.push(name)
   }
   const lookups = (lookPlain ? plain : 0) + (lookGuarded ? underProtected.length : 0)
-  return { moved, arrived, ...(protectedArrivals.length === 0 ? {} : { protectedArrivals }), ...(unknown === undefined ? {} : { unknown }), lookups }
+  return { moved, arrived, ...(protectedArrivals.length === 0 ? {} : { protectedArrivals }), ...(unknown === undefined ? {} : { unknown }), lookups, ...(deferred.length === 0 ? {} : { deferred }) }
+}
+
+/**
+ * What an object that left a name comes to by what looking for it found: `stays` (gone: deleted; or every name of it
+ * in the folder: a rename there, one of its hard links' names removed), `again` (not to be told now, for a reason that
+ * may pass: refused, a delete pending; or no name left, deleted while held open), or `moved`.
+ */
+function leftVerdict(found: Existence, inside: (path: string) => boolean): 'stays' | 'again' | 'moved' {
+  if (found.state === 'gone') return 'stays'
+  if (found.state === 'names') return found.names.length === 0 ? 'again' : found.names.every(inside) ? 'stays' : 'moved'
+  return found.again === true ? 'again' : 'moved'
+}
+
+/**
+ * The objects that left a watched folder and could not be told for a reason that may pass, each waiting RELOOK_MS
+ * from when it was first looked for, then looked for once more and decided: gone, or every name of it in the folder,
+ * nothing; anything else (still there outside, still refused, no name, an error, the budget spent) moved out. Never
+ * more than `most` wait. Times are a monotonic clock's (ms), so those waiting are in the order they are due.
+ */
+export class Relooks {
+  readonly #pending = new Map<bigint, { readonly name: string; readonly due: number }>()
+  readonly #delayMs: number
+  readonly #most: number
+
+  constructor({ delayMs = RELOOK_MS, most = RELOOKS_MOST }: { readonly delayMs?: number; readonly most?: number } = {}) {
+    this.#delayMs = delayMs
+    this.#most = most
+  }
+
+  /** How many wait. */
+  get size(): number {
+    return this.#pending.size
+  }
+
+  /** When the first of them is due (ms), or undefined where none waits. */
+  nextDue(): number | undefined {
+    for (const { due } of this.#pending.values()) return due
+    return undefined
+  }
+
+  /**
+   * One more to wait (one already waiting keeps its time: it is decided no later for leaving again).
+   * @returns false where `most` wait already: it is not taken, and counts as moved out.
+   */
+  add(fileId: bigint, name: string, now: number): boolean {
+    if (this.#pending.has(fileId)) return true
+    if (this.#pending.size >= this.#most) return false
+    this.#pending.set(fileId, { name, due: now + this.#delayMs })
+    return true
+  }
+
+  /**
+   * Those due by `now` (every one with `all`), looked for again and decided, each a lookup out of `budget` (none left:
+   * moved out, not looked for).
+   * @returns the names of those moved out, and how many were looked for.
+   */
+  decide(now: number, { exists, inside, budget, all = false }: { readonly exists: (fileId: bigint) => Existence; readonly inside: (path: string) => boolean; readonly budget: { left: number }; readonly all?: boolean }): { readonly moved: string[]; readonly lookups: number } {
+    const moved: string[] = []
+    let lookups = 0
+    for (const [fileId, { name, due }] of this.#pending) {
+      if (!all && due > now) break
+      this.#pending.delete(fileId)
+      if (budget.left <= 0) {
+        moved.push(name)
+        continue
+      }
+      budget.left -= 1
+      lookups += 1
+      const found = safely<Existence>(() => exists(fileId), (why) => ({ state: 'unknown', why }))
+      if (leftVerdict(found, inside) !== 'stays') moved.push(name)
+    }
+    return { moved, lookups }
+  }
+
+  /** None waits any more (the watch closed: its folder's next session renews first). */
+  clear(): void {
+    this.#pending.clear()
+  }
 }
 
 /**
