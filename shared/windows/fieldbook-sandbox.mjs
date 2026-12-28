@@ -66,7 +66,10 @@
 //    the session's proxy where commands have Fieldbook's, safe.directory for each folder commands write in (the
 //    project belongs to the person: git refuses another account's repository without it), and npm's cache in the
 //    command's temp folder (the account's profile is read-only to commands: setup's elevated step sees to it). A pwsh.exe the account
-//    cannot read (one in the person's profile, a Store alias) becomes Windows PowerShell 5.1. Then the command runs
+//    cannot read (one in the person's profile, a Store alias) becomes Windows PowerShell 5.1; and PowerShell's execution
+//    policy is the person's for that shell, read by the first stage as the person (RemoteSigned and Unrestricted
+//    become Bypass, as every file is a downloaded one to Windows PowerShell 5.1 in the sandbox; AllSigned and Restricted
+//    stay; Group Policy still has the last word, as Windows gives it to the account too). Then the command runs
 //    with that token (CreateProcessAsUser, inheriting its standard handles and no other), in a job of the second
 //    stage's own nested in the runner's, on its own desktop, with Windows' error dialogs off (as Node has them for
 //    itself, and a program inherits). When it ends, whatever it left running is ended, and its temp folder removed as
@@ -618,16 +621,18 @@ export function readPayload(bytes) {
   } catch {
     fail('the second stage was given no instructions it can read, so the command was not run')
   }
-  const { v, koffi, cwd, command, environment: commandEnv, sids } = payload ?? {}
+  const { v, koffi, cwd, command, environment: commandEnv, sids, policies } = payload ?? {}
   const strings = (list) => Array.isArray(list) && list.every((each) => typeof each === 'string')
+  const policy = (value) => SANDBOX_POLICIES.includes(value)
   if (
     v !== 1 || !isPlainWindowsPath(koffi) || !isPlainWindowsPath(cwd) || !strings(command) || command.length === 0 || !strings(sids) || !sids.every(isSid) ||
+    policies === null || typeof policies !== 'object' || Array.isArray(policies) || Object.keys(policies).length !== 2 || !policy(policies.windowsPowerShell) || !policy(policies.pwsh) ||
     commandEnv === null || typeof commandEnv !== 'object' || Array.isArray(commandEnv) || !Object.values(commandEnv).every((value) => typeof value === 'string') ||
     !(stdin === null || /^[1-9][0-9]{0,19}$/.test(stdin)) || !/^[1-9][0-9]{0,19}$/.test(started)
   ) {
     fail('the second stage was given instructions it does not know, so the command was not run')
   }
-  return { koffi, cwd, command, environment: commandEnv, sids, stdin, started }
+  return { koffi, cwd, command, environment: commandEnv, sids, policies: { windowsPowerShell: policies.windowsPowerShell, pwsh: policies.pwsh }, stdin, started }
 }
 
 /**
@@ -676,6 +681,127 @@ export function choosePowerShell(command, { systemRoot, readable }) {
   const [program, ...rest] = command
   if (!/^pwsh(\.exe)?$/i.test(win32.basename(program))) return command
   return readable(program) ? command : [windowsPowerShell(systemRoot), ...rest]
+}
+
+// PowerShell's execution policy, carried over from the person (DESIGN: the agent runs the project's scripts as the
+// person could, no more). Each command's PowerShell would otherwise judge by the sandbox account's own settings, not
+// the person's: their CurrentUser policy (Set-ExecutionPolicy -Scope CurrentUser, where Windows 11's Restricted is
+// usually set aside) is in their own registry hive and Documents folder; and Windows PowerShell 5.1 there puts every
+// file in the Internet zone (measured on CI and on Windows Server 2019: a local file with no Zone.Identifier), so its
+// RemoteSigned refuses each script that is not signed, even with -ExecutionPolicy RemoteSigned. The policy is not a
+// security boundary (a command can run any script's text through Invoke-Expression); the sandbox is.
+
+/** PowerShell's execution policies, by their names as it writes them. */
+const EXECUTION_POLICIES = ['Unrestricted', 'RemoteSigned', 'AllSigned', 'Restricted', 'Bypass', 'Default', 'Undefined']
+/** The variable PowerShell reads its Process-scope policy from (inherited by each PowerShell a command starts). */
+export const POLICY_VARIABLE = 'PSExecutionPolicyPreference'
+/** The policies a command is given: what the person's comes to in the sandbox (sandboxPolicy). */
+export const SANDBOX_POLICIES = ['Bypass', 'AllSigned', 'Restricted']
+
+/** A policy's name as PowerShell writes it, from a value read anywhere (case aside, spaces around it); or undefined. */
+export function policyName(value) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim().toLowerCase()
+  return EXECUTION_POLICIES.find((name) => name.toLowerCase() === text)
+}
+
+/**
+ * A Group Policy scope (MachinePolicy or UserPolicy), as PowerShell reads its key: EnableScripts 0 is Restricted,
+ * 1 is the key's ExecutionPolicy; anything else, no policy there. Values as read (a DWORD or a string).
+ */
+export function groupPolicyScope({ enableScripts, executionPolicy }) {
+  const enable = enableScripts === undefined ? undefined : String(enableScripts).trim()
+  if (enable === '0') return 'Restricted'
+  if (enable === '1') return policyName(executionPolicy)
+  return undefined
+}
+
+/**
+ * The person's policy for one shell, as PowerShell decides it: the first scope that names one, in PowerShell's order
+ * (MachinePolicy, UserPolicy, Process, CurrentUser, LocalMachine), Undefined ones skipped; none, the shell's default.
+ * Default, written in a scope, is that same default.
+ */
+export function effectivePolicy({ machinePolicy, userPolicy, process: processScope, currentUser, localMachine }, fallback) {
+  for (const value of [machinePolicy, userPolicy, processScope, currentUser, localMachine]) {
+    const name = policyName(value)
+    if (name === undefined || name === 'Undefined') continue
+    return name === 'Default' ? fallback : name
+  }
+  return fallback
+}
+
+/**
+ * What the person's policy comes to for a command: what would run for them runs in the sandbox. RemoteSigned and
+ * Unrestricted (which lets a local script run, and asks of a downloaded one, in a command that cannot be asked)
+ * become Bypass, since every file is a downloaded one to Windows PowerShell there; AllSigned and Restricted stay.
+ */
+export function sandboxPolicy(policy) {
+  if (policy === 'AllSigned' || policy === 'Restricted') return policy
+  return 'Bypass'
+}
+
+/** Windows PowerShell 5.1's default: Restricted on Windows itself, RemoteSigned on Windows Server. */
+export function windowsPowerShellDefault(productType) {
+  return typeof productType === 'string' && productType.trim().toLowerCase() === 'winnt' ? 'Restricted' : 'RemoteSigned'
+}
+
+/** PowerShell 7's policy in one of its powershell.config.json files (its text), or undefined. */
+export function configPolicy(text) {
+  if (typeof text !== 'string') return undefined
+  let config
+  try {
+    config = JSON.parse(text.replace(/^\uFEFF/, ''))
+  } catch {
+    return undefined
+  }
+  if (config === null || typeof config !== 'object' || Array.isArray(config)) return undefined
+  const key = 'microsoft.powershell:executionpolicy'
+  const exact = config['Microsoft.PowerShell:ExecutionPolicy']
+  if (exact !== undefined) return policyName(exact)
+  const found = Object.keys(config).find((name) => name.toLowerCase() === key)
+  return found === undefined ? undefined : policyName(config[found])
+}
+
+/** Which PowerShell a command runs in, by its program: 'pwsh' for PowerShell 7, otherwise 'windowsPowerShell'. */
+export function shellOf(program) {
+  return /^pwsh(\.exe)?$/i.test(win32.basename(program)) ? 'pwsh' : 'windowsPowerShell'
+}
+
+/**
+ * The person's policies for a command, each as sandboxPolicy gives it, from what `read` finds as the person:
+ * `read.registry(hive, key, value)` (a string, a number, or undefined), `read.file(path)` (text or undefined),
+ * `documents` (their Documents folder, or undefined), and `pshome` (PowerShell 7's own folder, or undefined).
+ * Windows PowerShell 5.1 reads its settings from the registry; PowerShell 7 its Group Policy from the registry (or
+ * Windows PowerShell's, with UseWindowsPowerShellPolicySetting) and the rest from powershell.config.json in
+ * Documents\PowerShell (CurrentUser) and in its own folder (LocalMachine).
+ */
+export function personPolicies({ registry, file, documents, pshome, processScope }) {
+  const WINDOWS = 'SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell'
+  const CORE = 'SOFTWARE\\Policies\\Microsoft\\PowerShellCore'
+  const SHELL = 'SOFTWARE\\Microsoft\\PowerShell\\1\\ShellIds\\Microsoft.PowerShell'
+  const group = (hive, key) => groupPolicyScope({ enableScripts: registry(hive, key, 'EnableScripts'), executionPolicy: registry(hive, key, 'ExecutionPolicy') })
+  const coreGroup = (hive) => (String(registry(hive, CORE, 'UseWindowsPowerShellPolicySetting') ?? '').trim() === '1' ? group(hive, WINDOWS) : group(hive, CORE))
+  const windowsPowerShell = effectivePolicy({
+    machinePolicy: group('HKLM', WINDOWS),
+    userPolicy: group('HKCU', WINDOWS),
+    process: processScope,
+    currentUser: registry('HKCU', SHELL, 'ExecutionPolicy'),
+    localMachine: registry('HKLM', SHELL, 'ExecutionPolicy'),
+  }, windowsPowerShellDefault(registry('HKLM', 'SYSTEM\\CurrentControlSet\\Control\\ProductOptions', 'ProductType')))
+  const pwsh = effectivePolicy({
+    machinePolicy: coreGroup('HKLM'),
+    userPolicy: coreGroup('HKCU'),
+    process: processScope,
+    currentUser: documents === undefined ? undefined : configPolicy(file(win32.join(documents, 'PowerShell', 'powershell.config.json'))),
+    localMachine: pshome === undefined ? undefined : configPolicy(file(win32.join(pshome, 'powershell.config.json'))),
+  }, 'RemoteSigned')
+  return { windowsPowerShell: sandboxPolicy(windowsPowerShell), pwsh: sandboxPolicy(pwsh) }
+}
+
+/** PowerShell 7's own folder, from the command dsh chose (an absolute pwsh.exe), or undefined. */
+export function pshomeOf(command) {
+  const program = command[0] ?? ''
+  return shellOf(program) === 'pwsh' && isPlainWindowsPath(program) ? win32.dirname(program) : undefined
 }
 
 /**
@@ -860,6 +986,7 @@ export function bindings(koffiFolder) {
     GetSecurityDescriptorDacl: fn(advapi32, 'GetSecurityDescriptorDacl', I, [P, P, P, P]),
     SetSecurityInfo: fn(advapi32, 'SetSecurityInfo', U, [P, I, U, P, P, P, P]),
     CryptUnprotectData: fn(crypt32, 'CryptUnprotectData', I, [P, P, P, P, P, U, P]),
+    RegGetValueW: fn(advapi32, 'RegGetValueW', 'int32', [P, S, S, U, P, P, P]),
   }
 }
 
@@ -1260,6 +1387,7 @@ function firstStage(options, rest, { environment, cwd, script }) {
     command,
     environment: commandEnvironment(environment, { writable, network: options.network, proxy }),
     sids: writable.map((folder, index) => projectWriteSid(folder, generations[index])),
+    policies: readPersonPolicies(native, { environment, command }),
   }
   commandLine(command)
   const instructions = encodePayload(payload)
@@ -1475,6 +1603,68 @@ function removeAs(native, token, folder) {
 }
 
 /** The PATH Windows gives every account, for a command whose environment has none. */
+// The registry's root keys as handles (sign-extended on 64-bit Windows), RegGetValueW's flags and value types, and
+// FOLDERID_Documents (as its bytes are laid out in memory).
+const REGISTRY_ROOTS = { HKLM: 0xffffffff80000002n, HKCU: 0xffffffff80000001n }
+const RRF_RT_REG_SZ = 0x2
+const RRF_RT_REG_EXPAND_SZ = 0x4
+const RRF_RT_REG_DWORD = 0x10
+const RRF_NOEXPAND = 0x10000000
+const REG_SZ = 1
+const REG_EXPAND_SZ = 2
+const REG_DWORD = 4
+const FOLDERID_DOCUMENTS = Buffer.from('d09ad3fd8f23af46adb46c85480369c7', 'hex')
+/** The most of a powershell.config.json read: a bigger one counts as saying nothing. */
+const POLICY_FILE_LIMIT = 1024 * 1024
+
+/**
+ * The person's execution policies for the command (personPolicies), read here as the person: their registry hive and
+ * their Documents folder are theirs, not the sandbox account's. What cannot be read counts as not set there.
+ */
+function readPersonPolicies(native, { environment, command }) {
+  const registry = (hive, key, value) => {
+    try {
+      const type = Buffer.alloc(4)
+      const data = Buffer.alloc(2048)
+      const size = Buffer.alloc(4)
+      size.writeUInt32LE(data.length)
+      if (native.RegGetValueW(REGISTRY_ROOTS[hive], key, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_RT_REG_DWORD | RRF_NOEXPAND, type, data, size) !== 0) return undefined
+      const kind = type.readUInt32LE(0)
+      const length = Math.min(size.readUInt32LE(0), data.length)
+      if (kind === REG_DWORD && length === 4) return data.readUInt32LE(0)
+      if (kind === REG_SZ || kind === REG_EXPAND_SZ) return data.subarray(0, length - (length % 2)).toString('utf16le').replace(/\0+$/, '')
+      return undefined
+    } catch {
+      return undefined
+    }
+  }
+  const file = (path) => {
+    try {
+      if (!isPlainWindowsPath(path) || statSync(path).size > POLICY_FILE_LIMIT) return undefined
+      return readFileSync(path, 'utf8')
+    } catch {
+      return undefined
+    }
+  }
+  let documents
+  try {
+    const getFolder = native.koffi.load('shell32.dll').func('__stdcall', 'SHGetKnownFolderPath', 'int32', ['void *', 'uint32', 'void *', 'void *'])
+    const free = native.koffi.load('ole32.dll').func('__stdcall', 'CoTaskMemFree', 'void', ['void *'])
+    const out = Buffer.alloc(8)
+    const result = getFolder(FOLDERID_DOCUMENTS, 0, null, out)
+    const pointer = pointerAt(out)
+    try {
+      const path = result === 0 && pointer !== null ? native.koffi.decode.string16(pointer) : undefined
+      documents = typeof path === 'string' && isPlainWindowsPath(path) ? path : undefined
+    } finally {
+      if (pointer !== null) free(pointer)
+    }
+  } catch {
+    documents = undefined
+  }
+  return personPolicies({ registry, file, documents, pshome: pshomeOf(command), processScope: lookup(environment, POLICY_VARIABLE) })
+}
+
 function systemPath(systemRoot) {
   return [win32.join(systemRoot, 'System32'), systemRoot, win32.join(systemRoot, 'System32', 'Wbem'), win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0')].join(';')
 }
@@ -1553,9 +1743,11 @@ export function stage2() {
     })
     const caches = cacheVariables(temp)
     const environmentOfCommand = {
-      ...without(payload.environment, [...PROFILE_VARIABLES, ...Object.keys(caches)]),
+      ...without(payload.environment, [...PROFILE_VARIABLES, ...Object.keys(caches), POLICY_VARIABLE]),
       ...profileVariables({ home, temp, user: userInfo().username, domain: computerName(native) }),
       ...caches,
+      // The person's policy for the PowerShell the command runs in (after choosePowerShell), as sandboxPolicy gives it.
+      [POLICY_VARIABLE]: payload.policies[shellOf(command[0])],
     }
     if (lookup(environmentOfCommand, 'PATH') === undefined) environmentOfCommand.Path = systemPath(systemRoot)
     // CreateProcess looks for a program named without a folder on this process's own PATH: the command's.

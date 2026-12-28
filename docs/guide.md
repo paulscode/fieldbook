@@ -282,6 +282,15 @@ What is different on Windows:
   terminal for you (setup, doctor, update) are PowerShell's, in a Windows PowerShell terminal. Tools installed in your profile (Python from the Microsoft Store, scoop, nvm, cargo) cannot be read by the
   sandbox's account; tools installed for everyone (in Program Files) work. Git Bash and its Unix tools (`bash.exe`,
   `sh.exe`, hooks run through `sh`) do not run in the sandbox; `git.exe` does.
+- **A project's `.ps1` scripts run as they would for you.** The sandbox's account has no execution policy of yours,
+  so I give each command yours, for the PowerShell it runs in: the first that is set of Group Policy's, your
+  `PSExecutionPolicyPreference`, yours (`Set-ExecutionPolicy -Scope CurrentUser`) and the computer's, and otherwise
+  PowerShell's default (on Windows 11, Restricted for Windows PowerShell 5.1 and RemoteSigned for PowerShell 7).
+  RemoteSigned and Unrestricted let the project's scripts run there, unsigned too: Windows PowerShell 5.1 counts every
+  file in the sandbox as downloaded, so RemoteSigned there would refuse them all. AllSigned and Restricted are kept, so
+  under them the agent's commands refuse what yours would. Where Group Policy sets RemoteSigned for the whole computer, Windows holds the
+  sandbox to it, and its Windows PowerShell refuses unsigned scripts. The execution policy is not what keeps your
+  computer safe from the agent's commands (a command can run a script's text without its file); the sandbox is.
 
 **On a Mac** the same bundle and the same `./setup.sh` work (its contents are only
 text, so Gatekeeper has nothing to check). Setup takes the Node for your Mac's processor, Apple silicon or Intel, also
