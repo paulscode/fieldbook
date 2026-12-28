@@ -1,7 +1,7 @@
 # The Windows jobs' runner, before any npm or setup work (CI only: nothing of this is for a person's computer, nor in
 # the product or its docs). Windows Defender is told to leave alone the folders these jobs write many files in: the
 # workspace, RUNNER_TEMP (the pinned Node, the tests' folders, npm's cache, below), the Fieldbook folder setup makes
-# (%LOCALAPPDATA%\Fieldbook: Node, DeepSeek Harness's 95,000 files, setup's own npm cache), and node.exe itself; each
+# (%LOCALAPPDATA%\Fieldbook: Node, DeepSeek Harness's 39,000 files, setup's own npm cache), and node.exe itself; each
 # is checked to be in Defender's list after. GitHub's image already turns real-time protection off and excludes C:\
 # and D:\ (actions/runner-images, Configure-WindowsDefender.ps1), so today this changes nothing measurable (the CI1
 # probe, 2026-12-07): it keeps the jobs as fast should an image turn protection back on. The runner is an

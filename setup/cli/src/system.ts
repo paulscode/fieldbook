@@ -33,7 +33,7 @@ export function windowsVersionLine(said: string = release(), name: string = osVe
   return `Windows ${build >= 22000 ? '11' : '10'} (build ${build})`
 }
 
-/** Free space DeepSeek Harness needs where the Fieldbook home is: 1.3 GB installed, and room to unpack. */
+/** Free space DeepSeek Harness needs where the Fieldbook home is: under 1 GB installed, npm's cache of it, and room to unpack. */
 export const SPACE_NEEDED = 1_500_000_000
 
 /** Below this, with everything installed, doctor says space is short: sessions and logs grow. */

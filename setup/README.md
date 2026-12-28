@@ -49,7 +49,7 @@ rest, in seven steps, saying what it finds in each:
 
 1. **This computer:** the system, glibc (or the macOS version), free space, git, a proxy, and the sandbox, by trying
    it.
-2. **DeepSeek Harness**, installed with npm from Fieldbook's lockfile (about 300 MB to download, 1.3 GB on disk; no
+2. **DeepSeek Harness**, installed with npm from Fieldbook's lockfile (about 300 MB to download, under 1 GB on disk; no
    package's install script runs), and Fieldbook's own core beside it.
 3. **The server:** it must answer as Outcrop. Over HTTPS where the server offers it (see "HTTPS" below), otherwise
    plain HTTP, with a note on what that means.

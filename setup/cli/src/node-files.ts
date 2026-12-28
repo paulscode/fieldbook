@@ -43,7 +43,7 @@ parentPort.postMessage(workerData.map((file) => { try { return createHash('sha25
 
 /**
  * The SHA-256 of each file, in order ('' for one that cannot be read): in a few threads at once where there are many
- * (DeepSeek Harness's install has some 100,000 files, 1.3 GB), which hashing in this one would take seconds for.
+ * (DeepSeek Harness's install has some 39,000 files, under 1 GB), which hashing in this one would take seconds for.
  */
 async function sha256Of(files: readonly string[]): Promise<string[]> {
   if (files.length < 2000) {

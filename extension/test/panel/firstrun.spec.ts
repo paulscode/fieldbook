@@ -25,7 +25,7 @@ test('shows only the steps still needed, in order, with the install first and In
   const panel = await panelWith(page, fixture('first-run-new'))
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Welcome to Fieldbook')
   await expect(page.locator('.step-title')).toHaveText(['1Install the agent, step 1 of 3, to do', '2Connect your server, step 2 of 3, to do', '3Check, step 3 of 3, to do'])
-  await expect(page.locator('.step').first()).toContainText('is installed into ~/.local/share/fieldbook. Fieldbook’s settings go in ~/.config/fieldbook and a fieldbook command at ~/.local/bin/fieldbook. Nothing else is touched. DeepSeek Harness takes about 300 MB to download, 1.3 GB on disk, about two minutes.')
+  await expect(page.locator('.step').first()).toContainText('is installed into ~/.local/share/fieldbook. Fieldbook’s settings go in ~/.config/fieldbook and a fieldbook command at ~/.local/bin/fieldbook. Nothing else is touched. DeepSeek Harness takes about 300 MB to download, under 1 GB on disk, about two minutes.')
   await page.getByRole('button', { name: 'Install' }).click()
   expect(await panel.intents()).toEqual([{ type: 'setupInstall' }])
 })

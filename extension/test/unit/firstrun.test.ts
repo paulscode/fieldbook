@@ -146,7 +146,7 @@ describe('the first run: installing', () => {
       const installing = firstRun.install()
       await settle()
       runs[0]?.out({ type: 'step', step: 2, title: "DeepSeek Harness and Fieldbook's core" })
-      expect(firstRun.view().install.doing).toBe(`Installing DeepSeek Harness (about 300 MB to download, 1.3 GB on disk, ${minutes})`)
+      expect(firstRun.view().install.doing).toBe(`Installing DeepSeek Harness (about 300 MB to download, under 1 GB on disk, ${minutes})`)
       runs[0]?.exit(0)
       await installing
     }

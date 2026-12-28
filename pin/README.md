@@ -13,5 +13,11 @@ frozen. This folder is that pin.
 
 Setup installs with `npm ci --ignore-scripts`: no package's install script runs. On Linux dsh needs none.
 
+`package.json` has one `overrides` entry, `"zod": "4.6.6"`. 68 of dsh's packages ask for zod at exactly 4.6.6, while
+the MCP SDK asks for `^4.2.0`. Left alone, npm puts zod 4.6.7 at the top and gives each of the 68 its own copy of
+4.6.6, 840 files each: 57,000 of the install's 95,000 files. With the override they all share one copy of 4.6.6,
+and the install is some 39,000 files. Nothing else in the lockfile changes. When the pin moves, check whether the new
+dsh still asks for one exact zod, and set the override to that version, or remove it.
+
 Moving the pin is a deliberate task with its own checklist, not a version bump: a new dsh can change its
 configuration rows, its gateway and what it connects to.

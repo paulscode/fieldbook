@@ -5,5 +5,8 @@
   "description": "The DeepSeek Harness version Fieldbook is tested with, pinned with every dependency",
   "dependencies": {
     "@deepseek-ai/dsh": "0.2.2-rc.5"
+  },
+  "overrides": {
+    "zod": "4.6.6"
   }
 }

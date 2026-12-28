@@ -93,14 +93,14 @@ export interface InstallRecord {
  * Linux): said by setup before it installs, and by the extension's first run, in the same words. On Windows, see
  * dshDownload.
  */
-export const DSH_DOWNLOAD = 'about 300 MB to download, 1.3 GB on disk, about two minutes'
+export const DSH_DOWNLOAD = 'about 300 MB to download, under 1 GB on disk, about two minutes'
 
 /**
- * The same, for this system: on Windows npm writes its 95,000 files far more slowly (8 to 9 minutes on a test machine,
+ * The same, for this system: on Windows npm writes its files far more slowly (8 to 9 minutes on a test machine,
  * 12 to 14 on GitHub's runners), so it says about ten minutes there.
  */
 export function dshDownload(platform: NodeJS.Platform = process.platform): string {
-  return platform === 'win32' ? 'about 300 MB to download, 1.3 GB on disk, about ten minutes' : DSH_DOWNLOAD
+  return platform === 'win32' ? 'about 300 MB to download, under 1 GB on disk, about ten minutes' : DSH_DOWNLOAD
 }
 
 /**
