@@ -930,10 +930,11 @@ $r.Add(('5.1 -File: ' + (($out -join ' ') -replace '\s+', ' ')))
     try { if ($Saved.present) { $key.SetValue('ExecutionPolicy', $Saved.value, $Saved.kind) } else { $key.DeleteValue('ExecutionPolicy', $false) } } finally { $key.Dispose() }
   }
   function PsPolicyValue([string]$Policy) { if ([string]::IsNullOrEmpty($Policy)) { @{ present = $false } } else { @{ present = $true; value = $Policy; kind = [Microsoft.Win32.RegistryValueKind]::String } } }
-  function PsReadFile([string]$Path) { if (Test-Path -LiteralPath $Path -PathType Leaf) { [IO.File]::ReadAllBytes($Path) } else { $null } }
+  # A file's bytes (an empty file too: the comma keeps an empty array from becoming nothing), or $null where there is none.
+  function PsReadFile([string]$Path) { if (Test-Path -LiteralPath $Path -PathType Leaf) { , [IO.File]::ReadAllBytes($Path) } else { $null } }
   function PsWriteConfig([string]$Path, $Saved, [string]$Policy) {
     if ([string]::IsNullOrEmpty($Policy)) { if ($null -ne $Saved) { [IO.File]::WriteAllBytes($Path, $Saved) } else { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }; return }
-    $config = if ($null -ne $Saved) { [Text.Encoding]::UTF8.GetString($Saved) | ConvertFrom-Json -AsHashtable } else { @{} }
+    $config = if ($null -ne $Saved -and $Saved.Length -gt 0) { [Text.Encoding]::UTF8.GetString($Saved) | ConvertFrom-Json -AsHashtable } else { @{} }
     $config['Microsoft.PowerShell:ExecutionPolicy'] = $Policy
     [IO.File]::WriteAllText($Path, ($config | ConvertTo-Json))
   }

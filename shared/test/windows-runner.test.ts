@@ -9,7 +9,7 @@ import {
   cacheVariables, encodePayload, handlesLine, NAME, noteFailure, PAYLOAD_VARIABLE, parseDshArguments, pipeQuota, profileVariables, projectWriteSid as runnerProjectSid,
   holdFolders, quoteArgument, runFileCommand, runFileText, readPayload, runFilePrefix, readProxy, readAccess, runner, outcomeNote, RUNNER_NOTES_LIMIT, RUNNER_NOTES_NAME, RunnerError, SECOND_STAGE_START_MS, STATUS_DLL_INIT_FAILED, stage2Environment,
   checkCommandFolder, unreachableFolder, waitForAccess, watchSecondStage, windowsPowerShell,
-  configPolicy, effectivePolicy, groupPolicyScope, personPolicies, policyName, POLICY_VARIABLE, pshomeOf, sandboxPolicy, SANDBOX_POLICIES, shellOf, windowsPowerShellDefault,
+  configPolicy, effectivePolicy, groupPolicyScope, personPolicies, policyName, POLICY_VARIABLE, pshomeOf, sandboxPolicy, SANDBOX_POLICIES, shellOf, UNREADABLE, windowsPowerShellDefault,
 } from '../windows/fieldbook-sandbox.mjs'
 import {
   isGeneration, isProjectSid, isWindowsRunner, newGeneration, projectMarkerName, projectWriteSid, WINDOWS_FAILURE_SIGNATURES, WINDOWS_RUNNER_NAME, WINDOWS_RUNNER_NOTES_NAME, windowsKoffiFolder, windowsRunnerArgument,
@@ -561,9 +561,13 @@ describe("PowerShell's execution policy, the person's", () => {
     expect(groupPolicyScope({ enableScripts: 0, executionPolicy: 'Bypass' })).toBe('Restricted')
     expect(groupPolicyScope({ enableScripts: 1, executionPolicy: 'AllSigned' })).toBe('AllSigned')
     expect(groupPolicyScope({ enableScripts: '1', executionPolicy: 'RemoteSigned' })).toBe('RemoteSigned')
-    // A policy without EnableScripts, or EnableScripts of anything else, is no policy there.
+    // A policy without EnableScripts, or EnableScripts of anything else, or 1 with no policy, is no policy there.
     expect(groupPolicyScope({ enableScripts: undefined, executionPolicy: 'AllSigned' })).toBeUndefined()
     expect(groupPolicyScope({ enableScripts: 2, executionPolicy: 'AllSigned' })).toBeUndefined()
+    expect(groupPolicyScope({ enableScripts: 1, executionPolicy: undefined })).toBeUndefined()
+    // A policy PowerShell does not know, or one that could not be read: failing closed.
+    expect(groupPolicyScope({ enableScripts: 1, executionPolicy: 'Bogus' })).toBe(UNREADABLE)
+    expect(groupPolicyScope({ enableScripts: 1, executionPolicy: UNREADABLE })).toBe(UNREADABLE)
   })
 
   it("takes the first scope that names a policy, in PowerShell's order; none, the shell's default", () => {
@@ -598,12 +602,27 @@ describe("PowerShell's execution policy, the person's", () => {
 
   it('fails closed where nothing can be read: Restricted for both', () => {
     expect(personPolicies({ registry: () => undefined, file: () => undefined, documents: undefined, pshome: PSHOME })).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'Restricted' })
+    expect(personPolicies({ registry: () => UNREADABLE, file: () => UNREADABLE, documents: DOCUMENTS, pshome: PSHOME })).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'Restricted' })
   })
 
-  it("reads PowerShell 7's policy from powershell.config.json, and nothing from a file it cannot read", () => {
+  it('counts a setting that is there but cannot be read, or names no policy it knows, as Restricted (final pass M1, L1)', () => {
+    // The person's own PowerShell 7 file, unreadable or misspelt, on a Server where everything else lets scripts run.
+    expect(read(server, { ...shipped, [userConfig]: UNREADABLE })).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Restricted' })
+    expect(read(server, { ...shipped, [userConfig]: '{"Microsoft.PowerShell:ExecutionPolicy": "AllSinged"}' })).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Restricted' })
+    // Group Policy naming a policy PowerShell does not know; a registry value that could not be read.
+    expect(read({ ...server, [`HKLM\\${WINDOWS}\\EnableScripts`]: 1, [`HKLM\\${WINDOWS}\\ExecutionPolicy`]: 'Bogus' }, shipped)).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'Bypass' })
+    expect(read({ ...server, [`HKCU\\${SHELL}\\ExecutionPolicy`]: UNREADABLE }, shipped)).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'Bypass' })
+  })
+
+  it("reads PowerShell 7's policy from powershell.config.json; a file it cannot read or a policy it does not know fails closed", () => {
     expect(configPolicy('\uFEFF{"Microsoft.PowerShell:ExecutionPolicy": "AllSigned"}')).toBe('AllSigned')
     expect(configPolicy('{"microsoft.powershell:executionpolicy": "Restricted"}')).toBe('Restricted')
-    for (const bad of [undefined, '', 'not json', '[]', 'null', '{"ExecutionPolicy": "Bypass"}', '{"Microsoft.PowerShell:ExecutionPolicy": 3}']) expect(configPolicy(bad)).toBeUndefined()
+    // No file, or no policy in it: not set there.
+    expect(configPolicy(undefined)).toBeUndefined()
+    expect(configPolicy('{"ExecutionPolicy": "Bypass"}')).toBeUndefined()
+    for (const bad of [UNREADABLE, '', 'not json', '// a comment\n{}', '[]', 'null', '{"Microsoft.PowerShell:ExecutionPolicy": 3}', '{"Microsoft.PowerShell:ExecutionPolicy": "AllSinged"}']) {
+      expect(configPolicy(bad)).toBe(UNREADABLE)
+    }
   })
 
   it('tells the shell by its program, and finds PowerShell 7 its own folder', () => {

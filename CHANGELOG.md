@@ -64,9 +64,10 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   drive, or Everyone's) is made to stop inheriting it, and is put back as it was by **Forget this folder** or
   uninstall; commands are
   PowerShell's, with your own execution policy for that PowerShell (Group Policy's, yours, the computer's), so the agent
-  can run the project's `.ps1` files where your policy lets scripts run and not under AllSigned or Restricted
-  (RemoteSigned and Unrestricted let any script run there, unsigned and downloaded ones too, since Windows PowerShell
-  5.1 counts every file in the sandbox as downloaded; a PowerShell a command starts has the command's value); Undo and attaching go through Windows' handle-relative calls. A preview because the Windows sandbox
+  can run the project's unsigned `.ps1` files where your policy lets them run, and not under AllSigned or Restricted
+  (RemoteSigned and Unrestricted let any script run there, unsigned and downloaded ones too, since Windows
+  PowerShell 5.1 counts every file in the sandbox as downloaded; a PowerShell a command starts has the command's
+  value; what cannot be read counts as Restricted); Undo and attaching go through Windows' handle-relative calls. A preview because the Windows sandbox
   has not yet passed an independent test of whether commands can get out of it: do not rely on it to contain commands
   you would not run yourself.
 - **The server's model:** pairing can ask that this computer may switch the server's model (`--allow-switch on|off`, or a

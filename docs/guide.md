@@ -287,8 +287,9 @@ What is different on Windows:
   (`Set-ExecutionPolicy -Scope CurrentUser`) and the computer's, and otherwise PowerShell's default (on Windows 11,
   Restricted for Windows PowerShell 5.1, and RemoteSigned for PowerShell 7, set in the file it installs). A
   `PSExecutionPolicyPreference` in Fieldbook's environment is not taken as yours: setup runs with
-  `-ExecutionPolicy Bypass`, which sets it. A policy written as `Default`, or one PowerShell does not know, counts as
-  Restricted, and so does what I cannot read.
+  `-ExecutionPolicy Bypass`, which sets it. A policy written as `Default`, one PowerShell does not know, and a setting
+  that is there but that I cannot read (a registry value I may not read, a `powershell.config.json` that is a link,
+  too big, or not plain JSON) count as Restricted; a setting that is not there counts as not set.
   - RemoteSigned and Unrestricted let scripts run in the sandbox unsigned, downloaded ones too: Windows PowerShell 5.1
     counts every file there as downloaded, so RemoteSigned would refuse them all.
   - AllSigned and Restricted are kept, so under them the agent's commands refuse what yours would. Under AllSigned

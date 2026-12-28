@@ -94,13 +94,14 @@ export type ExecutionPolicy = 'Unrestricted' | 'RemoteSigned' | 'AllSigned' | 'R
 export type SandboxPolicy = 'Bypass' | 'AllSigned' | 'Restricted'
 export interface SandboxPolicies { windowsPowerShell: SandboxPolicy; pwsh: SandboxPolicy }
 export declare const POLICY_VARIABLE: 'PSExecutionPolicyPreference'
+export declare const UNREADABLE: 'unreadable'
 export declare const SANDBOX_POLICIES: readonly SandboxPolicy[]
 export declare function policyName(value: unknown): ExecutionPolicy | undefined
-export declare function groupPolicyScope(values: { enableScripts: unknown; executionPolicy: unknown }): ExecutionPolicy | undefined
+export declare function groupPolicyScope(values: { enableScripts: unknown; executionPolicy: unknown }): ExecutionPolicy | 'unreadable' | undefined
 export declare function effectivePolicy(scopes: { machinePolicy?: unknown; userPolicy?: unknown; currentUser?: unknown; localMachine?: unknown }, fallback: ExecutionPolicy): ExecutionPolicy
 export declare function sandboxPolicy(policy: ExecutionPolicy | string): SandboxPolicy
 export declare function windowsPowerShellDefault(productType: unknown): 'Restricted' | 'RemoteSigned'
-export declare function configPolicy(text: string | undefined): ExecutionPolicy | undefined
+export declare function configPolicy(text: string | undefined): ExecutionPolicy | 'unreadable' | undefined
 export declare function shellOf(program: string): 'pwsh' | 'windowsPowerShell'
 export declare function personPolicies(facts: {
   registry: (hive: 'HKLM' | 'HKCU', key: string, value: string) => string | number | undefined

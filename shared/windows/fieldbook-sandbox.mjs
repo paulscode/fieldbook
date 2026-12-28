@@ -699,6 +699,11 @@ export function choosePowerShell(command, { systemRoot, readable }) {
 const EXECUTION_POLICIES = ['Unrestricted', 'RemoteSigned', 'AllSigned', 'Restricted', 'Bypass', 'Default', 'Undefined']
 /** The variable PowerShell reads its Process-scope policy from (inherited by each PowerShell a command starts). */
 export const POLICY_VARIABLE = 'PSExecutionPolicyPreference'
+/**
+ * What a setting that is there but cannot be read, or names no policy PowerShell knows, is given as: not a policy's
+ * name, so effectivePolicy counts it as Restricted (failing closed). A setting that is not there is undefined.
+ */
+export const UNREADABLE = 'unreadable'
 /** The policies a command is given: what the person's comes to in the sandbox (sandboxPolicy). */
 export const SANDBOX_POLICIES = ['Bypass', 'AllSigned', 'Restricted']
 
@@ -716,7 +721,7 @@ export function policyName(value) {
 export function groupPolicyScope({ enableScripts, executionPolicy }) {
   const enable = enableScripts === undefined ? undefined : String(enableScripts).trim()
   if (enable === '0') return 'Restricted'
-  if (enable === '1') return policyName(executionPolicy)
+  if (enable === '1') return executionPolicy === undefined ? undefined : policyName(executionPolicy) ?? UNREADABLE
   return undefined
 }
 
@@ -755,21 +760,25 @@ export function windowsPowerShellDefault(productType) {
   return type === 'servernt' || type === 'lanmannt' ? 'RemoteSigned' : 'Restricted'
 }
 
-/** PowerShell 7's policy in one of its powershell.config.json files (its text), or undefined. */
+/**
+ * PowerShell 7's policy in one of its powershell.config.json files, from what `file` read: undefined where there is no
+ * file or it names no policy; UNREADABLE where the file could not be read or parsed (UNREADABLE given), or names a
+ * policy PowerShell does not know.
+ */
 export function configPolicy(text) {
-  if (typeof text !== 'string') return undefined
+  if (text === undefined) return undefined
+  if (typeof text !== 'string') return UNREADABLE
   let config
   try {
     config = JSON.parse(text.replace(/^\uFEFF/, ''))
   } catch {
-    return undefined
+    return UNREADABLE
   }
-  if (config === null || typeof config !== 'object' || Array.isArray(config)) return undefined
+  if (config === null || typeof config !== 'object' || Array.isArray(config)) return UNREADABLE
   const key = 'microsoft.powershell:executionpolicy'
-  const exact = config['Microsoft.PowerShell:ExecutionPolicy']
-  if (exact !== undefined) return policyName(exact)
-  const found = Object.keys(config).find((name) => name.toLowerCase() === key)
-  return found === undefined ? undefined : policyName(config[found])
+  const found = Object.hasOwn(config, 'Microsoft.PowerShell:ExecutionPolicy') ? 'Microsoft.PowerShell:ExecutionPolicy' : Object.keys(config).find((name) => name.toLowerCase() === key)
+  if (found === undefined) return undefined
+  return policyName(config[found]) ?? UNREADABLE
 }
 
 /** Which PowerShell a command runs in, by its program: 'pwsh' for PowerShell 7, otherwise 'windowsPowerShell'. */
@@ -1628,13 +1637,17 @@ const RRF_NOEXPAND = 0x10000000
 const REG_SZ = 1
 const REG_EXPAND_SZ = 2
 const REG_DWORD = 4
+const ERROR_FILE_NOT_FOUND = 2
+const ERROR_PATH_NOT_FOUND = 3
 const FOLDERID_DOCUMENTS = Buffer.from('d09ad3fd8f23af46adb46c85480369c7', 'hex')
 /** The most of a powershell.config.json read: a bigger one counts as saying nothing. */
 const POLICY_FILE_LIMIT = 1024 * 1024
 
 /**
  * The person's execution policies for the command (personPolicies), read here as the person: their registry hive and
- * their Documents folder are theirs, not the sandbox account's. What cannot be read counts as not set there.
+ * their Documents folder are theirs, not the sandbox account's. A setting that is not there counts as not set; one that
+ * is there and cannot be read is UNREADABLE (Restricted). A Documents folder Windows does not give counts as having no
+ * PowerShell 7 file.
  */
 function readPersonPolicies(native, { command }) {
   const registry = (hive, key, value) => {
@@ -1643,24 +1656,31 @@ function readPersonPolicies(native, { command }) {
       const data = Buffer.alloc(2048)
       const size = Buffer.alloc(4)
       size.writeUInt32LE(data.length)
-      if (native.RegGetValueW(REGISTRY_ROOTS[hive], key, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_RT_REG_DWORD | RRF_NOEXPAND, type, data, size) !== 0) return undefined
+      const status = native.RegGetValueW(REGISTRY_ROOTS[hive], key, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_RT_REG_DWORD | RRF_NOEXPAND, type, data, size)
+      if (status === ERROR_FILE_NOT_FOUND || status === ERROR_PATH_NOT_FOUND) return undefined
+      if (status !== 0) return UNREADABLE
       const kind = type.readUInt32LE(0)
       const length = Math.min(size.readUInt32LE(0), data.length)
       if (kind === REG_DWORD && length === 4) return data.readUInt32LE(0)
       if (kind === REG_SZ || kind === REG_EXPAND_SZ) return data.subarray(0, length - (length % 2)).toString('utf16le').replace(/\0+$/, '')
-      return undefined
+      return UNREADABLE
     } catch {
-      return undefined
+      return UNREADABLE
     }
   }
   const file = (path) => {
+    if (!isPlainWindowsPath(path)) return undefined
+    let found
     try {
-      if (!isPlainWindowsPath(path)) return undefined
-      const found = lstatSync(path)
-      if (!found.isFile() || found.size > POLICY_FILE_LIMIT) return undefined
+      found = lstatSync(path)
+    } catch (error) {
+      return error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? undefined : UNREADABLE
+    }
+    if (!found.isFile() || found.size > POLICY_FILE_LIMIT) return UNREADABLE
+    try {
       return readFileSync(path, 'utf8')
     } catch {
-      return undefined
+      return UNREADABLE
     }
   }
   let documents
