@@ -175,7 +175,7 @@ What is different on Windows:
   `fieldbook-sandboxes`, never as you: they can write only in the session's folder, cannot read your profile
   (Fieldbook's token included), and reach the network only through Fieldbook's proxy. Making those accounts and
   Windows' network filters for them needs an administrator, once: Windows asks for that permission (UAC) at the end
-  of step 1, before DeepSeek Harness is installed (which takes about ten minutes on Windows), so stay for it. If you
+  of step 1, before DeepSeek Harness is installed (which takes about five minutes on Windows), so stay for it. If you
   are not an administrator, someone who is types their password there. Setup asks again only when
   something of the sandbox is missing or not as it made it: an account or their group removed or made anew, or the
   passwords Windows keeps for you gone. The accounts are hidden from the sign-in screen; you see them in Settings →

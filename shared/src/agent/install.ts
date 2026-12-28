@@ -96,11 +96,12 @@ export interface InstallRecord {
 export const DSH_DOWNLOAD = 'about 300 MB to download, under 1 GB on disk, about two minutes'
 
 /**
- * The same, for this system: on Windows npm writes its files far more slowly (8 to 9 minutes on a test machine,
- * 12 to 14 on GitHub's runners), so it says about ten minutes there.
+ * The same, for this system: on Windows npm writes its files far more slowly (5 to 7.5 minutes on GitHub's runners
+ * for its 39,000 files, CI 52410311640 and 52410322498; 12 to 14 when it was 95,000), so it says about five minutes
+ * there.
  */
 export function dshDownload(platform: NodeJS.Platform = process.platform): string {
-  return platform === 'win32' ? 'about 300 MB to download, under 1 GB on disk, about ten minutes' : DSH_DOWNLOAD
+  return platform === 'win32' ? 'about 300 MB to download, under 1 GB on disk, about five minutes' : DSH_DOWNLOAD
 }
 
 /**
