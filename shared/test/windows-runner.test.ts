@@ -538,14 +538,14 @@ describe("PowerShell's execution policy, the person's", () => {
   const DOCUMENTS = 'C:\\Users\\you\\OneDrive\\Documents'
   const PSHOME = 'C:\\Program Files\\PowerShell\\7'
   /** What the person's registry and files hold: `${hive}\\${key}\\${value}` and paths. */
-  const read = (values: Record<string, string | number>, files: Record<string, string> = {}, extra: { processScope?: string; documents?: string; pshome?: string } = {}) =>
+  const read = (values: Record<string, string | number>, files: Record<string, string> = {}, extra: { documents?: string; pshome?: string } = {}) =>
     personPolicies({
       registry: (hive: string, key: string, value: string) => values[`${hive}\\${key}\\${value}`],
       file: (path: string) => files[path],
       documents: 'documents' in extra ? extra.documents : DOCUMENTS,
       pshome: 'pshome' in extra ? extra.pshome : PSHOME,
-      processScope: extra.processScope,
     })
+  const shipped = { [`${PSHOME}\\powershell.config.json`]: '{"Microsoft.PowerShell:ExecutionPolicy": "RemoteSigned"}' }
   const client = { [`HKLM\\${OPTIONS_KEY}\\ProductType`]: 'WinNT' }
   const server = { [`HKLM\\${OPTIONS_KEY}\\ProductType`]: 'ServerNT' }
   const userConfig = `${DOCUMENTS}\\PowerShell\\powershell.config.json`
@@ -567,12 +567,18 @@ describe("PowerShell's execution policy, the person's", () => {
   })
 
   it("takes the first scope that names a policy, in PowerShell's order; none, the shell's default", () => {
-    expect(effectivePolicy({ machinePolicy: 'AllSigned', userPolicy: 'Bypass', process: 'Bypass', currentUser: 'Bypass', localMachine: 'Bypass' }, 'Restricted')).toBe('AllSigned')
-    expect(effectivePolicy({ userPolicy: 'Restricted', process: 'Bypass' }, 'RemoteSigned')).toBe('Restricted')
-    expect(effectivePolicy({ process: 'Undefined', currentUser: 'RemoteSigned', localMachine: 'Restricted' }, 'Restricted')).toBe('RemoteSigned')
-    expect(effectivePolicy({ currentUser: 'nonsense', localMachine: 'AllSigned' }, 'Restricted')).toBe('AllSigned')
-    expect(effectivePolicy({ localMachine: 'Default' }, 'RemoteSigned')).toBe('RemoteSigned')
+    expect(effectivePolicy({ machinePolicy: 'AllSigned', userPolicy: 'Bypass', currentUser: 'Bypass', localMachine: 'Bypass' }, 'Restricted')).toBe('AllSigned')
+    expect(effectivePolicy({ userPolicy: 'Restricted', currentUser: 'Bypass' }, 'RemoteSigned')).toBe('Restricted')
+    expect(effectivePolicy({ currentUser: 'Undefined', localMachine: 'RemoteSigned' }, 'Restricted')).toBe('RemoteSigned')
+    expect(effectivePolicy({ currentUser: ' ', localMachine: 'AllSigned' }, 'Restricted')).toBe('AllSigned')
     expect(effectivePolicy({}, 'Restricted')).toBe('Restricted')
+    expect(effectivePolicy({}, 'RemoteSigned')).toBe('RemoteSigned')
+  })
+
+  it('counts Default and a value PowerShell does not know as Restricted, there: it fails closed', () => {
+    expect(effectivePolicy({ currentUser: 'Default', localMachine: 'Bypass' }, 'RemoteSigned')).toBe('Restricted')
+    expect(effectivePolicy({ currentUser: 'nonsense', localMachine: 'Bypass' }, 'RemoteSigned')).toBe('Restricted')
+    expect(effectivePolicy({ localMachine: 7 }, 'RemoteSigned')).toBe('Restricted')
   })
 
   it('lets a command run what the person could, no more', () => {
@@ -582,11 +588,16 @@ describe("PowerShell's execution policy, the person's", () => {
     expect([...new Set(['Unrestricted', 'RemoteSigned', 'AllSigned', 'Restricted', 'Bypass'].map(sandboxPolicy))].sort()).toEqual([...SANDBOX_POLICIES].sort())
   })
 
-  it("gives Windows PowerShell 5.1's default by the edition: Restricted on Windows, RemoteSigned on Server", () => {
+  it("gives PowerShell's default by the edition: Restricted on Windows, RemoteSigned on Server; not known, Restricted", () => {
     expect(windowsPowerShellDefault('WinNT')).toBe('Restricted')
     expect(windowsPowerShellDefault('ServerNT')).toBe('RemoteSigned')
     expect(windowsPowerShellDefault('LanmanNT')).toBe('RemoteSigned')
-    expect(windowsPowerShellDefault(undefined)).toBe('RemoteSigned')
+    expect(windowsPowerShellDefault(undefined)).toBe('Restricted')
+    expect(windowsPowerShellDefault('')).toBe('Restricted')
+  })
+
+  it('fails closed where nothing can be read: Restricted for both', () => {
+    expect(personPolicies({ registry: () => undefined, file: () => undefined, documents: undefined, pshome: PSHOME })).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'Restricted' })
   })
 
   it("reads PowerShell 7's policy from powershell.config.json, and nothing from a file it cannot read", () => {
@@ -600,19 +611,34 @@ describe("PowerShell's execution policy, the person's", () => {
     expect(shellOf('pwsh')).toBe('pwsh')
     expect(shellOf(windowsPowerShell('C:\\Windows'))).toBe('windowsPowerShell')
     expect(shellOf('C:\\x\\cmd.exe')).toBe('windowsPowerShell')
-    expect(pshomeOf(PWSH)).toBe(PSHOME)
-    expect(pshomeOf(['pwsh', '-Command', 'x'])).toBeUndefined()
-    expect(pshomeOf([windowsPowerShell('C:\\Windows')])).toBeUndefined()
+    const looked: string[] = []
+    const files = (present: string[]) => (path: string) => {
+      looked.push(path)
+      return present.includes(path)
+    }
+    expect(pshomeOf(PWSH, files([PWSH[0] ?? '', `${PSHOME}\\pwsh.dll`]))).toBe(PSHOME)
+    expect(looked).toEqual([PWSH[0], `${PSHOME}\\pwsh.dll`])
+    // A shim or a Store alias: no pwsh.dll beside it, or not a plain file.
+    expect(pshomeOf(PWSH, files([PWSH[0] ?? '']))).toBeUndefined()
+    expect(pshomeOf(PWSH, files([`${PSHOME}\\pwsh.dll`]))).toBeUndefined()
+    looked.length = 0
+    expect(pshomeOf(['pwsh', '-Command', 'x'], files(['pwsh']))).toBeUndefined()
+    expect(pshomeOf([windowsPowerShell('C:\\Windows')], files([windowsPowerShell('C:\\Windows')]))).toBeUndefined()
+    expect(looked).toEqual([])
   })
 
-  it("follows Windows 11's defaults: Windows PowerShell's Restricted, PowerShell 7's RemoteSigned", () => {
-    expect(read(client)).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'Bypass' })
+  it("follows Windows 11's defaults: Windows PowerShell's Restricted, PowerShell 7's RemoteSigned (in the file it ships)", () => {
+    expect(read(client, shipped)).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'Bypass' })
+    expect(read(server, shipped)).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Bypass' })
+    // PowerShell 7 with no policy in its file has the edition's default; its folder not known, what it ships with.
+    expect(read(client)).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'Restricted' })
     expect(read(server)).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Bypass' })
+    expect(read(client, {}, { pshome: undefined })).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'Bypass' })
   })
 
   it("carries the person's own CurrentUser policy, which the sandbox account does not have", () => {
-    expect(read({ ...client, [`HKCU\\${SHELL}\\ExecutionPolicy`]: 'RemoteSigned' })).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Bypass' })
-    expect(read(client, { [userConfig]: '{"Microsoft.PowerShell:ExecutionPolicy": "AllSigned"}' })).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'AllSigned' })
+    expect(read({ ...client, [`HKCU\\${SHELL}\\ExecutionPolicy`]: 'RemoteSigned' }, shipped)).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Bypass' })
+    expect(read(client, { ...shipped, [userConfig]: '{"Microsoft.PowerShell:ExecutionPolicy": "AllSigned"}' })).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'AllSigned' })
     // CurrentUser comes before LocalMachine.
     expect(read({ ...server, [`HKCU\\${SHELL}\\ExecutionPolicy`]: 'AllSigned', [`HKLM\\${SHELL}\\ExecutionPolicy`]: 'Bypass' })).toEqual({ windowsPowerShell: 'AllSigned', pwsh: 'Bypass' })
     expect(read(server, { [machineConfig]: '{"Microsoft.PowerShell:ExecutionPolicy": "Restricted"}' })).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Restricted' })
@@ -620,16 +646,16 @@ describe("PowerShell's execution policy, the person's", () => {
     expect(read(server, { [userConfig]: '{"Microsoft.PowerShell:ExecutionPolicy": "Restricted"}', [machineConfig]: '{"Microsoft.PowerShell:ExecutionPolicy": "Restricted"}' }, { documents: undefined, pshome: undefined })).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Bypass' })
   })
 
-  it("carries the person's own PSExecutionPolicyPreference, beneath Group Policy", () => {
+  it("does not take PSExecutionPolicyPreference as the person's: Fieldbook's setup sets it, for the supervisor too", () => {
     expect(POLICY_VARIABLE).toBe('PSExecutionPolicyPreference')
-    expect(read(client, {}, { processScope: 'Bypass' })).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Bypass' })
-    expect(read({ ...server, [`HKCU\\${SHELL}\\ExecutionPolicy`]: 'Bypass' }, {}, { processScope: 'AllSigned' })).toEqual({ windowsPowerShell: 'AllSigned', pwsh: 'AllSigned' })
-    expect(read({ ...server, [`HKLM\\${WINDOWS}\\EnableScripts`]: 0 }, {}, { processScope: 'Bypass' })).toEqual({ windowsPowerShell: 'Restricted', pwsh: 'Bypass' })
+    // personPolicies is given no environment; the runner's is not read (readPersonPolicies passes only the command).
+    expect(Object.keys(read(client, shipped))).toEqual(['windowsPowerShell', 'pwsh'])
+    expect(readFileSync(RUNNER, 'utf8')).not.toMatch(/lookup\(environment, POLICY_VARIABLE\)/)
   })
 
   it("follows Group Policy, each shell's own, and Windows PowerShell's where PowerShell 7 is told to", () => {
-    expect(read({ ...client, [`HKLM\\${WINDOWS}\\EnableScripts`]: 1, [`HKLM\\${WINDOWS}\\ExecutionPolicy`]: 'AllSigned', [`HKCU\\${SHELL}\\ExecutionPolicy`]: 'Bypass' })).toEqual({ windowsPowerShell: 'AllSigned', pwsh: 'Bypass' })
-    expect(read({ ...client, [`HKCU\\${WINDOWS}\\EnableScripts`]: 1, [`HKCU\\${WINDOWS}\\ExecutionPolicy`]: 'RemoteSigned' })).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Bypass' })
+    expect(read({ ...client, [`HKLM\\${WINDOWS}\\EnableScripts`]: 1, [`HKLM\\${WINDOWS}\\ExecutionPolicy`]: 'AllSigned', [`HKCU\\${SHELL}\\ExecutionPolicy`]: 'Bypass' }, shipped)).toEqual({ windowsPowerShell: 'AllSigned', pwsh: 'Bypass' })
+    expect(read({ ...client, [`HKCU\\${WINDOWS}\\EnableScripts`]: 1, [`HKCU\\${WINDOWS}\\ExecutionPolicy`]: 'RemoteSigned' }, shipped)).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Bypass' })
     expect(read({ ...server, [`HKLM\\${CORE}\\EnableScripts`]: 0 })).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Restricted' })
     expect(read({ ...server, [`HKLM\\${CORE}\\UseWindowsPowerShellPolicySetting`]: 1, [`HKLM\\${CORE}\\EnableScripts`]: 1, [`HKLM\\${CORE}\\ExecutionPolicy`]: 'Bypass', [`HKLM\\${WINDOWS}\\EnableScripts`]: 1, [`HKLM\\${WINDOWS}\\ExecutionPolicy`]: 'AllSigned' })).toEqual({ windowsPowerShell: 'AllSigned', pwsh: 'AllSigned' })
     expect(read({ ...server, [`HKCU\\${CORE}\\EnableScripts`]: '1', [`HKCU\\${CORE}\\ExecutionPolicy`]: 'Restricted' })).toEqual({ windowsPowerShell: 'Bypass', pwsh: 'Restricted' })

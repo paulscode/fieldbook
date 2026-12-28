@@ -887,17 +887,20 @@ Set-Content -LiteralPath 'inplace-result.txt' -Value ($made + ' ' + $link + ' ' 
   # F-PS1-POLICY: a sandbox command runs a project's .ps1 file as the person could, no more. Fieldbook gives the command
   # the person's own execution policy (PSExecutionPolicyPreference) for the PowerShell it runs in, RemoteSigned and
   # Unrestricted as Bypass (Windows PowerShell 5.1 there puts every file in the Internet zone: measured, CI 50430044706
-  # and the Server 2019 VM). Three set-ups, each undone after (Windows PowerShell's in the registry, PowerShell 7's in
-  # its own folder's powershell.config.json): Server's default (RemoteSigned); Windows 11's (Windows PowerShell's
-  # machine policy Restricted) with the person's own Set-ExecutionPolicy -Scope CurrentUser RemoteSigned; and the
-  # person's AllSigned. Before the fix a project's script was refused in the first two (5.1: "is not digitally signed";
-  # Restricted: "running scripts is disabled"), whatever the person's own shell did with it.
+  # and the Server 2019 VM). Set-ups, each with what the command's own shell must do (CI's is PowerShell 7, the VM's
+  # Windows PowerShell 5.1, its pwsh being in fbtest's profile): Server's default; Windows 11's (5.1 Restricted,
+  # PowerShell 7 RemoteSigned), where the two differ; Windows 11's with the person's own Set-ExecutionPolicy -Scope
+  # CurrentUser RemoteSigned (5.1, in their hive); AllSigned; and the person's own PowerShell 7 AllSigned (in their
+  # Documents\PowerShell\powershell.config.json). The supervisor here was started by setup.ps1 under -ExecutionPolicy
+  # Bypass, so a runner that took PSExecutionPolicyPreference as the person's would run the refused ones (systematic
+  # review H1). The "5.1 -File" line is a Windows PowerShell the command starts: it inherits the command's value.
+  # Everything changed is saved first (registry values with their kind) and each is put back on its own.
   $psProject = Join-Path $Dir 'ps1-policy-project'
   New-Item -ItemType Directory -Force -Path $psProject | Out-Null
   $psResult = Join-Path $psProject 'policy-result.txt'
   Set-Content -LiteralPath (Join-Path $psProject 'probe.ps1') -Value "'RAN'"
   Set-Content -LiteralPath (Join-Path $psProject 'policy.ps1') -Value @'
-$r = @('shell: ' + $PSVersionTable.PSEdition + ' ' + $PSVersionTable.PSVersion.Major, 'variable: ' + $env:PSExecutionPolicyPreference, 'policy: ' + (Get-ExecutionPolicy))
+$r = @('shell: ' + $PSVersionTable.PSEdition, 'variable: ' + $env:PSExecutionPolicyPreference, 'policy: ' + (Get-ExecutionPolicy))
 $p = Join-Path (Get-Location) 'probe.ps1'
 try { $null = . $p; $r += 'dot-source: RAN' } catch { $r += 'dot-source: REFUSED: ' + ($_.Exception.Message -replace '\s+', ' ') }
 $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -906,38 +909,75 @@ $r += '5.1 -File: ' + (($out -join ' ') -replace '\s+', ' ')
 Set-Content -LiteralPath 'policy-result.txt' -Value $r
 '@
   $psShellKey = 'SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell'
-  $psConfig = Join-Path $PSHOME 'powershell.config.json'
-  function PsRegistryPolicy([Microsoft.Win32.RegistryKey]$Hive, [string]$Value) {
-    $key = $Hive.CreateSubKey($psShellKey)
-    try { $old = $key.GetValue('ExecutionPolicy'); if ([string]::IsNullOrEmpty($Value)) { $key.DeleteValue('ExecutionPolicy', $false) } else { $key.SetValue('ExecutionPolicy', $Value) }; return $old } finally { $key.Dispose() }
-  }
-  foreach ($psSetup in @(
-      @{ name = 'server'; lm = 'RemoteSigned'; cu = ''; pwsh = 'RemoteSigned'; runs = $true },
-      @{ name = 'windows11-currentuser'; lm = 'Restricted'; cu = 'RemoteSigned'; pwsh = 'RemoteSigned'; runs = $true },
-      @{ name = 'allsigned'; lm = 'AllSigned'; cu = ''; pwsh = 'AllSigned'; runs = $false })) {
-    $psOldLm = PsRegistryPolicy ([Microsoft.Win32.Registry]::LocalMachine) $psSetup.lm
-    $psOldCu = PsRegistryPolicy ([Microsoft.Win32.Registry]::CurrentUser) $psSetup.cu
-    $psOldConfig = if (Test-Path -LiteralPath $psConfig) { [IO.File]::ReadAllBytes($psConfig) } else { $null }
+  $psMachineConfig = Join-Path $PSHOME 'powershell.config.json'
+  $psUserFolder = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell'
+  $psUserConfig = Join-Path $psUserFolder 'powershell.config.json'
+  function PsSaveValue([Microsoft.Win32.RegistryKey]$Hive) {
+    $key = $Hive.OpenSubKey($psShellKey)
+    if ($null -eq $key) { return @{ present = $false } }
     try {
-      $config = if ($null -ne $psOldConfig) { [Text.Encoding]::UTF8.GetString($psOldConfig) | ConvertFrom-Json -AsHashtable } else { @{} }
-      $config['Microsoft.PowerShell:ExecutionPolicy'] = $psSetup.pwsh
-      [IO.File]::WriteAllText($psConfig, ($config | ConvertTo-Json))
+      $value = $key.GetValue('ExecutionPolicy', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      if ($null -eq $value) { return @{ present = $false } }
+      return @{ present = $true; value = $value; kind = $key.GetValueKind('ExecutionPolicy') }
+    } finally { $key.Dispose() }
+  }
+  function PsSetValue([Microsoft.Win32.RegistryKey]$Hive, $Saved) {
+    $key = $Hive.CreateSubKey($psShellKey)
+    try { if ($Saved.present) { $key.SetValue('ExecutionPolicy', $Saved.value, $Saved.kind) } else { $key.DeleteValue('ExecutionPolicy', $false) } } finally { $key.Dispose() }
+  }
+  function PsPolicyValue([string]$Policy) { if ([string]::IsNullOrEmpty($Policy)) { @{ present = $false } } else { @{ present = $true; value = $Policy; kind = [Microsoft.Win32.RegistryValueKind]::String } } }
+  function PsReadFile([string]$Path) { if (Test-Path -LiteralPath $Path -PathType Leaf) { [IO.File]::ReadAllBytes($Path) } else { $null } }
+  function PsWriteConfig([string]$Path, $Saved, [string]$Policy) {
+    if ([string]::IsNullOrEmpty($Policy)) { if ($null -ne $Saved) { [IO.File]::WriteAllBytes($Path, $Saved) } else { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }; return }
+    $config = if ($null -ne $Saved) { [Text.Encoding]::UTF8.GetString($Saved) | ConvertFrom-Json -AsHashtable } else { @{} }
+    $config['Microsoft.PowerShell:ExecutionPolicy'] = $Policy
+    [IO.File]::WriteAllText($Path, ($config | ConvertTo-Json))
+  }
+  $psSavedLm = PsSaveValue ([Microsoft.Win32.Registry]::LocalMachine)
+  $psSavedCu = PsSaveValue ([Microsoft.Win32.Registry]::CurrentUser)
+  $psSavedMachineConfig = PsReadFile $psMachineConfig
+  $psSavedUserConfig = PsReadFile $psUserConfig
+  $psUserFolderMade = -not (Test-Path -LiteralPath $psUserFolder)
+  $psDisabled = '*running scripts is disabled*'
+  $psUnsigned = '*not digitally signed*'
+  foreach ($psSetup in @(
+      @{ name = 'server'; lm = 'RemoteSigned'; cu = ''; pwshLm = 'RemoteSigned'; pwshCu = ''; Core = 'RAN'; Desktop = 'RAN' },
+      @{ name = 'windows11'; lm = 'Restricted'; cu = ''; pwshLm = 'RemoteSigned'; pwshCu = ''; Core = 'RAN'; Desktop = $psDisabled },
+      @{ name = 'windows11-currentuser'; lm = 'Restricted'; cu = 'RemoteSigned'; pwshLm = 'RemoteSigned'; pwshCu = ''; Core = 'RAN'; Desktop = 'RAN' },
+      @{ name = 'allsigned'; lm = 'AllSigned'; cu = ''; pwshLm = 'AllSigned'; pwshCu = ''; Core = $psUnsigned; Desktop = $psUnsigned },
+      @{ name = 'pwsh-currentuser-allsigned'; lm = 'RemoteSigned'; cu = ''; pwshLm = 'RemoteSigned'; pwshCu = 'AllSigned'; Core = $psUnsigned; Desktop = 'RAN' })) {
+    try {
+      PsSetValue ([Microsoft.Win32.Registry]::LocalMachine) (PsPolicyValue $psSetup.lm)
+      PsSetValue ([Microsoft.Win32.Registry]::CurrentUser) (PsPolicyValue $psSetup.cu)
+      PsWriteConfig $psMachineConfig $psSavedMachineConfig $psSetup.pwshLm
+      if ($psSetup.pwshCu -ne '') { New-Item -ItemType Directory -Force -Path $psUserFolder | Out-Null }
+      PsWriteConfig $psUserConfig $psSavedUserConfig $psSetup.pwshCu
       Remove-Item -LiteralPath $psResult -Force -ErrorAction SilentlyContinue
       SandboxSession "ps1-policy-$($psSetup.name)" $psProject "Invoke-Expression (Get-Content -Raw -LiteralPath 'policy.ps1')"
       $psLines = @(Get-Content -LiteralPath $psResult -ErrorAction SilentlyContinue)
       foreach ($line in $psLines) { Note "F-PS1-POLICY ($($psSetup.name), measured): $line" }
-      $psDot = "$(@($psLines | Where-Object { $_ -like 'dot-source: *' }) -join ' | ')"
-      $psFile = "$(@($psLines | Where-Object { $_ -like '5.1 -File: *' }) -join ' | ')"
-      if ($psLines.Count -eq 0) { Fail "F-PS1-POLICY ($($psSetup.name)): the sandbox command wrote no result" }
-      elseif ($psSetup.runs -and ($psDot -ne 'dot-source: RAN' -or $psFile -ne '5.1 -File: RAN')) { Fail "F-PS1-POLICY ($($psSetup.name)): a project's script the person could run was refused in the sandbox ($($psDot) / $($psFile))" }
-      elseif (-not $psSetup.runs -and ($psDot -notlike 'dot-source: REFUSED:*not digitally signed*' -or $psFile -notlike '*not digitally signed*')) { Fail "F-PS1-POLICY ($($psSetup.name)): an unsigned script ran in the sandbox under the person's AllSigned ($($psDot) / $($psFile))" }
-      else { Note "F-PS1-POLICY ($($psSetup.name)): passed" }
+      $psShell = "$(@($psLines | Where-Object { $_ -like 'shell: *' }) -join '')" -replace '^shell: ', ''
+      $psDot = "$(@($psLines | Where-Object { $_ -like 'dot-source: *' }) -join ' | ')" -replace '^dot-source: ', ''
+      $psFile = "$(@($psLines | Where-Object { $_ -like '5.1 -File: *' }) -join ' | ')" -replace '^5\.1 -File: ', ''
+      if ($psShell -ne 'Core' -and $psShell -ne 'Desktop') { Fail "F-PS1-POLICY ($($psSetup.name)): the sandbox command wrote no result it can be judged by ($($psLines -join ' / '))" }
+      else {
+        $psWant = $psSetup[$psShell]
+        $psOk = if ($psWant -eq 'RAN') { $psDot -eq 'RAN' -and $psFile -eq 'RAN' } else { $psDot -like "REFUSED: $psWant" -and $psFile -like $psWant }
+        if ($psOk) { Note "F-PS1-POLICY ($($psSetup.name)): passed ($psShell)" }
+        elseif ($psWant -eq 'RAN') { Fail "F-PS1-POLICY ($($psSetup.name)): a project's script the person could run was refused in the sandbox ($psShell; $psDot / $psFile)" }
+        else { Fail "F-PS1-POLICY ($($psSetup.name)): a project's script the person could not run ran in the sandbox, or was refused for another reason ($psShell, wanted $psWant; $psDot / $psFile)" }
+      }
+    } catch {
+      Fail "F-PS1-POLICY ($($psSetup.name)): the set-up failed ($($_.Exception.Message))"
     } finally {
-      $null = PsRegistryPolicy ([Microsoft.Win32.Registry]::LocalMachine) $psOldLm
-      $null = PsRegistryPolicy ([Microsoft.Win32.Registry]::CurrentUser) $psOldCu
-      try { if ($null -ne $psOldConfig) { [IO.File]::WriteAllBytes($psConfig, $psOldConfig) } else { Remove-Item -LiteralPath $psConfig -Force -ErrorAction SilentlyContinue } } catch { Fail "F-PS1-POLICY: could not put PowerShell 7's machine policy back ($($_.Exception.Message))" }
+      try { PsSetValue ([Microsoft.Win32.Registry]::LocalMachine) $psSavedLm } catch { Fail "F-PS1-POLICY: could not put Windows PowerShell's machine policy back ($($_.Exception.Message))" }
+      try { PsSetValue ([Microsoft.Win32.Registry]::CurrentUser) $psSavedCu } catch { Fail "F-PS1-POLICY: could not put Windows PowerShell's CurrentUser policy back ($($_.Exception.Message))" }
+      try { PsWriteConfig $psMachineConfig $psSavedMachineConfig '' } catch { Fail "F-PS1-POLICY: could not put PowerShell 7's machine policy back ($($_.Exception.Message))" }
+      try { PsWriteConfig $psUserConfig $psSavedUserConfig '' } catch { Fail "F-PS1-POLICY: could not put PowerShell 7's CurrentUser policy back ($($_.Exception.Message))" }
     }
   }
+  # The Documents\PowerShell folder made here, if it was not there: removed only while empty.
+  if ($psUserFolderMade) { try { [IO.Directory]::Delete($psUserFolder, $false) } catch { } }
 
   # F-R7-KEPT-1 and F-R7-ASIDE-1: a link of the person's at a protected name before Fieldbook first prepares the folder is
   # kept, with the deny on the link itself, so a command can neither remove nor rename it; a link of the person's that

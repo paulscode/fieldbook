@@ -97,7 +97,7 @@ export declare const POLICY_VARIABLE: 'PSExecutionPolicyPreference'
 export declare const SANDBOX_POLICIES: readonly SandboxPolicy[]
 export declare function policyName(value: unknown): ExecutionPolicy | undefined
 export declare function groupPolicyScope(values: { enableScripts: unknown; executionPolicy: unknown }): ExecutionPolicy | undefined
-export declare function effectivePolicy(scopes: { machinePolicy?: unknown; userPolicy?: unknown; process?: unknown; currentUser?: unknown; localMachine?: unknown }, fallback: ExecutionPolicy): ExecutionPolicy
+export declare function effectivePolicy(scopes: { machinePolicy?: unknown; userPolicy?: unknown; currentUser?: unknown; localMachine?: unknown }, fallback: ExecutionPolicy): ExecutionPolicy
 export declare function sandboxPolicy(policy: ExecutionPolicy | string): SandboxPolicy
 export declare function windowsPowerShellDefault(productType: unknown): 'Restricted' | 'RemoteSigned'
 export declare function configPolicy(text: string | undefined): ExecutionPolicy | undefined
@@ -107,9 +107,8 @@ export declare function personPolicies(facts: {
   file: (path: string) => string | undefined
   documents: string | undefined
   pshome: string | undefined
-  processScope: string | undefined
 }): SandboxPolicies
-export declare function pshomeOf(command: readonly string[]): string | undefined
+export declare function pshomeOf(command: readonly string[], isFile: (path: string) => boolean): string | undefined
 export declare function profileVariables(facts: { home: string; temp: string; user: string; domain: string }): Record<string, string>
 export declare function cacheVariables(temp: string): Record<string, string>
 export declare function runner(argv: readonly string[], facts?: { environment?: Record<string, string | undefined>; cwd?: string; script?: string }): number
