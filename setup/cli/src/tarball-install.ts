@@ -908,15 +908,16 @@ async function untgz(bytes: Buffer, label: string): Promise<Buffer> {
 }
 
 /**
- * On Windows, files under 512 KB are written through a file mapping, as node-tar writes them for npm there: much
- * quicker than a write on NTFS.
+ * Created new, never truncating or opening what is there. Not with libuv's UV_FS_O_FILEMAP on Windows, which node-tar
+ * uses there for files under 512 KB: libuv then maps each file and flushes the view to disk at each write
+ * (FlushViewOfFile), which made the unpacking of the pin's 39,000 files take 210 to 360 s on CI's Windows runners, where
+ * plain writes take well under a minute.
  */
-const FILEMAP = process.platform === 'win32' ? ((fsConstants as Record<string, number>)['UV_FS_O_FILEMAP'] ?? 0) : 0
 const CREATE_NEW = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY
 
 /** Write a file that must not be there yet: never opening, or following, anything already at its name. */
 async function writeNew(path: string, data: Buffer, mode: number): Promise<void> {
-  const file = await open(path, CREATE_NEW | (data.length < 512 * 1024 ? FILEMAP : 0), mode)
+  const file = await open(path, CREATE_NEW, mode)
   try {
     if (data.length > 0) await file.write(data, 0, data.length, 0)
   } finally {

@@ -624,7 +624,8 @@ describe('installDsh with Fieldbook’s installer', () => {
   beforeEach(() => {
     pinDir = join(root, 'pin')
     writePin(pinDir)
-    paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fb') })
+    // (On Windows a FIELDBOOK_HOME must be in the profile, as the temporary folder is.)
+    paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fb'), ...(process.platform === 'win32' ? { USERPROFILE: process.env['USERPROFILE'] } : {}) })
     // A Node with the real npm beside it, as nodejs.org lays it out.
     if (process.platform === 'win32') {
       mkdirSync(join(root, 'node', 'node_modules'), { recursive: true })

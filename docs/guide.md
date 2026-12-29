@@ -80,6 +80,23 @@ so this computer needs the internet to install. After that, Fieldbook itself tal
 you install or repair it. What else leaves your network is your choice: web search, and the sites you allow the
 agent's commands to reach.
 
+DeepSeek Harness is installed from Fieldbook's lockfile, which names every package it needs with its exact version and
+a hash of it. Fieldbook installs it itself: it downloads each package from registry.npmjs.org, checks it against the
+lockfile's hash before using any of it, and unpacks it where `npm ci` would, as npm would, with the rules of the npm
+that comes with Fieldbook's Node (which packages this system needs, and the links in `node_modules/.bin`). No
+package's install script runs. This is much quicker than `npm ci` on Windows. The downloads are kept in Fieldbook's
+cache folder, checked again each time they are used, so installing again (a repair) does not download them again;
+uninstall removes them.
+
+- **A package that is not the lockfile's** stops the install, and setup says so. It means that what arrived is not
+  what Fieldbook was built with: something changed it, at the registry or on the way. Do not work around it; report it.
+- **Your npm settings.** Setup reads them as npm would (your `.npmrc`, and `npm_config_*` variables). A proxy is
+  followed as npm follows it: npm's `https-proxy` or `proxy`, otherwise `HTTPS_PROXY`, with `NO_PROXY` (npm does not
+  use `HTTP_PROXY` for the registry, and neither does setup). Where a setting asks for something Fieldbook's installer
+  does not do (a registry of your own or a mirror, a certificate authority of your own, `strict-ssl=false`, a token in
+  `.npmrc`, a socks proxy), or the downloads fail, setup says so and installs with `npm ci` instead, which takes longer
+  (several minutes on Windows). To always use `npm ci`, set `FIELDBOOK_DSH_INSTALLER=npm`.
+
 ## Install
 
 There are three ways in. They end in the same place, so pick the one that suits you.

@@ -11,7 +11,23 @@ frozen. This folder is that pin.
 | `rows-web.json` | The rows of that composition, as id and name. Setup refuses to start dsh if it finds a row that is neither in this list nor Fieldbook's own. Written by `scripts/pin-rows.mjs` with the file above, never by hand |
 | `optional-modules.json` | The modules some package of the install asks for as optional and the install leaves out, so that Node would look for them in `node_modules` folders above it, in `~/.node_modules`, `~/.node_libraries` and Node's `lib/node`. Fieldbook refuses to start dsh while one of them is in such a folder. Written by `scripts/pin-rows.mjs` from the installed pin, never by hand; a test checks that it is current |
 
-Setup installs with `npm ci --ignore-scripts`: no package's install script runs. On Linux dsh needs none.
+Setup installs the lockfile with Fieldbook's own installer (`setup/cli/src/tarball-install.ts`): each package's
+tarball from its `resolved` address on registry.npmjs.org, checked against its `integrity` (sha512) before any of it
+is used, and unpacked into the tree `npm ci --ignore-scripts` would make, with npm's own tree, settings and bin links
+from the npm beside the pinned Node. Where it cannot (npm settings it does not follow, a proxy it cannot use, the
+download failing), and before it has written a package's file, setup runs `npm ci --ignore-scripts` instead and says
+why. No package's install script runs either way. On Linux dsh needs none.
+
+The installer refuses a lockfile entry that is not a registry tarball with a sha512: a link, a bundled package, a git
+or file dependency, an entry without `integrity`. A pin must have none.
+
+`package.json` and the lockfile are also what the pin gate proves the installer against. The pin gate (ci.yml, Run
+workflow with `dsh_pin_gate`) runs the contract tests and the privacy test, and `dsh-install-compare`: the pin
+installed by `npm ci` and by Fieldbook's installer, each from nothing, on Ubuntu and on Windows, and the two trees
+compared, every path, every file's SHA-256, every link and, on Linux, every mode
+(`setup/cli/test/integration/tarball-install.test.ts`). So a pin move shows that the installer still makes npm's tree
+for the new pin. Where it does not (a kind of tar entry it refuses, a package npm lays out another way), fix the
+installer before the pin moves.
 
 `package.json` has one `overrides` entry, `"zod": "4.6.6"`. 68 of dsh's packages ask for zod at exactly 4.6.6, while
 the MCP SDK asks for `^4.2.0`. Left alone, npm puts zod 4.6.7 at the top and gives each of the 68 its own copy of

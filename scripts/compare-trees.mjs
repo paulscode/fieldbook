@@ -22,23 +22,30 @@ import { fileURLToPath } from 'node:url'
 export async function treeEntries(root, { modes = process.platform !== 'win32' } = {}) {
   const out = new Map()
   const mode = (info) => (modes ? ` ${(info.mode & 0o7777).toString(8).padStart(4, '0')}` : '')
-  async function walk(inside) {
-    const entries = await readdir(join(root, inside), { withFileTypes: true })
+  // The folders one at a time, then the files' hashes some at a time: all at once runs out of handles on Windows.
+  const files = []
+  const folders = ['']
+  while (folders.length > 0) {
+    const inside = folders.pop()
+    for (const entry of await readdir(join(root, inside), { withFileTypes: true })) {
+      const path = inside === '' ? entry.name : posix.join(inside, entry.name)
+      const full = join(root, path)
+      const info = await lstat(full)
+      if (info.isSymbolicLink()) out.set(path, `link -> ${await readlink(full)}`)
+      else if (info.isDirectory()) {
+        out.set(path, `folder${mode(info)}`)
+        folders.push(path)
+      } else if (info.isFile()) files.push([path, info])
+      else out.set(path, 'other')
+    }
+  }
+  for (let start = 0; start < files.length; start += 64) {
     await Promise.all(
-      entries.map(async (entry) => {
-        const path = inside === '' ? entry.name : posix.join(inside, entry.name)
-        const full = join(root, path)
-        const info = await lstat(full)
-        if (info.isSymbolicLink()) out.set(path, `link -> ${await readlink(full)}`)
-        else if (info.isDirectory()) {
-          out.set(path, `folder${mode(info)}`)
-          await walk(path)
-        } else if (info.isFile()) out.set(path, `file ${createHash('sha256').update(await readFile(full)).digest('hex')}${mode(info)}`)
-        else out.set(path, 'other')
+      files.slice(start, start + 64).map(async ([path, info]) => {
+        out.set(path, `file ${createHash('sha256').update(await readFile(join(root, path))).digest('hex')}${mode(info)}`)
       }),
     )
   }
-  await walk('')
   return out
 }
 

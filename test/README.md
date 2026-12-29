@@ -12,6 +12,7 @@ request (the heavy ones, below), or by hand.
 | Privacy | A scripted session under `strace -f`: every address the agent and all it starts give the kernel must be the test server's, or their own (`shared/test/integration/privacy.test.ts`) | `privacy`, on request | `--heavy` |
 | Setup | From the release bundle on this computer (`setup/cli/test/integration/setup.test.ts`), and on a clean virtual machine of each distribution, install, again (nothing changed), doctor, a task, uninstall (nothing left): `test/vm/run.sh`; on a Mac, the same on the runner itself in a home of its own, with a command in macOS's sandbox through the installed agent: `test/macos/run.sh`; on Windows, the same with the sandbox's accounts, group and network filters made and taken away, against a stand-in for Outcrop (`test/windows/run.ps1`, `test/windows/fake-outcrop.mjs`) | `integration`; `setup-matrix` (KVM), on request; `macos`, `windows` and `windows-install-only`, on main's pushes, a release, Run workflow, and a branch's push that changed more than docs and the like (`changes`) | by hand (`test/vm/README.md`) |
 | Sandbox | The sandbox script under the real bwrap, every escape tried in review among its tests (below): `shared/test/integration/sandbox-runner.test.ts`, `network.test.ts`, `netns.test.ts`, `session-folder.test.ts` | `integration`, on request | `--heavy` |
+| Installer | The pin installed by npm ci and by Fieldbook's own installer, the trees compared (`setup/cli/test/integration/tarball-install.test.ts`); the installer's own unit tests are in `npm test` (`setup/cli/test/tarball-install.test.ts`) | `dsh-install-compare` (Ubuntu and Windows), with the end-to-end tests of setup and in the pin's gate | `--heavy` |
 | Panel | Every state from a scripted host, screenshots, axe: `npm run test:panel --workspace extension` | `panel`, every push | `scripts/ci-local.sh` |
 | Extension | VS Code with stand-ins, and the gateway suite with the dev stack: `extension/test/vscode` | `vscode`, or in `integration`, on request | `--heavy` |
 | Scripts | shellcheck 0.11.0 on `setup.sh`, `ci-local.sh`, `test/vm/run.sh`, `test/vm/image.sh`, `test/macos/run.sh` (`npm run lint:sh`); `setup/cli/test/bootstrap.test.ts` runs setup.sh by its own `#!/bin/sh`, or by the shell `FIELDBOOK_TEST_SH` names (`dash`, `bash`, `busybox sh`) | `checks`, every push | `scripts/ci-local.sh` |
@@ -26,8 +27,12 @@ arm64 runners have no KVM.
 
 A change to `pin/` (another dsh) must pass the contract tests and the privacy test before it is merged: the contract
 tests show that every event and call the extension relies on is still there, and the privacy test that the new dsh
-reaches nothing but the server. On GitHub, **Run workflow** with `dsh_pin_gate` runs both (the `integration` and
-`privacy` jobs), whatever else is ticked; locally, `scripts/ci-local.sh --heavy` runs both. The lockdown dump tests
+reaches nothing but the server. It must also show that Fieldbook's own installer still makes the tree npm ci makes
+from the new lockfile (`dsh-install-compare`: both installs from nothing, on Ubuntu and Windows, every path, SHA-256,
+link and Linux mode compared; `setup/cli/test/integration/tarball-install.test.ts`, which needs
+`FIELDBOOK_TARBALL_COMPARE`, a folder to work in). On GitHub, **Run workflow** with `dsh_pin_gate` runs all three (the
+`integration`, `privacy` and `dsh-install-compare` jobs), whatever else is ticked; locally, `scripts/ci-local.sh
+--heavy` runs them (the comparison on Linux only). The lockdown dump tests
 (`lockdown.dump.test.ts`, in `integration`) and the evaluation (`test/eval`) belong with them for a new pin too.
 
 ### The sandbox's escapes, each a test
