@@ -49,8 +49,14 @@ rest, in seven steps, saying what it finds in each:
 
 1. **This computer:** the system, glibc (or the macOS version), free space, git, a proxy, and the sandbox, by trying
    it.
-2. **DeepSeek Harness**, installed with npm from Fieldbook's lockfile (about 300 MB to download, under 1 GB on disk; no
-   package's install script runs), and Fieldbook's own core beside it.
+2. **DeepSeek Harness**, installed from Fieldbook's lockfile (about 300 MB to download, under 1 GB on disk; no
+   package's install script runs), and Fieldbook's own core beside it. Fieldbook's own installer does it: each
+   package's tarball from registry.npmjs.org, checked against the lockfile's sha512 before any of it is used, unpacked
+   into the tree `npm ci` would make, with the rules of the npm beside Fieldbook's Node. A package that is not the
+   lockfile's stops the install. Where npm's settings ask for what the installer does not do (another registry, a
+   certificate authority, `strict-ssl=false`, a token in `.npmrc`, a socks proxy) or the downloads fail, setup says so
+   and runs `npm ci --ignore-scripts` instead; `FIELDBOOK_DSH_INSTALLER=npm` always does. The tarballs are kept in
+   the cache folder (only the current pin's), checked again on each use.
 3. **The server:** it must answer as Outcrop. Over HTTPS where the server offers it (see "HTTPS" below), otherwise
    plain HTTP, with a note on what that means.
 4. **The token:** by pairing, where the server can pair: setup shows a code, you approve it in the console, and the
@@ -81,8 +87,9 @@ setup says goes to stderr, and stdout has one JSON object a line saying where it
 pairing code and name with when the request ends, a fingerprint for the person to compare, what it found, and how it
 ended), never the token. With it, `--token-stdin` takes the token from the first line of stdin, so that it touches no
 file but dsh's credentials file; and the end of stdin (the program that started setup is gone) stops setup as Ctrl-C
-would, where that matters: while it waits for a pairing's approval, and while npm installs DeepSeek Harness. A stop
-while npm installs (Ctrl-C, SIGTERM, SIGHUP, or that end) stops npm, and nothing of that install is kept. setup.sh
+would, where that matters: while it waits for a pairing's approval, and while DeepSeek Harness installs. A stop
+while it installs (Ctrl-C, SIGTERM, SIGHUP, or that end) stops the install (and npm, where npm does it), and nothing
+of that install is kept. setup.sh
 takes `--events` too: its own words go to stderr, and stdout says when it checks, downloads and unpacks Node.
 
 One setup at a time in a Fieldbook home: `setup.sh`, `fieldbook setup` and `fieldbook update` hold `setup.lock` in its
@@ -207,7 +214,7 @@ The same bundle and the same `setup.sh` (POSIX `sh`, which macOS's `/bin/sh` run
   the profile. Nothing to fix with `sudo`, so `--fix-sandbox` does nothing there. Commands share the Mac's own
   addresses: in "Off", "Ask per site" and "Every site" they cannot reach servers on this Mac; "Allowed" can.
 - **node-pty's `spawn-helper`**, through which DeepSeek Harness's terminal starts commands, gets its executable bit
-  after npm has checked the package against the lockfile (what dsh's own install script, which `--ignore-scripts`
+  after the package has been checked against the lockfile (what dsh's own install script, which `--ignore-scripts`
   skips, would do); doctor and `fieldbook update` find one without it.
 - **The command** is the same `#!/bin/sh` launcher in `~/.local/bin`. macOS puts nothing there on `PATH`: setup says
   how to add it in `~/.zprofile`.
@@ -263,7 +270,7 @@ the same options as `setup.sh`, and the same exit codes before the hand-over (`s
 | `~/.local/share/fieldbook` | Node, DeepSeek Harness and Fieldbook's core, each in a folder of its version; dsh's own home (your sessions, and the token in `.credentials.yaml`); `install.json` |
 | `~/.config/fieldbook` | `config.json` (the server, and how commands may use the network), `dsh.patch.yml`, generated from it, and `server-ca-*.pem`, the server's certificate authority, where it has one |
 | `~/.local/state/fieldbook` | `setup.log`, `agent.log`, doctor's reports |
-| `~/.cache/fieldbook` | downloads, and npm's cache |
+| `~/.cache/fieldbook` | downloads: the pin's tarballs (`dsh-tarballs`), and npm's cache where npm ci installed |
 | `~/.local/bin/fieldbook` | the command |
 
 On Windows, all of it is in `%LOCALAPPDATA%\Fieldbook`: `data`, `config`, `state`, `cache`, and `bin\fieldbook.cmd`. A `FIELDBOOK_HOME` must
@@ -414,7 +421,7 @@ instead, such as `~/projects/app`.
   do; `--report` writes the same, with secrets taken out, to a file you can share.
 - `fieldbook update` checks that what is installed is what this Fieldbook's pin says, and installs again what is
   missing or changed: every file of Node against the list of its files Fieldbook was built with, every file of
-  DeepSeek Harness against the list made when npm had installed it, and Fieldbook's core, its pin files and its guard
+  DeepSeek Harness against the list made when it was installed, and Fieldbook's core, its pin files and its guard
   against the digests built into the core. Node it cannot install from here (it runs on it): it says to run setup.sh.
   The DeepSeek Harness list is in its own folder: it finds damage, not a change made by a program running as you,
   which could change the list too (Node's list is vouched for by what Fieldbook was built with; the core and its pin
