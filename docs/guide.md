@@ -121,7 +121,7 @@ appears in the secondary side bar, on the right, beside Chat. You can drag it el
 3. Open the Fieldbook panel. Where Fieldbook is not set up, the panel is the setup guide, with three steps:
    - **1. Install the agent.** Click **Install**. It installs DeepSeek Harness (an open-source coding agent) into
      `~/.local/share/fieldbook`, Fieldbook's settings into `~/.config/fieldbook`, and a `fieldbook` command into
-     `~/.local/bin`. Nothing else is touched. It takes about two minutes (about ten on Windows). **Show details** shows what setup is saying;
+     `~/.local/bin`. Nothing else is touched. It takes about two minutes (one to four on Windows). **Show details** shows what setup is saying;
      **Cancel** stops it, and keeps nothing but Node's download (on Windows, also the sandbox's accounts, where you had
      already answered Windows' prompt: **Install** again finishes setup, and `fieldbook uninstall` then removes
      everything).
@@ -192,7 +192,7 @@ What is different on Windows:
   `fieldbook-sandboxes`, never as you: they can write only in the session's folder, cannot read your profile
   (Fieldbook's token included), and reach the network only through Fieldbook's proxy. Making those accounts and
   Windows' network filters for them needs an administrator, once: Windows asks for that permission (UAC) at the end
-  of step 1, before DeepSeek Harness is installed (which takes four to eight minutes on Windows), so stay for it. If you
+  of step 1, before DeepSeek Harness is installed (which takes one to four minutes on Windows), so stay for it. If you
   are not an administrator, someone who is types their password there. Setup asks again only when
   something of the sandbox is missing or not as it made it: an account or their group removed or made anew, or the
   passwords Windows keeps for you gone. The accounts are hidden from the sign-in screen; you see them in Settings →

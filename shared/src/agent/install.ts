@@ -96,13 +96,15 @@ export interface InstallRecord {
 export const DSH_DOWNLOAD = 'about 300 MB to download, under 1 GB on disk, about two minutes'
 
 /**
- * The same, for this system: on Windows npm writes its files far more slowly. On GitHub's runners npm takes 5 to 7.5
- * minutes for its 39,000 files (CI 52410311640 and 52410322498, Defender off there); on a Windows Server 2019 VM with
- * Defender on, 3.5 (the owner's run, 2026-12-29); the list of its files, their stats and the sandbox's read access
- * add under 10 s. So it says four to eight minutes there.
+ * The same, for this system: on Windows writing the 39,000 files takes far longer. Fieldbook's own installer
+ * (tarball-install.ts) takes 33 to 39 s for them on GitHub's runners, the download 2 to 3 s of it (CI 52562901576,
+ * Defender off there), where npm ci took 5 to 7.5 minutes; the list of its files, their stats and the sandbox's read
+ * access add under 10 s. With Defender looking at each file, and over a slower line (229 MB), it takes longer: npm ci
+ * took 3.5 minutes on a Windows Server 2019 VM with Defender on (the owner's run, 2026-12-29), where the installer has
+ * not been measured yet. So it says one to four minutes there.
  */
 export function dshDownload(platform: NodeJS.Platform = process.platform): string {
-  return platform === 'win32' ? 'about 300 MB to download, under 1 GB on disk, four to eight minutes' : DSH_DOWNLOAD
+  return platform === 'win32' ? 'about 300 MB to download, under 1 GB on disk, one to four minutes' : DSH_DOWNLOAD
 }
 
 /**

@@ -20,6 +20,7 @@ import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, nodeFilesSha256, readLauncher, readOwnPin } from '../core.ts'
 import { DshInstallError, inspectDshInstall, installDsh, removeLeftovers, writeDshStats } from '../install-dsh.ts'
+import type { DshInstaller } from '../install-dsh.ts'
 import { checkNodeFiles, nodeDirOf } from '../node-files.ts'
 import { ACCESS_SKIPPED_BUSY, ACCESS_SKIPPED_FIX, ACCESS_SKIPPED_LOCKED, grantDshReadAhead, grantWindowsReadsAgain, installRunner, recordReadAhead, runProgram } from '../windows-setup.ts'
 import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
@@ -174,14 +175,16 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
       readAheadSid = given.sid
       return { done: "the sandbox's read entry given to its folder ahead" }
     }
+    let installer: DshInstaller | undefined
     try {
-      await installDsh({ paths, pinDir: core.pinDir, version: pin.dsh.version, nodePath: install.node.path, env, onOutput: () => undefined, ...(windowsSandbox ? { prepareFolder } : {}) })
+      await installDsh({ paths, pinDir: core.pinDir, version: pin.dsh.version, nodePath: install.node.path, env, onOutput: () => undefined, onInstaller: (how) => (installer = how), ...(windowsSandbox ? { prepareFolder } : {}) })
     } catch (error) {
       if (!(error instanceof DshInstallError)) throw error
       report.fail(`DeepSeek Harness could not be installed: ${error.message}`, error.inUseFix ?? error.fix ?? 'Check the network connection to registry.npmjs.org, then run fieldbook update again.')
       return EXIT.install
     }
     say(report, false, `DeepSeek Harness ${pin.dsh.version}`, repaired)
+    if (installer?.by === 'npm' && installer.why !== undefined) report.note(`npm ci did the install, as Fieldbook's own installer could not: ${installer.why}.`)
     // Windows: the sandbox's group read DeepSeek Harness through an entry on its folder, which went with the old
     // install: given again (with the rest of the sandbox's permissions, as setup gives them each run). The agent was
     // stopped before the install, and is stopped again, or found not running, right before: the person may have

@@ -92,6 +92,7 @@ export interface Response extends AsyncIterable<Buffer> {
   readonly headers: IncomingHttpHeaders
   resume(): unknown
   destroy(error?: Error): unknown
+  on(event: 'error', listener: (error: Error) => void): unknown
 }
 
 /** Start a GET of `url`, ending it when `signal` aborts. */
@@ -699,7 +700,8 @@ function httpsGet(agent: Agent): Get {
   return (url, signal) =>
     new Promise((resolve, reject) => {
       const req = request(url, { agent, signal, headers: { 'user-agent': `fieldbook-setup node/${process.version}`, accept: '*/*', 'accept-encoding': 'identity' } }, resolve)
-      req.once('error', reject)
+      // (Every error of the request, not only the first: one after the answer came, an abort say, must not go unheard.)
+      req.on('error', reject)
       req.end()
     })
 }
@@ -772,6 +774,9 @@ async function downloadOnce(tarball: Tarball, how: Downloads, outer: AbortSignal
     let url = tarball.resolved
     for (let hops = 0; ; hops += 1) {
       response = await how.get(url, stop.signal)
+      // Its errors reach the reading below (or nothing, once it is done with): an abort that destroys it after it
+      // ended, or while it is skipped, must not be an error no one hears.
+      response.on('error', () => undefined)
       const status = response.statusCode ?? 0
       if (![301, 302, 303, 307, 308].includes(status)) break
       response.resume()
