@@ -1785,7 +1785,7 @@ describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)
     waiting = 'left undecided'
     await access.started(PROJECT, 's4')
     expect(generation(access)).not.toBe(two)
-    expect(logs.some((line) => line.includes('1 file or folder that left it could not be looked for again in time'))).toBe(true)
+    expect(logs.some((line) => line.includes('1 file or folder that left it or came into it could not be looked at again in time'))).toBe(true)
     access.close()
   })
 

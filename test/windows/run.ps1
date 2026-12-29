@@ -139,14 +139,14 @@ function Note([string]$Text) {
   Write-Host $line
   Add-Content -LiteralPath (Join-Path $logs 'summary.txt') -Value $line
 }
-# A failure also keeps the agent's log as it is then (logs\agent-log.txt), before uninstall takes it away. Read
-# sharing its write (the supervisor may be writing it), and copied again at each failure: the last copy is the latest.
+# A failure also keeps the agent's log as it is then (logs\agent-log-N.txt, N the failure's number), before uninstall
+# takes it away. Read sharing its write (the supervisor may be writing it); each failure keeps its own copy.
 function Fail([string]$Text) {
   $script:failed.Add($Text)
   Note "FAILED: $Text"
   if ($script:root) {
     $text = Get-Content -LiteralPath (Join-Path $script:root 'state\agent.log') -Raw -ErrorAction SilentlyContinue
-    if ($null -ne $text) { Set-Content -LiteralPath (Join-Path $logs 'agent-log.txt') -Value $text -NoNewline -ErrorAction SilentlyContinue }
+    if ($null -ne $text) { Set-Content -LiteralPath (Join-Path $logs "agent-log-$($script:failed.Count).txt") -Value $text -NoNewline -ErrorAction SilentlyContinue }
   }
 }
 Note "part $Part$(if ($RealTimers) { ', with the real timers' } else { '' }), in $Dir"
@@ -637,7 +637,7 @@ if ($live) {
   Move-Item -LiteralPath (Join-Path $t4 'edited.txt.tmp') -Destination (Join-Path $t4 'edited.txt') -Force
   # The same save while another program still holds the old file open (sharing its delete), as an antivirus or an
   # indexer holds a file just written: the old file's delete is pending when the watch first looks for it, and it is
-  # gone when the watch looks again (move-watch.ts Relooks), so no renewal either. Held here for a second.
+  # gone when the watch looks again (move-watch.ts Relooks), so no renewal either. Held here for half a second, well inside the look again's 1.5 s.
   Set-Content -LiteralPath (Join-Path $t4 'held-edit.txt') -Value 'one'
   $t4Held = [IO.File]::Open((Join-Path $t4 'held-edit.txt'), 'Open', 'Read', 'ReadWrite, Delete')
   $t4HeldHow = 'replaced while held'
@@ -651,7 +651,7 @@ if ($live) {
       try { Remove-Item -LiteralPath (Join-Path $t4 'held-edit.txt') -Force -ErrorAction Stop; $t4HeldHow += ', deleted while held instead' }
       catch { $t4HeldHow += ", its delete already pending from Move-Item's (a second refused: $($_.Exception.Message))" }
     }
-    Start-Sleep -Milliseconds 1000
+    Start-Sleep -Milliseconds 500
   } finally { $t4Held.Close() }
   Remove-Item -LiteralPath (Join-Path $t4 'held-edit.txt.tmp') -Force -ErrorAction SilentlyContinue
   Start-Sleep -Seconds 8

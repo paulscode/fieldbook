@@ -1267,7 +1267,7 @@ export class WindowsProjectAccess {
       // The watch says itself when it fails.
     }
     const undecided = mode === 'wait' && state.watch === watch ? (watch.undecided ?? 0) : 0
-    if (undecided > 0) this.#moved(state, undefined, `${String(undecided)} ${undecided === 1 ? 'file or folder' : 'files or folders'} that left it could not be looked for again in time`)
+    if (undecided > 0) this.#moved(state, undefined, `${String(undecided)} ${undecided === 1 ? 'file or folder' : 'files or folders'} that left it or came into it could not be looked at again in time`)
   }
 
   /** The person's choice for folders that cannot be watched; the default where it cannot be read. */
