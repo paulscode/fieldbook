@@ -299,6 +299,11 @@ describe("npm's settings and proxy, as this installer follows them", () => {
   it('cannot use a socks proxy, or one that is not an address', () => {
     expect(proxyFor({}, { HTTPS_PROXY: 'socks5://p.invalid:1080' }).unsupported).toBe('a socks5 proxy')
     expect(proxyFor({ httpsProxy: 'not an address' }, {}).unsupported).toBe('the proxy setting is not an address')
+
+    // A setting with no scheme parses with its first part as one, which may be a secret: never repeated.
+    const said = proxyFor({ httpsProxy: 'secrettoken1234:x@p.invalid:3128' }, {}).unsupported ?? ''
+    expect(said).toBe('a proxy that is not an http or https address')
+    expect(said).not.toContain('secrettoken1234')
   })
 })
 

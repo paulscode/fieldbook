@@ -230,7 +230,8 @@ if [ "$heavy" = 1 ]; then
   if [ "$offline" = 1 ]; then
     refuse tests 'npm_config_offline=true forbids the downloads it compares'
   else
-    step tests env FIELDBOOK_TARBALL_COMPARE="$RUN/compare" npx vitest run --config test/vitest.integration.config.ts setup/cli/test/integration/tarball-install.test.ts
+    # FIELDBOOK_TARBALL_TARGETS: the pin checked for every system too, as CI's Ubuntu leg does (the pin gate).
+    step tests env FIELDBOOK_TARBALL_COMPARE="$RUN/compare" FIELDBOOK_TARBALL_TARGETS="$RUN/targets" npx vitest run --config test/vitest.integration.config.ts setup/cli/test/integration/tarball-install.test.ts
   fi
 
   job vscode

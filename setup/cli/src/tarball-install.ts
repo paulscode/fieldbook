@@ -377,7 +377,12 @@ export function proxyFor(flat: Readonly<Record<string, unknown>>, env: NodeJS.Pr
   } catch {
     return { unsupported: 'the proxy setting is not an address' }
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return { unsupported: `a ${url.protocol.replace(/:$/, '')} proxy` }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    // Named only where it is a scheme proxies use: a setting without one (token:x@host:3128) parses with its first part
+    // as the scheme, which may be a secret.
+    const scheme = url.protocol.replace(/:$/, '')
+    return { unsupported: /^socks[45]?h?$/.test(scheme) ? `a ${scheme} proxy` : 'a proxy that is not an http or https address' }
+  }
   return { url }
 }
 
@@ -903,7 +908,8 @@ async function downloadOnce(tarball: Tarball, how: Downloads, outer: AbortSignal
         true,
       )
     }
-    await rename(temp, final)
+    // Retried where an antivirus holds the new file a moment (Defender scans it as it is closed), as npm's renames are.
+    await retryHeld(() => rename(temp, final), { signal: outer })
     return bytes
   } catch (error) {
     if (stop.signal.aborted && !outer.aborted) throw stop.signal.reason as Error
