@@ -200,7 +200,7 @@ describe("npm's settings and proxy, as this installer follows them", () => {
     const found = unfollowedSettings(
       layers({
         user: { registry: 'https://mirror.invalid/', '//registry.npmjs.org/:_authToken': 'secret-token', cafile: '/etc/ca.pem', 'strict-ssl': false, '@corp:registry': 'https://corp.invalid/' },
-        env: { os: 'darwin', omit: ['optional'], 'install-strategy': 'linked', 'engine-strict': true, umask: 0o77, 'some-new-setting': 'x' },
+        env: { os: 'darwin', omit: ['optional'], 'install-strategy': 'linked', 'engine-strict': true, umask: 0o77, 'some-new-setting': 'x', npm_AbCdEf0123456789secret: true },
       }),
     )
     expect(found).toEqual([
@@ -215,8 +215,9 @@ describe("npm's settings and proxy, as this installer follows them", () => {
       'engine-strict (in the environment (npm_config_*))',
       'umask (in the environment (npm_config_*))',
       'some-new-setting (in the environment (npm_config_*))',
+      'a setting whose name is not repeated (in the environment (npm_config_*))',
     ])
-    expect(found.join(' ')).not.toMatch(/secret-token|mirror\.invalid|corp\.invalid/)
+    expect(found.join(' ')).not.toMatch(/secret|mirror\.invalid|corp\.invalid/)
   })
 
   it('says an npmrc that could not be read', () => {

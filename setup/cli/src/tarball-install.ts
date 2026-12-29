@@ -278,6 +278,14 @@ function sameRegistry(value: unknown): boolean {
   return typeof value === 'string' && value.replace(/\/*$/, '/') === REGISTRY
 }
 
+/**
+ * A setting's name as said: npm's own names are lowercase words (`strict-ssl`, `init.author.name`); anything else (a
+ * token pasted on a line of its own reads as a setting's name) is not repeated.
+ */
+function settingName(key: string): string {
+  return /^(@[a-z0-9][a-z0-9._-]{0,40}:)?[a-z][a-z0-9.-]{0,40}$/.test(key) ? key : 'a setting whose name is not repeated'
+}
+
 /** The layers of npm's settings that are not npm ci's own flags or npm's defaults. */
 const LAYERS = ['builtin', 'global', 'user', 'project', 'env']
 
@@ -295,13 +303,14 @@ export function unfollowedSettings(config: Pick<NpmConfig, 'data'>): string[] {
     for (const [key, value] of Object.entries(layer.data)) {
       if (key.startsWith('//')) {
         // A registry's own setting: auth, or a certificate (`//host/:_authToken`, `//host/:cafile`, ...).
-        found.push(`a registry's ${key.slice(key.lastIndexOf(':') + 1)} (in ${place})`)
+        const which = key.slice(key.lastIndexOf(':') + 1)
+        found.push(`a registry's ${/^_?[A-Za-z-]{1,20}$/.test(which) ? which : 'setting'} (in ${place})`)
       } else if (key.endsWith(':registry')) {
-        if (!sameRegistry(value)) found.push(`${key} (in ${place})`)
+        if (!sameRegistry(value)) found.push(`${settingName(key)} (in ${place})`)
       } else if (key in SETTINGS_AT) {
         if (!(SETTINGS_AT[key]?.(value) ?? false)) found.push(`${key} (in ${place})`)
       } else if (!SETTINGS_IGNORED.has(key)) {
-        found.push(`${key} (in ${place})`)
+        found.push(`${settingName(key)} (in ${place})`)
       }
     }
   }
@@ -629,11 +638,13 @@ export function checkLayout(packages: readonly { readonly location: string; read
   const folded = new Map<string, string>()
   const foldsCase = platform === 'win32' || platform === 'darwin'
   const fold = (path: string): string => path.normalize('NFC').toUpperCase().toLowerCase()
+  // Paths as said: quoted, so that no character of a tarball's names reaches a terminal as it is.
+  const q = (path: string): string => JSON.stringify(path)
   const noteFolded = (path: string): void => {
     if (!foldsCase) return
     const key = fold(path)
     const other = folded.get(key)
-    if (other !== undefined && other !== path) throw new TarballRefused(`${other} and ${path} differ only by case or Unicode form, which this system takes for one name`)
+    if (other !== undefined && other !== path) throw new TarballRefused(`${q(other)} and ${q(path)} differ only by case or Unicode form, which this system takes for one name`)
     folded.set(key, path)
   }
   const noteFolder = (path: string, by: string): void => {
@@ -643,7 +654,7 @@ export function checkLayout(packages: readonly { readonly location: string; read
   const noteFolderOnly = (path: string, by: string): void => {
     if (folders.has(path)) return
     const file = files.get(path)
-    if (file !== undefined) throw new TarballRefused(`${file} has a file at ${path}, where ${by} needs a folder`)
+    if (file !== undefined) throw new TarballRefused(`${file} has a file at ${q(path)}, where ${by} needs a folder`)
     folders.set(path, by)
     noteFolded(path)
   }
@@ -657,11 +668,11 @@ export function checkLayout(packages: readonly { readonly location: string; read
         if (parts[index] !== 'node_modules') continue
         const name = parts[index + 1]?.startsWith('@') === true ? parts.slice(index + 1, index + 3) : parts.slice(index + 1, index + 2)
         const nested = `${location}/${parts.slice(0, index + 1).join('/')}/${name.join('/')}`
-        if (locations.has(nested)) throw new TarballRefused(`${location} has a file at ${path}, inside ${nested}, which is another package`)
+        if (locations.has(nested)) throw new TarballRefused(`${location} has a file at ${q(path)}, inside ${nested}, which is another package`)
       }
       const other = files.get(path)
-      if (other !== undefined) throw new TarballRefused(`${other} and ${location} both have ${path}`)
-      if (folders.has(path)) throw new TarballRefused(`${location} has a file at ${path}, where ${folders.get(path) ?? ''} needs a folder`)
+      if (other !== undefined) throw new TarballRefused(`${other} and ${location} both have ${q(path)}`)
+      if (folders.has(path)) throw new TarballRefused(`${location} has a file at ${q(path)}, where ${folders.get(path) ?? ''} needs a folder`)
       noteFolder(path.slice(0, path.lastIndexOf('/')), location)
       files.set(path, location)
       noteFolded(path)
@@ -903,10 +914,13 @@ async function pool<T>(items: readonly T[], limit: number, outer: AbortSignal, w
 
 const gunzipAsync = promisify(gunzip)
 
-/** The tar inside a checked tarball. @throws TarballRefused where it is not gzip. */
+/** The most a tarball may uncompress to: the pin's biggest is under 200 MB. */
+const TAR_MOST = 1024 * 1024 * 1024
+
+/** The tar inside a checked tarball. @throws TarballRefused where it is not gzip, or uncompresses to more than TAR_MOST. */
 async function untgz(bytes: Buffer, label: string): Promise<Buffer> {
   try {
-    return await gunzipAsync(bytes)
+    return await gunzipAsync(bytes, { maxOutputLength: TAR_MOST })
   } catch (error) {
     throw new TarballRefused(`the tarball of ${label} could not be uncompressed (${message(error)})`)
   }
