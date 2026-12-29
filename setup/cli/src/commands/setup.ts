@@ -68,7 +68,8 @@ import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, readLauncher, readOwnPin } from '../core.ts'
 import type { CoreSource, InstalledCore, PinJson } from '../core.ts'
 import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders, readUserPathNote, recordMadeFolders } from '../folders.ts'
-import { checkDshInstall, dshDownload, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
+import { dshDownload, DshInstallError, inspectDshInstall, installDsh, removeLeftovers, writeDshStats } from '../install-dsh.ts'
+import type { InstallDshOptions } from '../install-dsh.ts'
 import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
 import { originOf, readTokenCa, readTokenHost, tokenIsFor, writeTokenCa, writeTokenHost } from '../token-host.ts'
@@ -87,7 +88,7 @@ import type { SetupLock } from '../setup-lock.ts'
 import type { Signals } from '../signals.ts'
 import { architectureName, freeSpace, gitWords, undoGitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, MACOS_NEEDED, macosVersion, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
 import { checkWindowsRunner, isSeatbeltRecord, isWindowsSandboxRecord, windowsRunnerCheckOptions } from '@fieldbook/shared'
-import { askForWindowsSandbox, isWindowsFinding, runProgram, setUpWindowsSandbox, windowsSandboxBefore } from '../windows-setup.ts'
+import { askForWindowsSandbox, grantDshReadAhead, isWindowsFinding, recordReadAhead, runProgram, setUpWindowsSandbox, windowsSandboxBefore } from '../windows-setup.ts'
 import type { RunProgram, WindowsSandboxFinding, WindowsSay } from '../windows-setup.ts'
 import { changeUserPath } from '../windows-path.ts'
 import { WINDOWS_NEEDED, windowsBuild, windowsVersionLine } from '../system.ts'
@@ -297,6 +298,11 @@ interface Computer {
   readonly sandbox: SandboxFinding | SeatbeltFinding | WindowsSandboxFinding
   /** dsh/<version> is a whole install of the pin. */
   readonly dshIntact: boolean
+  /**
+   * Where it is whole and its files' stats are not kept for the routine check (an install of an older Fieldbook), or
+   * no longer fit: the stats to keep, which step 2 writes (step 1 changes nothing).
+   */
+  readonly dshStats?: string | undefined
 }
 
 class Setup {
@@ -332,6 +338,8 @@ class Setup {
   #lock: Extract<SetupLock, { held: true }> | undefined
   /** How many steps listen for stop signals and stop themselves (pairing's wait, npm's install). */
   #stopsItself = 0
+  /** Windows: the SID DeepSeek Harness's new folder was given its read entry for, before npm wrote into it. */
+  #readAheadSid: string | undefined
   /** Stops listening for the stop signals the run lets go of its lock on. */
   #unlistenStops: (() => void) | undefined
 
@@ -508,7 +516,14 @@ class Setup {
       ])
     }
 
-    const dshIntact = (await checkDshInstall(this.#paths.dshDir(pin.dsh.version), source.pinDir, pin.dsh.version)).length === 0
+    // By the files' stats (install-dsh.ts): every file is read only where there are none kept, or at an install.
+    const checkStarted = Date.now()
+    const dshCheck = await inspectDshInstall(this.#paths.dshDir(pin.dsh.version), source.pinDir, pin.dsh.version)
+    // For the log (setup.log): how DeepSeek Harness was told whole, and how long it took.
+    const how = dshCheck.how === undefined ? undefined : dshCheck.how.by === 'stats' ? `by its files' stats, ${String(dshCheck.how.readAgain)} of ${String(dshCheck.how.files)} read again` : 'by reading every file'
+    if (how !== undefined) report.detail(`DeepSeek Harness checked ${how}${dshCheck.stats === undefined ? '' : ', its stats to be kept anew'}: ${((Date.now() - checkStarted) / 1000).toFixed(1)} s`)
+    const dshIntact = dshCheck.problems.length === 0
+    const dshStats = dshIntact ? dshCheck.stats : undefined
     const needed = dshIntact ? SPACE_LOW : SPACE_NEEDED
     const space = freeSpace(this.#paths.dataDir)
     if (space !== undefined && space.bytes < needed) {
@@ -535,7 +550,7 @@ class Setup {
         this.#events({ type: 'sandbox', ok: false, headline: `Fieldbook's sandbox cannot run here: ${found.why ?? ''}` })
       } else if (this.#options.dryRun) report.note("Would check that this sign-in can run Fieldbook's sandbox (Secondary Logon, DPAPI, PowerShell).")
       else report.ok("This sign-in can run Fieldbook's sandbox (Secondary Logon, DPAPI, PowerShell)")
-      return { nodePath, sandbox: found, dshIntact }
+      return { nodePath, sandbox: found, dshIntact, dshStats }
     }
     // macOS: its own sandbox, Fieldbook's profile tried in each setting and checked to be enforced (seatbelt.ts), with
     // Fieldbook's own Node (or, in a dry run before setup.sh has put it there, this one: the same release).
@@ -545,7 +560,7 @@ class Setup {
       const words = describeSeatbelt(found)
       report.mark(words.ok ? 'ok' : 'warn', words.headline, ...words.lines)
       this.#events({ type: 'sandbox', ok: words.ok, headline: words.headline })
-      return { nodePath, sandbox: found, dshIntact }
+      return { nodePath, sandbox: found, dshIntact, dshStats }
     }
     // The proxy's forwarder is tried with Fieldbook's own Node, or, before setup.sh has put it there (a dry run), with
     // the Node this runs on, which is the same release.
@@ -565,7 +580,7 @@ class Setup {
       }
       if (sandbox.socketsStopped === 'time') report.more('The search for sockets of services that commands could reach ran out of time; fieldbook doctor looks again, for longer, and adds what it finds.')
     }
-    return { nodePath, sandbox, dshIntact }
+    return { nodePath, sandbox, dshIntact, dshStats }
   }
 
   /** How programs are run (Windows' reg.exe and PowerShell): the process's, or a test's. */
@@ -633,6 +648,7 @@ class Setup {
         say: this.#windowsSay(),
         stopAgent: () => this.#stopAgentForAccess(),
         lockWaitMs: this.#io.accessLockWaitMs,
+        readAheadSid: this.#readAheadSid,
         ...(this.#io.windowsNative === undefined ? {} : { native: this.#io.windowsNative(windowsKoffiFolder(this.#paths.dshDir(pin.dsh.version))) }),
       },
       before,
@@ -711,8 +727,22 @@ class Setup {
     report.step(2, "DeepSeek Harness and Fieldbook's core")
     const root = this.#paths.dshDir(pin.dsh.version)
     const takes = dshDownload(this.#io.platform ?? process.platform)
-    if (!this.#options.dryRun) for (const leftover of await removeLeftovers(this.#paths)) report.detail(`removed ${leftover}, left by an install that was stopped`)
-    if (computer.dshIntact) {
+    let intact = computer.dshIntact
+    let stats = computer.dshStats
+    if (!this.#options.dryRun) {
+      const leftovers = await removeLeftovers(this.#paths)
+      for (const leftover of leftovers.removed) report.detail(`removed ${leftover}, left by an install that was stopped`)
+      for (const leftover of leftovers.restored) report.detail(`put back ${leftover}, an install a rename back had left set aside`)
+      for (const leftover of leftovers.kept) report.detail(`left ${leftover} where it is for now: it could not be removed or put back`)
+      // An install put back is checked again: whole, it needs no npm.
+      if (leftovers.restored.length > 0 && !intact) {
+        const again = await inspectDshInstall(root, source.pinDir, pin.dsh.version)
+        intact = again.problems.length === 0
+        stats = intact ? again.stats : undefined
+      }
+    }
+    if (intact) {
+      if (stats !== undefined && !this.#options.dryRun) await writeDshStats(root, stats)
       report.ok(`DeepSeek Harness ${pin.dsh.version} is installed, and whole, in ${tilde(root, env)}`)
     } else if (this.#options.dryRun) {
       report.note(`Would install DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} with npm, from Fieldbook's lockfile (${takes}).`)
@@ -739,6 +769,7 @@ class Setup {
           nodePath: computer.nodePath,
           env,
           signal: stop.signal,
+          ...(this.#readAhead(computer, pin) ?? {}),
           onOutput: (line) => report.detail(line),
           onProgress: (seconds) => {
             report.note(`still installing (${seconds} s)`)
@@ -748,6 +779,7 @@ class Setup {
       } catch (error) {
         if (stop.signal.aborted) throw new Cancelled('install')
         if (!(error instanceof DshInstallError)) throw error
+        if (error.inUseFix !== undefined) throw new StepFailed(EXIT.install, `DeepSeek Harness could not be installed: ${error.message}`, [error.inUseFix])
         throw new StepFailed(EXIT.install, `DeepSeek Harness could not be installed: ${error.message}`, [
           `npm's own output is in ${tilde(join(this.#paths.stateDir, 'setup.log'), env)}. Check the network connection to registry.npmjs.org (and the proxy, if one is set), then run setup again.`,
         ])
@@ -770,6 +802,24 @@ class Setup {
       this.#changes.push(`installed Fieldbook's core ${VERSION}`)
     }
     return core
+  }
+
+  /**
+   * Windows, where the sandbox's accounts are set up for this person (so its group is there): DeepSeek Harness's new
+   * folder given the group's read entry before npm writes into it (windows-setup.ts grantDshReadAhead), which step 2's
+   * grants then find there.
+   */
+  #readAhead(computer: Computer, pin: PinJson): Pick<InstallDshOptions, 'prepareFolder'> | undefined {
+    if (!isWindowsFinding(computer.sandbox) || computer.sandbox.accountsReady !== true || this.#options.dryRun) return undefined
+    const target = this.#paths.dshDir(pin.dsh.version)
+    return {
+      prepareFolder: async (folder) => {
+        const given = await grantDshReadAhead(this.#run(), this.#systemRoot(), folder, { record: (sid) => recordReadAhead(this.#paths, target, sid, { lockWaitMs: this.#io.accessLockWaitMs }) })
+        if ('failed' in given) return { remake: `the sandbox's read entry could not be given ahead (${given.failed}); it is given after the install` }
+        this.#readAheadSid = given.sid
+        return { done: "the sandbox's read entry given to its folder ahead" }
+      },
+    }
   }
 
   /**

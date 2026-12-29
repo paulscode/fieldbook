@@ -616,7 +616,8 @@ export async function reapplyAccess(backend: AclBackend, record: AccessRecord, {
   }
   const withBefore = (project: ProjectRecord): ProjectRecord => (before.has(project) ? { ...project, rootBefore: before.get(project) } : project)
   await save?.({ ...record, projects: record.projects.map(withBefore), reads: withPlannedReads(reads, plan) })
-  const granted = await grantReads(backend, reads, plan)
+  // The read folders are Fieldbook's own: an entry there that DeepSeek Harness's install gave ahead is recorded (grantReads).
+  const granted = await grantReads(backend, reads, plan, { own: readFolders })
   failed.push(...granted.failed)
   const projects: ProjectRecord[] = []
   for (const [at, recorded] of record.projects.entries()) {
@@ -640,14 +641,18 @@ export async function reapplyAccess(backend: AclBackend, record: AccessRecord, {
 /**
  * Uninstall (before setup's elevated step removes the accounts and the group): everything Fieldbook added, taken back;
  * with `owners` (the sandbox accounts' SIDs), what they made in each project is the person's first.
+ * @param keepReads - the read grants not to take back now, which stay in the record: those on Fieldbook's own install
+ * folders, which uninstall removes once the group is gone (windows-setup.ts removeWindowsSandbox). Never a project.
+ * @param timed - told how long each project and each read grant took, for the log.
  * @returns what could not be (the record keeps it).
  */
-export async function removeAllAccess(backend: AclBackend, record: AccessRecord, { owners = [], linked }: { owners?: readonly string[]; linked?: ((path: string) => Promise<LinkedFiles>) | undefined } = {}): Promise<{ readonly record: AccessRecord; readonly failed: readonly string[]; readonly notes: readonly string[] }> {
+export async function removeAllAccess(backend: AclBackend, record: AccessRecord, { owners = [], linked, keepReads = () => false, timed }: { owners?: readonly string[]; linked?: ((path: string) => Promise<LinkedFiles>) | undefined; keepReads?: (path: string) => boolean; timed?: (path: string, ms: number) => void } = {}): Promise<{ readonly record: AccessRecord; readonly failed: readonly string[]; readonly notes: readonly string[] }> {
   const groups = recordedGroupSids(record)
   const failed: string[] = []
   const notes: string[] = []
   const left: ProjectRecord[] = []
   for (const [at, project] of record.projects.entries()) {
+    const started = Date.now()
     // A file another project links stays protected until that one's turn (or for good, where it is left).
     const { keep } = linkedLookups([...record.projects.slice(at + 1), ...left])
     const { knownOriginal } = linkedLookups(record.projects.filter((other) => other !== project))
@@ -656,10 +661,18 @@ export async function removeAllAccess(backend: AclBackend, record: AccessRecord,
     if (removal.failed.length > 0) left.push({ ...project, linked: removal.linked })
     failed.push(...removal.failed)
     notes.push(...(removal.notes ?? []))
+    timed?.(project.real, Date.now() - started)
   }
-  const readProblems = await removeReads(backend, record.reads, groups)
+  const kept = record.reads.filter((entry) => keepReads(entry.path))
+  const taking = record.reads.filter((entry) => !keepReads(entry.path))
+  const readProblems: string[] = []
+  for (const entry of taking) {
+    const started = Date.now()
+    readProblems.push(...(await removeReads(backend, [entry], groups)))
+    timed?.(entry.path, Date.now() - started)
+  }
   failed.push(...readProblems)
-  return { record: { v: 1, projects: left, reads: readProblems.length > 0 ? record.reads : [] }, failed, notes }
+  return { record: { v: 1, projects: left, reads: readProblems.length > 0 ? record.reads : kept }, failed, notes }
 }
 
 export interface WindowsProjectAccessOptions {

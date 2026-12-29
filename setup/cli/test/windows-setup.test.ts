@@ -19,7 +19,7 @@ import { parseWindowsProcesses } from '../src/processes.ts'
 import { bootstrapHolder, LOCK_HOLDER_VARIABLE } from '../src/setup-lock.ts'
 import { windowsBuild, windowsVersionLine, isOnPath } from '../src/system.ts'
 import { userPathScript } from '../src/windows-path.ts'
-import { ACCESS_KEPT_WHY, ACCESS_SKIPPED_BUSY, ACCESS_STALE, ACCESS_STALE_WHY, accessStale, askForWindowsSandbox, grantWindowsReadsAgain, parseSandboxRegistry, removeWindowsSandbox, setUpForPerson, setUpWindowsSandbox } from '../src/windows-setup.ts'
+import { ACCESS_KEPT_WHY, ACCESS_SKIPPED_BUSY, ACCESS_STALE, ACCESS_STALE_WHY, accessStale, askForWindowsSandbox, dshReadAce, grantDshReadAhead, grantWindowsReadsAgain, groupsGone, inOwnInstall, parseSandboxRegistry, readAheadProblem, readAheadScript, recordReadAhead, removeWindowsSandbox, setUpForPerson, setUpWindowsSandbox } from '../src/windows-setup.ts'
 import type { ProgramResult, WindowsSandboxAsk, WindowsSandboxFinding, WindowsSandboxSetup } from '../src/windows-setup.ts'
 
 // npm's install of DeepSeek Harness: the real one, but where a test stands in for it (the order of setup's steps).
@@ -150,10 +150,14 @@ describe('whether the sandbox is set up for this person, from -Check, the record
 
 describe("the sandbox's administrator step (before the install) and step 2, with Windows' programs and calls stood in for", () => {
   let root = ''
+  /** Puts back the working folder a test changed (the runner's Windows path is written in it off Windows). */
+  let cleanupCwd: (() => void) | undefined
   beforeEach(() => {
     root = realpathSync.native(mkdtempSync(join(tmpdir(), 'fieldbook-windows-setup-')))
   })
   afterEach(() => {
+    cleanupCwd?.()
+    cleanupCwd = undefined
     rmSync(root, { recursive: true, force: true })
   })
 
@@ -409,6 +413,36 @@ describe("the sandbox's administrator step (before the install) and step 2, with
     expect(kept.finding).toMatchObject({ kind: 'works', accessSkipped: 'kept', why: ACCESS_KEPT_WHY })
   }
 
+  it('takes off a read entry given ahead for another SID than the group\'s first, even where step 2 then stops short; leaves the group\'s', async () => {
+    const STRAY = 'S-1-5-21-9-9-9-9'
+    // The runner's path is a Windows one (windowsRunnerPath): off Windows, a file of that name in the working folder,
+    // which is the test's own meanwhile.
+    // (On Windows a folder that is the working folder cannot be removed: there it stays where it is.)
+    const cwd = process.cwd()
+    const enter = (): void => {
+      if (process.platform !== 'win32') process.chdir(root)
+    }
+    enter()
+    cleanupCwd = () => process.chdir(cwd)
+    for (const sid of [STRAY, GROUP]) {
+      const { setup, before } = computer({ agent: 'not-running' })
+      const written: string[] = []
+      const backend: AclBackend = {
+        read: async (path) => (path === setup.dshDir ? `D:AI${dshReadAce(sid)}(A;OICIID;FA;;;SY)` : 'D:(A;;FA;;;SY)'),
+        write: async (path, change) => void written.push(`${path} ${change.dacl ?? ''}`),
+      }
+      const { finding } = await setUpWindowsSandbox({ ...setup, env: {}, native: { ...setup.native!, backend: () => backend }, readAheadSid: sid }, { ...before, accountsReady: true })
+      expect(finding).toMatchObject({ kind: 'failed', why: 'USERPROFILE does not say where your profile folder is' })
+      expect(written, sid).toEqual(sid === STRAY ? [`${setup.dshDir} D:AI(A;OICIID;FA;;;SY)`] : [])
+      process.chdir(cwd)
+      rmSync(root, { recursive: true, force: true })
+      mkdirSync(root)
+      enter()
+    }
+    process.chdir(cwd)
+    cleanupCwd = undefined
+  })
+
   it('gives the folders on the way to Node by the real path of the profile, however USERPROFILE spells it (8.3, a junction)', async () => {
     const paths = fieldbookPaths({ FIELDBOOK_HOME: root, USERPROFILE: homedir() }, { platform: process.platform })
     const written = new Map<string, string>()
@@ -476,8 +510,10 @@ describe("setup's order on Windows, with Windows' programs and npm stood in for"
     const ran: string[] = []
     let stdout = ''
     let stderr = ''
+    let offered = false
     vi.mocked(installDsh).mockImplementationOnce((options) => {
       ran.push('npm')
+      offered = options.prepareFolder !== undefined
       options.onProgress?.(10)
       return Promise.reject(new DshInstallError('stood in for: the test stops here'))
     })
@@ -517,13 +553,15 @@ describe("setup's order on Windows, with Windows' programs and npm stood in for"
       runProgram: run,
     })
     const events = stdout.split('\n').filter((line) => line.startsWith('{')).map((line) => JSON.parse(line) as Record<string, unknown>)
-    return { code, ran, events, said: stderr }
+    return { code, ran, events, said: stderr, offered }
   }
 
   // Windows' paths and its scripts' folder: on Windows only (CI's windows job).
   it.runIf(process.platform === 'win32')("asks for the administrator's permission right after step 1's checks, before npm installs DeepSeek Harness", async () => {
-    const { ran, events, said } = await installOnly()
+    const { ran, events, said, offered } = await installOnly()
     expect(ran, said).toEqual(['person -Check', 'reg query', 'elevated -Install', 'person -Store', 'npm'])
+    // The accounts (and their group) are there now: DeepSeek Harness's folder is to get the group's read ahead of npm.
+    expect(offered).toBe(true)
     const at = (match: (event: Record<string, unknown>) => boolean): number => events.findIndex(match)
     const asking = at((event) => event['type'] === 'administrator')
     expect(asking).toBeGreaterThan(at((event) => event['type'] === 'step' && event['step'] === 1))
@@ -532,8 +570,10 @@ describe("setup's order on Windows, with Windows' programs and npm stood in for"
   })
 
   it.runIf(process.platform === 'win32')('where the prompt is answered no (or not in time), says so before the install, which goes on, and that setup again may set it up', async () => {
-    const { ran, events, said } = await installOnly({ elevatedCode: 1223 })
+    const { ran, events, said, offered } = await installOnly({ elevatedCode: 1223 })
     expect(ran, said).toEqual(['person -Check', 'reg query', 'elevated -Install', 'npm'])
+    // No group to give it to: nothing given ahead.
+    expect(offered).toBe(false)
     const sandbox = events.findIndex((event) => event['type'] === 'sandbox')
     expect(events[sandbox]).toEqual({ type: 'sandbox', ok: false, again: true, headline: "Fieldbook's sandbox is not set up: the administrator step did not set it up: the administrator prompt was answered no, or not answered in time, so nothing was changed" })
     expect(sandbox).toBeLessThan(events.findIndex((event) => event['type'] === 'step' && event['step'] === 2))
@@ -789,3 +829,179 @@ describe("uninstall's taking away of the sandbox, with Windows' programs and cal
     expect(ran).not.toContain('elevated with -PersonSid')
   })
 })
+
+describe("DeepSeek Harness's folder given the sandbox's read entry before npm writes into it", () => {
+  const INHERITED = '(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;' + PERSON + ')'
+  const BEFORE = `D:AI${INHERITED}`
+  const AFTER = `D:AI(A;OICI;0x1200a9;;;${GROUP})${INHERITED}`
+
+  it('is the entry reapplyAccess gives there, exactly: read and execute, inherited by everything in it', () => {
+    expect(dshReadAce(GROUP)).toBe(`(A;OICI;0x1200a9;;;${GROUP})`)
+    // .NET writes it with the same mask under its own name (FRFX in SDDL's letters): the same entry.
+    expect(readAheadProblem(BEFORE, `D:AI(A;OICI;FRFX;;;${GROUP})${INHERITED}`, GROUP)).toBeUndefined()
+    expect(readAheadProblem(BEFORE, AFTER, GROUP)).toBeUndefined()
+    // As CI 52408686666 had it: a new folder's DACL without AI, which Windows sets as it writes the entry.
+    expect(readAheadProblem(`D:${INHERITED}`, AFTER, GROUP)).toBeUndefined()
+  })
+
+  it('counts nothing but that entry added: another mask, inheritance, SID, an entry lost or added, or flags changed', () => {
+    expect(readAheadProblem(BEFORE, `D:AI(A;OICI;0x1301bf;;;${GROUP})${INHERITED}`, GROUP)).toMatch(/not the ones before/)
+    expect(readAheadProblem(BEFORE, `D:AI(A;CI;0x1200a9;;;${GROUP})${INHERITED}`, GROUP)).toMatch(/not the ones before/)
+    expect(readAheadProblem(BEFORE, `D:AI(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-4)${INHERITED}`, GROUP)).toMatch(/not the ones before/)
+    expect(readAheadProblem(BEFORE, `D:AI(A;OICI;0x1200a9;;;${GROUP})(A;OICIID;FA;;;SY)`, GROUP)).toMatch(/not the ones before/)
+    expect(readAheadProblem(BEFORE, `D:AI(A;OICI;0x1200a9;;;${GROUP})(A;;FA;;;WD)${INHERITED}`, GROUP)).toMatch(/not the ones before/)
+    expect(readAheadProblem(BEFORE, `D:PAI(A;OICI;0x1200a9;;;${GROUP})${INHERITED}`, GROUP)).toMatch(/flags changed/)
+    expect(readAheadProblem(BEFORE, `D:(A;OICI;0x1200a9;;;${GROUP})${INHERITED}`, GROUP)).toMatch(/flags changed/)
+    // In Windows' order, the entries before kept in theirs: one moved, or the new one after what is inherited, counts.
+    expect(readAheadProblem(BEFORE, `D:AI(A;OICI;0x1200a9;;;${GROUP})(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`, GROUP)).toMatch(/not the ones before/)
+    expect(readAheadProblem(BEFORE, `D:AI${INHERITED}(A;OICI;0x1200a9;;;${GROUP})`, GROUP)).toMatch(/not the ones before/)
+    expect(readAheadProblem(AFTER, AFTER, GROUP)).toBe('it had the entry already')
+    expect(readAheadProblem('D:NO_ACCESS_CONTROL', AFTER, GROUP)).toBe('it has no access control list')
+  })
+
+  it("finds the group by its name as -Check does, and reads the folder's permissions before and after", () => {
+    const script = readAheadScript("C:\\Users\\o'neil\\fb\\dsh\\.0.2.2.partial-0123456789ab")
+    expect(script).toContain("Get-LocalGroup -Name 'fieldbook-sandboxes'")
+    expect(script).toContain("[System.IO.DirectoryInfo]::new('C:\\Users\\o''neil\\fb\\dsh\\.0.2.2.partial-0123456789ab')")
+    expect(script).toContain("[System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit', [System.Security.AccessControl.PropagationFlags]::None")
+  })
+
+  it('records the entry before npm writes, under the access lock, by the final folder; and where it cannot, says so', async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'fieldbook-read-ahead-')))
+    try {
+      const paths = fieldbookPaths({ FIELDBOOK_HOME: root, USERPROFILE: homedir() }, { platform: process.platform })
+      const target = paths.dshDir('0.2.2')
+      mkdirSync(paths.dshFolder, { recursive: true })
+      mkdirSync(paths.stateDir, { recursive: true })
+      writeFileSync(accessRecordFile(paths.stateDir), JSON.stringify({ v: 1, projects: [], reads: [{ path: target, added: ['(A;;0x100080;;;S-1-5-21-1-2-3-4)'] }] }))
+      const answer = () => Promise.resolve({ code: 0, stdout: `sid ${GROUP}\r\nbefore ${BEFORE}\r\nafter ${AFTER}\r\n` })
+      const locked: boolean[] = []
+      const record = async (sid: string): Promise<void> => {
+        await recordReadAhead(paths, target, sid)
+        locked.push(existsSync(accessLockFile(paths.stateDir)))
+      }
+      expect(await grantDshReadAhead(answer, 'C:\\Windows', join(paths.dshFolder, '.0.2.2.partial-0123456789ab'), { record })).toEqual({ sid: GROUP })
+      expect(locked).toEqual([false])
+      expect((JSON.parse(readFileSync(accessRecordFile(paths.stateDir), 'utf8')) as AccessRecord).reads).toEqual([{ path: target, added: ['(A;;0x100080;;;S-1-5-21-1-2-3-4)', dshReadAce(GROUP)] }])
+      // Held by another live process for longer than the wait: not given ahead (the folder is made again).
+      writeFileSync(accessLockFile(paths.stateDir), `${process.pid}\n`)
+      const held = await grantDshReadAhead(answer, 'C:\\Windows', join(paths.dshFolder, '.0.2.2.partial-0123456789ab'), { record: (sid) => recordReadAhead(paths, target, sid, { lockWaitMs: 100 }) })
+      expect(held).toEqual({ failed: expect.stringMatching(/^its entry could not be recorded: /) })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('gives the SID where Windows PowerShell did exactly that, and why not otherwise', async () => {
+    const answer = (code: number | null, stdout: string) => () => Promise.resolve({ code, stdout })
+    expect(await grantDshReadAhead(answer(0, `sid ${GROUP}\r\nbefore ${BEFORE}\r\nafter ${AFTER}\r\n`), 'C:\\Windows', 'C:\\f')).toEqual({ sid: GROUP })
+    expect(await grantDshReadAhead(answer(1, ''), 'C:\\Windows', 'C:\\f')).toEqual({ failed: 'Windows PowerShell did not give it (exit code 1)' })
+    expect(await grantDshReadAhead(answer(0, `sid ${GROUP}\r\nbefore ${BEFORE}\r\nafter ${BEFORE}\r\n`), 'C:\\Windows', 'C:\\f')).toEqual({ failed: expect.stringMatching(/not the ones before/) })
+  })
+})
+
+describe("uninstall's reads on Fieldbook's own install, left until the group is gone", () => {
+  let root = ''
+  beforeEach(() => {
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'fieldbook-windows-own-')))
+  })
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  it("names the versions of Node and DeepSeek Harness and the runner's folder, not the folders on the way", () => {
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: 'C:\\Users\\you\\AppData\\Local\\Fieldbook', USERPROFILE: 'C:\\Users\\you' }, { platform: 'win32' })
+    expect(inOwnInstall(paths, `${paths.dshFolder}\\0.2.2`)).toBe(true)
+    expect(inOwnInstall(paths, `${paths.nodeFolder.toUpperCase()}\\24.22.3\\`)).toBe(true)
+    expect(inOwnInstall(paths, `${paths.dataDir}\\windows`)).toBe(true)
+    expect(inOwnInstall(paths, paths.dshFolder)).toBe(false)
+    expect(inOwnInstall(paths, paths.dataDir)).toBe(false)
+    expect(inOwnInstall(paths, 'C:\\Users\\you')).toBe(false)
+    expect(inOwnInstall(paths, `${paths.dataDir}\\dsh-home`)).toBe(false)
+  })
+
+  it('takes them back after all where the accounts stay (a folder of the person\'s could not be taken back)', async () => {
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: root, USERPROFILE: homedir() }, { platform: process.platform })
+    const dsh = join(paths.dshFolder, '0.2.2')
+    const project = { folder: 'C:\\p', real: 'C:\\p', ids: { groupSid: GROUP, personSid: PERSON, projectSid: 'S-1-4-1-2-2' }, root: [`(A;OICI;0x1301bf;;;${GROUP})`], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }
+    mkdirSync(paths.stateDir, { recursive: true })
+    writeFileSync(accessRecordFile(paths.stateDir), JSON.stringify({ v: 1, projects: [project], reads: [{ path: dsh, added: [dshReadAce(GROUP)] }] }))
+    const order: string[] = []
+    const backend: AclBackend = {
+      read: (path) => (path === 'C:\\p' ? Promise.reject(new Error('access denied')) : Promise.resolve(`D:AI${dshReadAce(GROUP)}(A;OICIID;FA;;;SY)`)),
+      write: (path) => {
+        order.push(path)
+        return Promise.resolve()
+      },
+    }
+    const run = (file: string): Promise<ProgramResult> => Promise.resolve(file.endsWith('reg.exe') ? { code: 0, stdout: `    PersonSid    REG_SZ    ${PERSON}\r\n` } : { code: 0, stdout: '' })
+    const native = { personSid: () => PERSON, groupSid: () => GROUP, accountSids: () => [], backend: () => backend }
+    const say = { ok: () => undefined, warn: () => undefined, note: () => undefined, detail: () => undefined }
+    const removed = await removeWindowsSandbox({ paths, env: {}, run, systemRoot: 'C:\\Windows', dshDir: 'C:\\fb\\dsh', say, native })
+    expect(removed.problems.join(' ')).toMatch(/accounts were left/)
+    // Not in the first pass (the person's folders first), but before this returns.
+    expect(order).toEqual([dsh])
+    expect(removed.done).toContainEqual(expect.stringMatching(/^Took back the sandbox's permissions on Fieldbook's own Node, DeepSeek Harness and runner \(\d+\.\d s\)$/))
+    expect((JSON.parse(readFileSync(accessRecordFile(paths.stateDir), 'utf8')) as AccessRecord).reads).toEqual([])
+  })
+
+  // The scripts are written and run by Windows paths: on Windows only (CI's windows job).
+  // The scripts are written and run by Windows paths: on Windows only (CI's windows job).
+  it.runIf(process.platform === 'win32')('leaves them, not written, only where the elevated step says it removed the group and its SID names nothing now', async () => {
+    const cases = [
+      { name: 'removed', elevatedCode: 0, report: `removed: the group ${'fieldbook-sandboxes'}`, resolves: false, left: true },
+      { name: 'kept', elevatedCode: 0, report: 'kept: the group fieldbook-sandboxes: Fieldbook did not make it', resolves: false, left: false },
+      { name: 'still-there', elevatedCode: 0, report: 'removed: the group fieldbook-sandboxes', resolves: true, left: false },
+      { name: 'answered-no', elevatedCode: 1223, report: '', resolves: true, left: false },
+    ]
+    for (const each of cases) {
+      const paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, each.name), USERPROFILE: homedir() }, { platform: process.platform })
+      const dsh = join(paths.dshFolder, '0.2.2')
+      const project = { folder: 'C:\\p', real: 'C:\\p', ids: { groupSid: GROUP, personSid: PERSON, projectSid: 'S-1-4-1-2-2' }, root: [`(A;OICI;0x1301bf;;;${GROUP})`], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }
+      mkdirSync(paths.stateDir, { recursive: true })
+      writeFileSync(accessRecordFile(paths.stateDir), JSON.stringify({ v: 1, projects: [project], reads: [{ path: dsh, added: [dshReadAce(GROUP)] }] }))
+      const order: string[] = []
+      const backend: AclBackend = {
+        read: (path) => Promise.resolve(path === 'C:\\p' ? `D:(A;OICI;0x1301bf;;;${GROUP})(A;;FA;;;SY)` : `D:AI${dshReadAce(GROUP)}(A;OICIID;FA;;;SY)`),
+        write: (path) => {
+          order.push(path)
+          return Promise.resolve()
+        },
+      }
+      const run = (file: string, args: readonly string[]): Promise<ProgramResult> => {
+        const encoded = args[args.indexOf('-EncodedCommand') + 1]
+        const decoded = encoded === undefined || args.indexOf('-EncodedCommand') === -1 ? '' : Buffer.from(encoded, 'base64').toString('utf16le')
+        if (file.endsWith('reg.exe')) return Promise.resolve({ code: 0, stdout: `    PersonSid    REG_SZ    ${PERSON}\r\n` })
+        if (decoded.includes('WindowsIdentity]::GetCurrent()')) return Promise.resolve({ code: 0, stdout: `${PERSON}\r\n` })
+        if (decoded.includes("$si.Verb = 'runas'")) return Promise.resolve({ code: each.elevatedCode, stdout: '' })
+        // The person's steps: the elevated step's report (and nothing of note from -Forget).
+        return Promise.resolve({ code: 0, stdout: `${each.report}\r\n` })
+      }
+      const asked: string[] = []
+      const native = { personSid: () => PERSON, groupSid: () => GROUP, accountSids: () => [], backend: () => backend, sidResolves: (sid: string) => (asked.push(sid), each.resolves) }
+      const say = { ok: () => undefined, warn: () => undefined, note: () => undefined, detail: () => undefined }
+      const removed = await removeWindowsSandbox({ paths, env: {}, run, systemRoot: 'C:\\Windows', dshDir: 'C:\\fb\\dsh', say, native })
+      if (each.left) {
+        expect(order, each.name).toEqual(['C:\\p'])
+        expect(asked).toEqual([GROUP])
+        expect(removed.done).toContain("Left the entries on Fieldbook's own Node, DeepSeek Harness and runner, which are removed next: the group they named is gone")
+      } else {
+        expect(order, each.name).toEqual(['C:\\p', dsh])
+      }
+    }
+  })
+})
+
+describe('whether the group the reads left name is gone, by its SID', () => {
+  it('is gone only where none of the SIDs names anything now, and never on a guess', () => {
+    const reads = [{ added: [dshReadAce(GROUP)] }, { added: [`(A;;0x100080;;;${GROUP})`] }]
+    const native = (resolves: (sid: string) => boolean) => ({ personSid: () => PERSON, groupSid: () => undefined, accountSids: () => [], backend: () => ({}) as AclBackend, sidResolves: resolves })
+    const asked: string[] = []
+    expect(groupsGone(native((sid) => (asked.push(sid), false)), reads)).toBe(true)
+    expect(asked).toEqual([GROUP])
+    expect(groupsGone(native(() => true), reads)).toBe(false)
+    expect(groupsGone(native(() => { throw new Error('koffi') }), reads)).toBe(false)
+    expect(groupsGone({ ...native(() => false), sidResolves: undefined }, reads)).toBe(false)
+  })
+})
+

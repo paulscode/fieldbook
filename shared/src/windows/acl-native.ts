@@ -123,6 +123,8 @@ interface Native {
   readonly GetTokenInformation: KoffiFunction
   readonly LookupAccountNameW: KoffiFunction
   readonly ConvertSidToStringSidW: KoffiFunction
+  readonly ConvertStringSidToSidW: KoffiFunction
+  readonly LookupAccountSidW: KoffiFunction
   readonly GetSecurityInfo: KoffiFunction
   readonly SetSecurityInfo: KoffiFunction
   readonly ConvertSecurityDescriptorToStringSecurityDescriptorW: KoffiFunction
@@ -281,6 +283,8 @@ function bindings(koffiFolder: string): Native {
     GetTokenInformation: fn(advapi32, 'GetTokenInformation', I, [P, I, P, U, P]),
     LookupAccountNameW: fn(advapi32, 'LookupAccountNameW', I, [S, S, P, P, P, P, P]),
     ConvertSidToStringSidW: fn(advapi32, 'ConvertSidToStringSidW', I, [P, P]),
+    ConvertStringSidToSidW: fn(advapi32, 'ConvertStringSidToSidW', I, [S, P]),
+    LookupAccountSidW: fn(advapi32, 'LookupAccountSidW', I, [P, P, P, P, P, P, P]),
     GetSecurityInfo: fn(advapi32, 'GetSecurityInfo', U, [P, I, U, P, P, P, P, P]),
     SetSecurityInfo: fn(advapi32, 'SetSecurityInfo', U, [P, I, U, P, P, P, P]),
     ConvertSecurityDescriptorToStringSecurityDescriptorW: fn(advapi32, 'ConvertSecurityDescriptorToStringSecurityDescriptorW', I, [P, U, U, P, P]),
@@ -361,6 +365,34 @@ function sidText(native: Native, sid: unknown): string {
 /** The SID of a local group of this computer (never a domain's of the same name). */
 export function localGroupSid(koffiFolder: string, name: string): string {
   return localSid(koffiFolder, name, SidTypeAlias)
+}
+
+/** LookupAccountSidW's answer for a SID that names no account or group (ERROR_NONE_MAPPED). */
+const ERROR_NONE_MAPPED = 1332
+
+/**
+ * Whether a SID still names an account or a group on this computer (LookupAccountSidW). `false` only where Windows
+ * says it names none (ERROR_NONE_MAPPED): any other failure is taken for "it may", so that a caller that leaves
+ * something to a SID only once it is gone never does so on a guess.
+ */
+export function sidResolves(koffiFolder: string, sid: string): boolean {
+  const native = bindings(koffiFolder)
+  const out = Buffer.alloc(8)
+  check(native, `ConvertStringSidToSidW (${sid})`, native.ConvertStringSidToSidW(sid, out))
+  const pointer = pointerAt(out)
+  try {
+    const name = Buffer.alloc(512)
+    const nameSize = Buffer.alloc(4)
+    nameSize.writeUInt32LE(256, 0)
+    const domain = Buffer.alloc(512)
+    const domainSize = Buffer.alloc(4)
+    domainSize.writeUInt32LE(256, 0)
+    const use = Buffer.alloc(4)
+    if (native.LookupAccountSidW(null, pointer, name, nameSize, domain, domainSize, use) !== 0) return true
+    return (native.GetLastError() as number) !== ERROR_NONE_MAPPED
+  } finally {
+    native.LocalFree(pointer)
+  }
 }
 
 /** The SID of a local account of this computer, or undefined when there is none of that name. */

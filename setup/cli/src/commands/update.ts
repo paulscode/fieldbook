@@ -19,9 +19,9 @@ import { parseArgs, UsageError } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, nodeFilesSha256, readLauncher, readOwnPin } from '../core.ts'
-import { checkDshInstall, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
+import { DshInstallError, inspectDshInstall, installDsh, removeLeftovers, writeDshStats } from '../install-dsh.ts'
 import { checkNodeFiles, nodeDirOf } from '../node-files.ts'
-import { ACCESS_SKIPPED_BUSY, ACCESS_SKIPPED_FIX, ACCESS_SKIPPED_LOCKED, grantWindowsReadsAgain, installRunner } from '../windows-setup.ts'
+import { ACCESS_SKIPPED_BUSY, ACCESS_SKIPPED_FIX, ACCESS_SKIPPED_LOCKED, grantDshReadAhead, grantWindowsReadsAgain, installRunner, recordReadAhead, runProgram } from '../windows-setup.ts'
 import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
 import { processSignals } from '../signals.ts'
 import { Report, tilde } from '../report.ts'
@@ -145,8 +145,15 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
 
   // DeepSeek Harness.
   const root = paths.dshDir(pin.dsh.version)
-  const dshProblems = await checkDshInstall(root, core.pinDir, pin.dsh.version)
+  // What a stopped install left, first: an install a failed rename back left set aside is put back before the check.
+  if (!dryRun) await removeLeftovers(paths)
+  // Every file read again (the deep check), not only their stats: update is what doctor says to run where an install
+  // is not whole, doctor --deep's finding included.
+  const dshCheck = await inspectDshInstall(root, core.pinDir, pin.dsh.version, { deep: true })
+  const dshProblems = dshCheck.problems
   if (dshProblems.length === 0) {
+    // The stats for the routine checks, where they are not kept yet (an install of an older Fieldbook) or no longer fit.
+    if (dshCheck.stats !== undefined && !dryRun) await writeDshStats(root, dshCheck.stats)
     report.ok(`DeepSeek Harness ${pin.dsh.version}, whole`)
   } else if (dryRun) {
     report.note(`Would install DeepSeek Harness ${pin.dsh.version} again: ${dshProblems.join(' ')}`)
@@ -156,12 +163,22 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
       report.fail('A session is running in the agent, which runs DeepSeek Harness, so it was not replaced.', 'Run fieldbook update again when the session has finished.')
       return EXIT.failed
     }
-    await removeLeftovers(paths)
+    // Windows: the new folder given the sandbox group's read entry before npm writes into it, as setup does (setup.ts
+    // #readAhead), and so not written into each of its files after.
+    const windowsSandbox = install.sandbox !== null && isWindowsSandboxRecord(install.sandbox)
+    let readAheadSid: string | undefined
+    const prepareFolder = async (folder: string): Promise<{ readonly done: string } | { readonly remake: string }> => {
+      const systemRoot = env['SystemRoot'] !== undefined && /^[A-Za-z]:\\/.test(env['SystemRoot']) ? env['SystemRoot'] : 'C:\\Windows'
+      const given = await grantDshReadAhead(io.runProgram ?? runProgram, systemRoot, folder, { record: (sid) => recordReadAhead(paths, root, sid, { lockWaitMs: io.accessLockWaitMs }) })
+      if ('failed' in given) return { remake: given.failed }
+      readAheadSid = given.sid
+      return { done: "the sandbox's read entry given to its folder ahead" }
+    }
     try {
-      await installDsh({ paths, pinDir: core.pinDir, version: pin.dsh.version, nodePath: install.node.path, env, onOutput: () => undefined })
+      await installDsh({ paths, pinDir: core.pinDir, version: pin.dsh.version, nodePath: install.node.path, env, onOutput: () => undefined, ...(windowsSandbox ? { prepareFolder } : {}) })
     } catch (error) {
       if (!(error instanceof DshInstallError)) throw error
-      report.fail(`DeepSeek Harness could not be installed: ${error.message}`, 'Check the network connection to registry.npmjs.org, then run fieldbook update again.')
+      report.fail(`DeepSeek Harness could not be installed: ${error.message}`, error.inUseFix ?? 'Check the network connection to registry.npmjs.org, then run fieldbook update again.')
       return EXIT.install
     }
     say(report, false, `DeepSeek Harness ${pin.dsh.version}`, repaired)
@@ -169,13 +186,15 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
     // install: given again (with the rest of the sandbox's permissions, as setup gives them each run). The agent was
     // stopped before the install, and is stopped again, or found not running, right before: the person may have
     // started it meanwhile, and its supervisor changes the same permissions and record (StopAgentFirst).
-    if (install.sandbox !== null && isWindowsSandboxRecord(install.sandbox)) {
+    if (windowsSandbox) {
       // A supervisor that did not answer (busy giving a big folder its permissions, say) is not taken for none.
       const stopAgent = async (): Promise<'stopped' | 'busy'> => ((await stopIfIdle(paths, report)) && !(await supervisorAlive(paths).catch(() => true)) ? 'stopped' : 'busy')
-      const regranted = await grantWindowsReadsAgain(paths, env, { nodeDir: paths.nodeDir(install.node.version), dshDir: root }, { stopAgent, native: io.windowsNative?.(windowsKoffiFolder(root)), lockWaitMs: io.accessLockWaitMs })
+      const regranted = await grantWindowsReadsAgain(paths, env, { nodeDir: paths.nodeDir(install.node.version), dshDir: root }, { stopAgent, native: io.windowsNative?.(windowsKoffiFolder(root)), lockWaitMs: io.accessLockWaitMs, readAheadSid })
+      // Where its read entry was given with the install (recorded then), the sandbox may read it whatever came after.
+      const readable = readAheadSid !== undefined
       if (regranted === 'done') report.ok("The sandbox may read DeepSeek Harness again")
-      else if (regranted === 'busy' || regranted === 'locked') report.warn(`${regranted === 'busy' ? ACCESS_SKIPPED_BUSY : ACCESS_SKIPPED_LOCKED} Until they are, the sandbox may not read the DeepSeek Harness just installed.`, ACCESS_SKIPPED_FIX)
-      else report.warn(`The sandbox may not read the DeepSeek Harness just installed: ${regranted.failed}`, 'Run fieldbook setup again: it gives the sandbox its permissions anew.')
+      else if (regranted === 'busy' || regranted === 'locked') report.warn(`${regranted === 'busy' ? ACCESS_SKIPPED_BUSY : ACCESS_SKIPPED_LOCKED} ${readable ? 'The sandbox may read the DeepSeek Harness just installed (its read was given with the install); the rest waits.' : 'Until they are, the sandbox may not read the DeepSeek Harness just installed.'}`, ACCESS_SKIPPED_FIX)
+      else report.warn(readable ? `Some of the sandbox's permissions were not given again (it may read the DeepSeek Harness just installed: its read was given with the install): ${regranted.failed}` : `The sandbox may not read the DeepSeek Harness just installed: ${regranted.failed}`, 'Run fieldbook setup again: it gives the sandbox its permissions anew.')
     }
   }
 

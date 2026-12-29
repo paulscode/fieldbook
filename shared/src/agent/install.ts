@@ -97,12 +97,12 @@ export const DSH_DOWNLOAD = 'about 300 MB to download, under 1 GB on disk, about
 
 /**
  * The same, for this system: on Windows npm writes its files far more slowly. On GitHub's runners npm takes 5 to 7.5
- * minutes for its 39,000 files, and 5.2 to 8.5 with the list of its files and the sandbox's read access (CI
- * 52410311640 and 52410322498, Defender off there); with Defender scanning each file, as on a person's computer, it
- * takes longer. So it says five to ten minutes there.
+ * minutes for its 39,000 files (CI 52410311640 and 52410322498, Defender off there); on a Windows Server 2019 VM with
+ * Defender on, 3.5 (the owner's run, 2026-12-29); the list of its files, their stats and the sandbox's read access
+ * add under 10 s. So it says four to eight minutes there.
  */
 export function dshDownload(platform: NodeJS.Platform = process.platform): string {
-  return platform === 'win32' ? 'about 300 MB to download, under 1 GB on disk, five to ten minutes' : DSH_DOWNLOAD
+  return platform === 'win32' ? 'about 300 MB to download, under 1 GB on disk, four to eight minutes' : DSH_DOWNLOAD
 }
 
 /**

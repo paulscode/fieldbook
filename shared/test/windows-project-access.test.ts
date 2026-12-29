@@ -3107,3 +3107,55 @@ describe('the access lock, across processes (SEC4)', () => {
     expect(opened).toEqual([])
   })
 })
+
+describe("the reads of Fieldbook's own folders: given ahead of DeepSeek Harness's install, left at uninstall", () => {
+  const home = 'C:\\Users\\you'
+  const data = `${home}\\AppData\\Local\\Fieldbook\\data`
+  const dsh = `${data}\\dsh\\0.2.2`
+  const node = `${data}\\node\\24.22.3`
+  const READ = `(A;OICI;0x1200a9;;;${GROUP})`
+  const folders = (extra: Record<string, string> = {}): Record<string, string> => {
+    const all: Record<string, string> = {}
+    for (const path of [home, `${home}\\AppData`, `${home}\\AppData\\Local`, `${home}\\AppData\\Local\\Fieldbook`, data, `${data}\\dsh`, `${data}\\node`, dsh, node]) all[path] = BEFORE
+    return { ...all, ...extra }
+  }
+
+  it("records the entry DeepSeek Harness's folder was given before npm wrote into it, and writes nothing there", async () => {
+    // As grantDshReadAhead leaves it: the entry of its own, and what it inherits.
+    const backend = memoryBackend(folders({ [dsh]: `D:AI${READ}(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})` }))
+    const written: string[] = []
+    const watched: AclBackend = { ...backend, write: async (path, change) => { written.push(path); await backend.write(path, change) } }
+    const { record, failed } = await reapplyAccess(watched, { v: 1, projects: [], reads: [] }, { groupSid: GROUP, personSid: PERSON, home, readFolders: [node, dsh] })
+    expect(failed).toEqual([])
+    expect(written).not.toContain(dsh)
+    expect(written).toContain(node)
+    // Recorded as Fieldbook's, as one given after the install would be: uninstall takes it back, doctor counts it.
+    expect(record.reads.find((entry) => entry.path === dsh)?.added).toEqual([READ])
+    expect(record.reads.find((entry) => entry.path === node)?.added).toEqual([READ])
+  })
+
+  it("leaves a matching entry on a folder of the person's unrecorded: theirs, not Fieldbook's", async () => {
+    const { grantReads, ace, RIGHTS } = await import('../src/windows/acl.ts')
+    const backend = memoryBackend({ 'C:\\tools': `D:AI${READ}(A;OICIID;FA;;;SY)` })
+    const granted = await grantReads(backend, [], [{ path: 'C:\\tools', aces: [ace('A', ['OI', 'CI'], RIGHTS.readExecute, GROUP)] }], { own: [dsh] })
+    expect(granted.reads).toEqual([{ path: 'C:\\tools', added: [] }])
+  })
+
+  it('at uninstall, takes back every project and the other reads, and leaves the reads kept, in the record', async () => {
+    const backend = memoryBackend(folders({ [PROJECT]: `D:AI(A;OICI;0x1301bf;;;${GROUP})(A;OICIID;FA;;;SY)`, [dsh]: `D:AI${READ}(A;OICIID;FA;;;SY)`, [home]: `D:AI(A;;0x100080;;;${GROUP})(A;OICIID;FA;;;SY)` }))
+    const written: string[] = []
+    const watched: AclBackend = { ...backend, write: async (path, change) => { written.push(path); await backend.write(path, change) } }
+    const project = { folder: PROJECT, real: PROJECT, ids: { groupSid: GROUP, personSid: PERSON, projectSid: 'S-1-4-1-2-2' }, root: [`(A;OICI;0x1301bf;;;${GROUP})`], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }
+    const reads = [{ path: home, added: [`(A;;0x100080;;;${GROUP})`] }, { path: dsh, added: [READ] }]
+    const times: string[] = []
+    const removed = await removeAllAccess(watched, { v: 1, projects: [project], reads }, { keepReads: (path) => path === dsh, timed: (path) => times.push(path) })
+    expect(removed.failed).toEqual([])
+    expect(written).toContain(PROJECT)
+    expect(written).toContain(home)
+    expect(written).not.toContain(dsh)
+    expect(backend.state.get(dsh)).toContain(READ)
+    expect(backend.state.get(PROJECT)).not.toContain(GROUP)
+    expect(removed.record).toEqual({ v: 1, projects: [], reads: [{ path: dsh, added: [READ] }] })
+    expect(times).toEqual([PROJECT, home])
+  })
+})

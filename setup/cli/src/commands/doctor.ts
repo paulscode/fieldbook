@@ -86,16 +86,19 @@ const BOOTSTRAP = process.platform === 'win32' ? 'setup.cmd' : 'setup.sh'
 
 export const DOCTOR_HELP = `fieldbook doctor: check everything Fieldbook needs, one line each, with what to do about what is not right
 
-Usage: fieldbook doctor [--report] [--json] [--question]
+Usage: fieldbook doctor [--report] [--json] [--question] [--deep]
 
   --report    also write it, with the token and other secrets taken out, to a file in Fieldbook's state folder
               (to attach to an issue), and print where
   --json      print the checks as JSON instead
   --question  also put a short question to the server through the agent, as setup does, and say how long the
               answer took; never while a session of this computer is running
+  --deep      read every file of DeepSeek Harness again against its list (minutes on Windows), not only what the
+              file system says of each
 
 Whether Node and DeepSeek Harness are whole is told by the lists of their files made when they were installed: they
-find damage, not a change made by a program running as you, which could change a list too.
+find damage, not a change made by a program running as you, which could change a list too. Without --deep, a file of
+DeepSeek Harness is read again only where its size, its times or its file ID are not as they were.
 
 Exit code 0 when everything that matters works (lines marked ! are worth a look, but do not count); 1 when
 something does not; 3 when Fieldbook is not set up on this computer.
@@ -110,13 +113,13 @@ export interface DoctorCheck {
 }
 
 export async function doctorCommand(argv: readonly string[], io: Io): Promise<number> {
-  const args = parseArgs(argv, ['report', 'json', 'question', 'help'])
+  const args = parseArgs(argv, ['report', 'json', 'question', 'deep', 'help'])
   if (args.flags.has('help')) {
     io.out(DOCTOR_HELP)
     return EXIT.ok
   }
   const paths = pathsOf(io)
-  const found = await runChecks(io, paths, { question: args.flags.has('question') })
+  const found = await runChecks(io, paths, { question: args.flags.has('question'), deep: args.flags.has('deep') })
   const notSetUp = found.checks.some((check) => check.id === 'not-set-up')
   const failed = found.checks.some((check) => check.mark === 'fail')
   if (args.flags.has('json')) {
@@ -147,6 +150,8 @@ function check(id: string, mark: Mark, headline: string, ...lines: readonly stri
 /** What runChecks takes besides the command line's choices. */
 export interface CheckOptions {
   readonly question: boolean
+  /** Read every file of DeepSeek Harness again against its list (checkDshInstall's deep check). */
+  readonly deep?: boolean
   /** Which network file system a folder is on (networkFileSystemOf, by default): tests stand in for a network one. */
   readonly fileSystemOf?: (folder: string) => Promise<string | undefined>
 }
@@ -181,7 +186,7 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
   }
 
   const pin = await readOwnPin(coreSource(io.script).pinDir).catch(() => undefined)
-  if (install !== undefined) checks.push(await installCheck(install, pin))
+  if (install !== undefined) checks.push(await installCheck(install, pin, options.deep === true))
   else if (checks.length === 0) {
     checks.push(check('install', 'fail', `Fieldbook is not installed here: ${tilde(paths.installJson, env)} is missing, so the privacy check and the sandbox cannot be checked.`, `Run ${BOOTSTRAP} from Fieldbook's release bundle, or fieldbook setup.`))
   }
@@ -326,7 +331,7 @@ function reachCheck(install: InstallRecord, platform: 'darwin' | 'win32'): Docto
 }
 
 /** Node and dsh: there, the pinned versions, whole; the pin files the core was built with; and the guard plugin. */
-async function installCheck(install: InstallRecord, pin: PinJson | undefined): Promise<DoctorCheck> {
+async function installCheck(install: InstallRecord, pin: PinJson | undefined, deep: boolean): Promise<DoctorCheck> {
   const problems: string[] = []
   const fixes = new Set<string>()
   if (pin === undefined) {
@@ -348,9 +353,10 @@ async function installCheck(install: InstallRecord, pin: PinJson | undefined): P
     problems.push(`DeepSeek Harness is ${install.dsh.version}, and this Fieldbook is pinned to ${pin.dsh.version}.`)
     fixes.add('Run fieldbook update: it installs the DeepSeek Harness this Fieldbook is pinned to.')
   }
-  const dshProblems = await checkDshInstall(install.dsh.root, install.core.pin, install.dsh.version).catch((error: unknown) => [messageOf(error)])
+  const dshProblems = await checkDshInstall(install.dsh.root, install.core.pin, install.dsh.version, process.platform, { deep }).catch((error: unknown) => [messageOf(error)])
   if (dshProblems.length > 0) {
     problems.push(`DeepSeek Harness is not whole: ${dshProblems.join(' ')}`)
+    // update reads every file (as --deep does), so it finds what this found.
     fixes.add('Run fieldbook update: it installs it again.')
   }
   // The guard plugin dsh loads, exactly as built: the agent does not start without it (checkGuardPlugin).
@@ -363,7 +369,7 @@ async function installCheck(install: InstallRecord, pin: PinJson | undefined): P
   if (nodeProblems === undefined) {
     return check('install', 'warn', `Installed as pinned: ${installed}. Whether Node is whole cannot be told: ${nodeDir} has no list of its files, which ${BOOTSTRAP} writes when it unpacks Node.`, `Run ${BOOTSTRAP} from Fieldbook's release bundle again: it unpacks Node anew, with the list.`)
   }
-  return check('install', 'ok', `Installed as pinned, and whole: ${installed}`)
+  return check('install', 'ok', `Installed as pinned, and whole${deep ? ' (every file of DeepSeek Harness read again)' : ''}: ${installed}`)
 }
 
 /**

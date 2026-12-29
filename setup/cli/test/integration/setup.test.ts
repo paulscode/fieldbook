@@ -183,6 +183,9 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
       expect(again.stdout, again.stdout).toMatch(/\nNothing changed: Fieldbook was already set up like this(\.|, but for (a socket|\d+ sockets) more that the sandbox hides from the next command on\.)\n/)
       expect(again.stdout).not.toContain('Wrote ')
       expect(again.stdout).not.toContain('Stopped the agent')
+      // DeepSeek Harness told whole by its files' stats, kept at its install: no file read again.
+      const log = readFileSync(join(paths().stateDir, 'setup.log'), 'utf8')
+      expect(log.split('\n').filter((line) => line.includes('DeepSeek Harness checked ')).at(-1)).toMatch(/DeepSeek Harness checked by its files' stats, 0 of \d+ read again: \d+\.\d s$/)
     } finally {
       await Promise.all(sockets.map((each) => new Promise((resolve) => each.close(resolve))))
     }

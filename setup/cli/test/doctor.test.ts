@@ -104,6 +104,9 @@ describe('fieldbook doctor', () => {
     const help = io()
     expect(await main(['doctor', '--help'], help)).toBe(EXIT.ok)
     expect(help.stdout).toBe(DOCTOR_HELP)
+    // --deep is one of its options (read every file of DeepSeek Harness), not a mistake on the command line.
+    expect(DOCTOR_HELP).toMatch(/\n {2}--deep {6}read every file of DeepSeek Harness again against its list/)
+    expect(await main(['doctor', '--deep'], io())).toBe(EXIT.notSetUp)
   })
 
   it('says Fieldbook is installed and not connected where setup --install-only ran, and checks the rest', async () => {

@@ -175,7 +175,7 @@ What is different on Windows:
   `fieldbook-sandboxes`, never as you: they can write only in the session's folder, cannot read your profile
   (Fieldbook's token included), and reach the network only through Fieldbook's proxy. Making those accounts and
   Windows' network filters for them needs an administrator, once: Windows asks for that permission (UAC) at the end
-  of step 1, before DeepSeek Harness is installed (which takes five to ten minutes on Windows), so stay for it. If you
+  of step 1, before DeepSeek Harness is installed (which takes four to eight minutes on Windows), so stay for it. If you
   are not an administrator, someone who is types their password there. Setup asks again only when
   something of the sandbox is missing or not as it made it: an account or their group removed or made anew, or the
   passwords Windows keeps for you gone. The accounts are hidden from the sign-in screen; you see them in Settings →
@@ -1222,6 +1222,14 @@ the agent, a proxy, free space, and git. A line marked ✗ says what to do; a li
 stop anything. `fieldbook doctor --question` also asks the server a short question and says how long it took (never
 while a session runs).
 
+Doctor tells that DeepSeek Harness is whole by what the file system says of each of its files (size, times, file ID),
+as they were when it was installed, and reads again only a file where those differ: it reads no file's contents
+otherwise, which is what took minutes on Windows, where Defender looks at each of its 95,000 files as it is read.
+That finds an install that is broken or partial, not a file rewritten on purpose to the same size with its times set
+back, nor damage the disk did in place. `fieldbook doctor --deep` reads
+every file again against the list made at install; `fieldbook update` always does. `fieldbook setup`, run again,
+checks it as doctor does.
+
 `fieldbook doctor --report` writes the same to a file in `~/.local/state/fieldbook/` and prints where. The token and
 other secrets are taken out, so you can attach it to an issue; look it over first anyway.
 
@@ -1240,8 +1248,8 @@ The token is taken out of every log.
 ## Updating
 
 **To check and repair the install you have**, run `fieldbook update` (or **Fieldbook: Check and Repair Fieldbook's
-Agent**). It checks every file of Node, DeepSeek Harness and Fieldbook's core against what was installed, and installs
-again what is missing or damaged.
+Agent**). It reads every file of Node, DeepSeek Harness and Fieldbook's core again against what was installed, and
+installs again what is missing or damaged.
 
 **To move to a new release of Fieldbook**, run `./setup.sh` from the new release's setup bundle, then install the new
 release's extension. Setup installs the new DeepSeek Harness beside the old one. `fieldbook update` does not move to
@@ -1275,7 +1283,11 @@ is a change to the system: it stays, and uninstall says how to remove it.
 
 On Windows it also takes back what Fieldbook gave the sandbox on each folder you opened (the files its accounts made
 there become yours), then removes the sandbox's accounts, their group and Windows' network filters for them, which
-needs an administrator again: Windows asks once. It takes `%LOCALAPPDATA%\Fieldbook\bin` off your PATH. If Windows
+needs an administrator again: Windows asks once. The sandbox's read access to Fieldbook's own Node and DeepSeek
+Harness is not taken back file by file: they are removed right after, and once the group is gone (Windows' step says
+it removed it, and its SID names nothing any more) its entries let no one in. Where the group stays (Windows' prompt
+answered no, the group was kept, or the accounts are another person's), uninstall takes that read access back
+after Windows' step, before it goes on. It takes `%LOCALAPPDATA%\Fieldbook\bin` off your PATH. If Windows
 still has an account's profile in use, uninstall says so and removes nothing more: restart Windows, then run it again.
 
 Then remove the extension in VS Code's Extensions view. Fieldbook's uninstall does not touch VS Code, so your

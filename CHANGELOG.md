@@ -9,6 +9,22 @@ The first release, for Linux on x86-64 and arm64 and for macOS 13.5 or newer, an
 preview (Windows 10 1809 or later too, tested through Windows Server 2019), with DeepSeek Harness 0.2.2-rc.5 on Node 24.22.3. The setup bundle for Linux and macOS is
 `fieldbook-setup-0.1.0-unix.tar.gz`; Windows' is `fieldbook-setup-0.1.0-windows.zip`.
 
+- **Faster checks and installs on Windows:** setup run again and doctor tell that DeepSeek Harness is whole by each
+  file's size, times and file ID (inode and change time on Linux and macOS), kept beside the list of its files at
+  install, and read again only a file where those differ, so no file's contents are read where nothing changed:
+  2.3 to 4 s on CI's Windows runners (reading every file took 8 to 11 s there, and 240 to 319 s on Windows with
+  Defender looking at each). `fieldbook doctor --deep` reads every file, as `fieldbook update` always does; an install
+  made by an earlier build is read in full once, then checked the quick way. Setup gives DeepSeek Harness's new folder
+  the sandbox's read entry before npm writes into it, so its files inherit it as they are made: the grants after the
+  install take 0.2 to 0.4 s on CI, where writing the entry into each of its 95,000 files afterwards took 32 to 64 s.
+  And uninstall no longer takes that read access back file by file before deleting the files (27 to 40 s of its
+  take-back on CI): it leaves it until the sandbox's group is removed (its SID checked to name nothing any more),
+  after which the entries let no one in; where the group stays, it still takes it back, now after the step that
+  removes the accounts and before it goes on. The folders you opened are always taken back first. Where
+  setup or update replaces DeepSeek Harness with an install of the same version (one that was not whole, or a pin
+  that changes its packages but not its version) while a VS Code window or the agent holds it, they say so, and what
+  to do (close VS Code, `fieldbook agent stop`), before npm runs, and leave the install there as it was, where before
+  setup stopped with an unexpected error.
 - **macOS:** setup installs on Apple silicon (also from a terminal under Rosetta) and Intel, from the same bundle, and
   records macOS's own sandbox (Seatbelt, with Fieldbook's profile) once it has checked that it holds; doctor and
   uninstall run there too (tested end to end on GitHub's macOS runners). Undo and attaching a file work there too, through

@@ -2388,15 +2388,25 @@ export function readPlan(home: string, folders: readonly string[], groupSid: str
   return [...plan.values()]
 }
 
-/** Grant reads (readPlan), adding to what was recorded. @returns the new record's reads, and what failed. */
-export async function grantReads(backend: AclBackend, reads: readonly PathRecord[], plan: readonly { readonly path: string; readonly aces: readonly Ace[] }[]): Promise<{ readonly reads: PathRecord[]; readonly failed: string[] }> {
+/**
+ * Grant reads (readPlan), adding to what was recorded. @returns the new record's reads, and what failed.
+ * @param own - Fieldbook's own folders among the plan's (its Node, DeepSeek Harness and the runner's folder: never the
+ * person's): there an explicit entry of the plan's that is there already is recorded as added too. Setup gives
+ * DeepSeek Harness's folder its entry before npm writes into it (install-dsh.ts, prepareFolder), so that each file
+ * inherits it as it is made rather than all 95,000 being written again here; that entry is Fieldbook's, and is taken
+ * back as one added here would be. On a folder of the person's, an entry that was there is theirs, and stays.
+ */
+export async function grantReads(backend: AclBackend, reads: readonly PathRecord[], plan: readonly { readonly path: string; readonly aces: readonly Ace[] }[], { own = [] }: { readonly own?: readonly string[] } = {}): Promise<{ readonly reads: PathRecord[]; readonly failed: string[] }> {
   const byPath = new Map(reads.map((entry) => [entry.path.toLowerCase(), entry]))
+  const ours = new Set(own.map((folder) => trimmed(folder).toLowerCase()))
   const failed: string[] = []
   for (const step of plan) {
     try {
       const { added } = await addToPath(backend, step.path, step.aces, undefined, { exactIfFlat: true })
       const earlier = byPath.get(step.path.toLowerCase())
-      byPath.set(step.path.toLowerCase(), { path: step.path, added: unique([...(earlier?.added ?? []), ...added]) })
+      // Once addToPath has written, every entry of the step is there as an explicit one: added now, or already.
+      const recorded = ours.has(trimmed(step.path).toLowerCase()) ? step.aces.map((entry) => entry.raw) : added
+      byPath.set(step.path.toLowerCase(), { path: step.path, added: unique([...(earlier?.added ?? []), ...recorded]) })
     } catch (error) {
       failed.push(`${step.path}: ${error instanceof Error ? error.message : String(error)}`)
     }

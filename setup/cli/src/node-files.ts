@@ -16,21 +16,34 @@ export const NODE_SUMS = '.fieldbook-sha256sums'
 
 /**
  * The list of a folder's files as setup.sh writes it: for each regular file below it (links and folders left out, and
- * `leaveOut`, a list's own name), `<SHA-256>  ./<path>`, sorted by path, byte by byte.
+ * `leaveOut`, a list's own name, or the names of the lists kept there), `<SHA-256>  ./<path>`, sorted by path, byte by
+ * byte.
  */
-export async function filesList(folder: string, leaveOut: string = NODE_SUMS): Promise<string> {
+export async function filesList(folder: string, leaveOut: string | readonly (string | RegExp)[] = NODE_SUMS): Promise<string> {
+  const files = await filesIn(folder, leaveOut)
+  const sums = await sha256Of(files.map((file) => join(folder, file)))
+  return files.map((file, index) => `${sums[index] ?? ''}  ${file}\n`).join('')
+}
+
+/**
+ * The regular files below a folder as filesList names them (`./<path>`, sorted by path, byte by byte), but for those
+ * left out at its top: by name, or by a pattern a name at the top matches whole.
+ */
+export async function filesIn(folder: string, leaveOut: string | readonly (string | RegExp)[] = NODE_SUMS): Promise<string[]> {
+  const rules = typeof leaveOut === 'string' ? [leaveOut] : leaveOut
+  const names = new Set(rules.filter((rule): rule is string => typeof rule === 'string'))
+  const patterns = rules.filter((rule): rule is RegExp => typeof rule !== 'string')
+  const left = { has: (path: string): boolean => names.has(path) || (!path.includes('/') && patterns.some((pattern) => pattern.test(path))) }
   const files: string[] = []
   const walk = async (inside: string): Promise<void> => {
     for (const entry of await readdir(join(folder, inside), { withFileTypes: true })) {
       const path = inside === '' ? entry.name : posix.join(inside, entry.name)
       if (entry.isDirectory()) await walk(path)
-      else if (entry.isFile() && path !== leaveOut) files.push(`./${path}`)
+      else if (entry.isFile() && !left.has(path)) files.push(`./${path}`)
     }
   }
   await walk('')
-  files.sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)))
-  const sums = await sha256Of(files.map((file) => join(folder, file)))
-  return files.map((file, index) => `${sums[index] ?? ''}  ${file}\n`).join('')
+  return files.sort((one, other) => Buffer.compare(Buffer.from(one), Buffer.from(other)))
 }
 
 /** A worker's code: the SHA-256 of each file it is given, or '' for one it cannot read. */
@@ -169,7 +182,7 @@ export function nodeDirOf(nodePath: string, platform: NodeJS.Platform = process.
 }
 
 /** A file's SHA-256: read whole when small, as most are, and streamed otherwise. `undefined` when it cannot be read. */
-async function sha256OfFile(file: string): Promise<string | undefined> {
+export async function sha256OfFile(file: string): Promise<string | undefined> {
   try {
     const { size } = await stat(file)
     if (size <= 4 * 1024 * 1024) return createHash('sha256').update(await readFile(file)).digest('hex')

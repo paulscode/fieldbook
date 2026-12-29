@@ -266,8 +266,10 @@ if ($connected) {
   # setup.log, with the time each part of DeepSeek Harness's install took (and, through first-run.mjs, setup.txt has
   # each line setup said with its time); uninstall takes it away.
   Copy-Item -LiteralPath (Join-Path $root 'state\setup.log') -Destination (Join-Path $logs 'setup-log.txt') -Force -ErrorAction SilentlyContinue
-  $npmTimes = @(Get-Content -LiteralPath (Join-Path $logs 'setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '\| (npm ci|the installed packages|the list of its|moved into place).*: [\d.]+ s$' } | ForEach-Object { $_.Trim(' ', '|') })
+  $npmTimes = @(Get-Content -LiteralPath (Join-Path $logs 'setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '\| (npm ci|the installed packages|the list of its|their stats kept|moved into place|the sandbox.s read entry|its folder prepared|the sandbox.s permissions given).*: [\d.]+ s$' } | ForEach-Object { $_.Trim(' ', '|') })
   Note "DeepSeek Harness's install: $($npmTimes -join '; ')"
+  $remade = @(Get-Content -LiteralPath (Join-Path $logs 'setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'folder made again: ' } | ForEach-Object { $_.Trim(' ', '|') })
+  if ($remade.Count -gt 0) { Note "DeepSeek Harness's install: $($remade -join '; ')" }
   $said = Log 'setup'
   if ($said -notmatch 'Your server answered in') { Fail 'setup did not say that the server answered' }
   if ($said -notmatch 'Set up the sandbox') { Fail 'setup did not say that it set up the sandbox' }
@@ -1497,6 +1499,9 @@ if ($live) {
   $code = Step 'setup-again' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--server', $Server, '--token-file', $Token, '--yes') -Timed
   if ($code -ne 0) { Fail "setup, run again, ended with exit code $code" }
   if ((Log 'setup-again') -notmatch 'Nothing changed') { Fail 'setup, run again, did not report that nothing changed' }
+  # How each setup told DeepSeek Harness whole (by its files' stats, or by reading every file), and how long it took.
+  $checked = @(Get-Content -LiteralPath (Join-Path $root 'state\setup.log') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'DeepSeek Harness checked ' } | ForEach-Object { $_.Trim(' ', '|') })
+  Note "DeepSeek Harness's checks, in setup.log: $($checked -join '; ')"
 }
 
 # Step 6, for every part that set up: what it made, put back.
@@ -1504,6 +1509,8 @@ if ($connected) {
   # 6. Uninstall, and what is left.
   Copy-Item -LiteralPath (Join-Path $root 'state\setup.log') -Destination (Join-Path $logs 'setup-log.txt') -Force -ErrorAction SilentlyContinue
   $code = Step 'uninstall' $fieldbook @('uninstall', '--purge', '--keep-token', '--yes') -Timed
+  # Each line uninstall said, with the seconds since it began: how long the permissions, the accounts and the files took.
+  Note "uninstall's lines: $((Get-Content -LiteralPath (Join-Path $logs 'uninstall.times.txt') -ErrorAction SilentlyContinue | Where-Object { $_.Trim() -ne '' }) -join ' / ')"
   if ($code -ne 0) { Fail "uninstall ended with exit code $code" }
   # What uninstall runs on (its Node, koffi's DLL, fieldbook.cmd) goes once it has ended, by a PowerShell of its own.
   foreach ($i in 1..120) { if (-not (Test-Path -LiteralPath $root)) { break }; Start-Sleep 1 }
@@ -1533,8 +1540,10 @@ if ($Part -in 'all', 'install-only') {
   # is not connected and uninstall takes everything away again without --clean.
   $code = Step 'install-only' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--install-only', '--yes') -Timed
   Copy-Item -LiteralPath (Join-Path $root 'state\setup.log') -Destination (Join-Path $logs 'install-only-setup-log.txt') -Force -ErrorAction SilentlyContinue
-  $npmTimes = @(Get-Content -LiteralPath (Join-Path $logs 'install-only-setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '\| (npm ci|the installed packages|the list of its|moved into place).*: [\d.]+ s$' } | ForEach-Object { $_.Trim(' ', '|') })
+  $npmTimes = @(Get-Content -LiteralPath (Join-Path $logs 'install-only-setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '\| (npm ci|the installed packages|the list of its|their stats kept|moved into place|the sandbox.s read entry|its folder prepared|the sandbox.s permissions given).*: [\d.]+ s$' } | ForEach-Object { $_.Trim(' ', '|') })
   Note "DeepSeek Harness's install: $($npmTimes -join '; ')"
+  $remade = @(Get-Content -LiteralPath (Join-Path $logs 'install-only-setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'folder made again: ' } | ForEach-Object { $_.Trim(' ', '|') })
+  if ($remade.Count -gt 0) { Note "DeepSeek Harness's install: $($remade -join '; ')" }
   if ($code -ne 0) { Fail "setup.ps1 --install-only ended with exit code $code" }
   if ((Log 'install-only') -notmatch 'Set up the sandbox') { Fail 'setup --install-only did not say that it set up the sandbox' }
   $installText = Get-Content -LiteralPath $install -Raw -ErrorAction SilentlyContinue
@@ -1547,6 +1556,7 @@ if ($Part -in 'all', 'install-only') {
   if ($code -ne 1) { Fail "doctor, after setup --install-only, ended with exit code $code, not 1" }
   if ((Log 'doctor-install-only') -notmatch 'not connected to a server yet') { Fail 'doctor, after setup --install-only, did not say that Fieldbook is not connected' }
   $code = Step 'uninstall-install-only' $fieldbook @('uninstall', '--yes') -Timed
+  Note "uninstall's lines: $((Get-Content -LiteralPath (Join-Path $logs 'uninstall-install-only.times.txt') -ErrorAction SilentlyContinue | Where-Object { $_.Trim() -ne '' }) -join ' / ')"
   if ($code -ne 0) { Fail "uninstall, after setup --install-only, ended with exit code $code" }
   foreach ($i in 1..120) { if (-not (Test-Path -LiteralPath $root)) { break }; Start-Sleep 1 }
   $gone = SandboxState

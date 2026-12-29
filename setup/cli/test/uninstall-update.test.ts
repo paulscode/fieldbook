@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -12,6 +12,7 @@ import { UNINSTALL_HELP, uninstallDshDir } from '../src/commands/uninstall.ts'
 import { UPDATE_HELP } from '../src/commands/update.ts'
 import { ACCESS_SKIPPED_BUSY, ACCESS_SKIPPED_FIX, ACCESS_SKIPPED_LOCKED } from '../src/windows-setup.ts'
 import { EXIT } from '../src/context.ts'
+import { checkDshInstall } from '../src/install-dsh.ts'
 import type { Io } from '../src/context.ts'
 import { launcherText, PIN_COPY } from '../src/core.ts'
 import { main } from '../src/main.ts'
@@ -482,7 +483,7 @@ describe('fieldbook update', () => {
    * `sessionsAtStop` has a session then, and is gone after its stop number `goesAtStop` (until then it is still there,
    * as one started again meanwhile would be).
    */
-  async function windowsUpdate(agent: { sessionsAtStop: number[]; goesAtStop?: number } | undefined, { holdLock = false }: { holdLock?: boolean } = {}) {
+  async function windowsUpdate(agent: { sessionsAtStop: number[]; goesAtStop?: number } | undefined, { holdLock = false, readAhead = false }: { holdLock?: boolean; readAhead?: boolean } = {}) {
     const nodeDir = privateNode()
     await saveConfig(paths.configJson, defaultConfig('YOUR-SERVER.local'))
     const sandbox = { windowsRunner: join(paths.dataDir, 'windows', 'fieldbook-runner.mjs'), koffi: join(paths.dshDir('0.2.2-rc.5'), 'node_modules', 'koffi'), groupSid: 'S-1-5-21-1-2-3-1009' }
@@ -523,7 +524,14 @@ describe('fieldbook update', () => {
       },
     }
     const out = io()
-    const update = { ...out, env: { ...out.env, USERPROFILE: 'C:\\Users\\you' }, windowsNative: () => ({ personSid: () => 'S-1-5-21-1-2-3-1001', groupSid: () => sandbox.groupSid, accountSids: () => [], backend: () => backend }), accessLockWaitMs: 300 }
+    // Windows PowerShell's answer to the read entry given ahead (windows-setup.ts grantDshReadAhead), where asked for.
+    const inherited = '(A;OICIID;FA;;;SY)'
+    const runProgram = (_file: string, args: readonly string[]): Promise<{ code: number; stdout: string }> => {
+      const encoded = args[args.indexOf('-EncodedCommand') + 1] ?? ''
+      const asksAhead = Buffer.from(encoded, 'base64').toString('utf16le').includes('Get-LocalGroup')
+      return Promise.resolve(readAhead && asksAhead ? { code: 0, stdout: `sid ${sandbox.groupSid}\r\nbefore D:${inherited}\r\nafter D:AI(A;OICI;0x1200a9;;;${sandbox.groupSid})${inherited}\r\n` } : { code: 1, stdout: '' })
+    }
+    const update = { ...out, env: { ...out.env, USERPROFILE: 'C:\\Users\\you' }, windowsNative: () => ({ personSid: () => 'S-1-5-21-1-2-3-1001', groupSid: () => sandbox.groupSid, accountSids: () => [], backend: () => backend }), accessLockWaitMs: 300, runProgram }
     // Another process's hold of the access lock, for the whole run: this test's own process, alive, names it.
     if (holdLock) writeFileSync(accessLockFile(paths.stateDir), `${process.pid}\n`)
     // The runner's path is a Windows one (windowsRunnerPath): off Windows, a file of that name in the working folder,
@@ -583,4 +591,37 @@ describe('fieldbook update', () => {
     // Left as the other process holds it.
     expect(existsSync(accessLockFile(paths.stateDir))).toBe(true)
   })
+
+  it("Windows: where the read entry was given with the install, records it then, and says the sandbox may read it though the rest waits", async () => {
+    const { stdout, record, recordNow } = await windowsUpdate({ sessionsAtStop: [0, 1] }, { readAhead: true })
+    expect(recordNow).not.toBe(record)
+    expect((JSON.parse(recordNow) as { reads: { path: string; added: string[] }[] }).reads).toEqual([{ path: join(realpathSync(paths.dshFolder), '0.2.2-rc.5'), added: ['(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1009)'] }])
+    expect(stdout).toContain(`! ${ACCESS_SKIPPED_BUSY} The sandbox may read the DeepSeek Harness just installed (its read was given with the install); the rest waits.`)
+    expect(stdout).not.toContain('Until they are, the sandbox may not read')
+  })
+
+  it('reads every file of DeepSeek Harness, whatever their stats say, and keeps the stats where they are not kept', async () => {
+    const nodeDir = privateNode()
+    await saveConfig(paths.configJson, defaultConfig('YOUR-SERVER.local'))
+    await writeInstall(paths.installJson, { version: 1, node: { path: join(nodeDir, 'bin', 'node'), version: '24.22.3' }, dsh: { root: paths.dshDir('0.2.2-rc.5'), version: '0.2.2-rc.5' }, core: { pin: join(paths.dataDir, 'core', '0.1.0', 'pin'), guard: join(paths.dataDir, 'core', '0.1.0', 'dsh-plugins', 'fieldbook-guard.mjs') }, sandbox: null })
+    expect(await main(['update'], io())).toBe(EXIT.ok)
+    const root = paths.dshDir('0.2.2-rc.5')
+    const stats = join(root, '.fieldbook-stats')
+    // An install of an older build: no stats. update reads it all, finds it whole, and keeps them.
+    rmSync(stats)
+    expect(await main(['update'], io())).toBe(EXIT.ok)
+    expect(existsSync(stats)).toBe(true)
+    // A change the stats would not show (its line made to say what the file is now): the routine check misses it,
+    // update does not.
+    const file = join(root, 'node_modules', 'yaml', 'package.json')
+    writeFileSync(file, readFileSync(file, 'utf8').replace('{', '{ '))
+    const now = statSync(file, { bigint: true })
+    writeFileSync(stats, readFileSync(stats, 'utf8').replace(/^.* {2}\.\/node_modules\/yaml\/package\.json$/m, `${now.size} ${now.mtimeNs} ${now.ino} ${now.ctimeNs}  ./node_modules/yaml/package.json`))
+    expect(await checkDshInstall(root, join(paths.dataDir, 'core', '0.1.0', 'pin'), '0.2.2-rc.5')).toEqual([])
+    const out = io()
+    expect(await main(['update'], out)).toBe(EXIT.ok)
+    expect(out.stdout).toContain('node_modules/yaml/package.json is not as npm installed it.')
+    expect(out.stdout).toContain('✓ Repaired DeepSeek Harness 0.2.2-rc.5')
+  })
 })
+

@@ -19,8 +19,10 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readFile, realpath } from 'node:fs/promises'
-import { dirname, win32 } from 'node:path'
+import { basename, dirname, join, win32 } from 'node:path'
 import {
+  ace,
+  aceText,
   ACCESS_LOCK_FILE_NAME,
   accessRecordFile,
   currentUserSid,
@@ -28,10 +30,17 @@ import {
   localGroupSid,
   LockTimeoutError,
   nativeAclBackend,
+  parseAce,
+  parseSddl,
   readAccessRecord,
   readsCovered,
   reapplyAccess,
   removeAllAccess,
+  removeFromPath,
+  RIGHTS,
+  sameAce,
+  sidResolves,
+  withPlannedReads,
   SANDBOX_RECORD_KEY,
   WINDOWS_RUNNER_SOURCE,
   WINDOWS_SANDBOX_ACCOUNT,
@@ -54,6 +63,7 @@ import {
   parseSandboxCheck,
   PERSON_EXIT,
   personLaunch,
+  quoted,
   strongSandboxRefusal,
   windowsPowerShellPath,
 } from './windows-sandbox.ts'
@@ -263,6 +273,17 @@ export interface WindowsNative {
    * compared as Windows names them (readPlan), not as USERPROFILE spells them. Left out (tests): as given.
    */
   readonly realPath?: ((path: string) => Promise<string>) | undefined
+  /** Whether a SID still names an account or group here (sidResolves); left out (tests): taken to, always. */
+  readonly sidResolves?: ((sid: string) => boolean) | undefined
+}
+
+/** A folder's real path where it can be told (WindowsNative.realPath), else as given. */
+async function realFolder(native: WindowsNative, path: string): Promise<string> {
+  try {
+    return (await native.realPath?.(path)) ?? path
+  } catch {
+    return path
+  }
 }
 
 /** The profile and the folders to read, each by its real path where it can be told (WindowsNative.realPath). */
@@ -323,6 +344,8 @@ export interface WindowsSandboxSetup extends WindowsSandboxContext {
   readonly lockWaitMs?: number | undefined
   /** For tests: the SIDs and the permissions' backend (koffi's when left out). */
   readonly native?: WindowsNative
+  /** The SID DeepSeek Harness's folder was given its read entry for before npm wrote into it (grantDshReadAhead). */
+  readonly readAheadSid?: string | undefined
 }
 
 /** The elevated step's ends after which running setup again may set the sandbox up, as things are. */
@@ -406,6 +429,136 @@ export async function askForWindowsSandbox(setup: WindowsSandboxAsk, before: Win
   return { finding: { ...before, accountsReady: true }, changes }
 }
 
+/**
+ * The entry reapplyAccess gives the sandbox's group on DeepSeek Harness's folder (readPlan): read and execute,
+ * inherited by everything in it.
+ */
+export function dshReadAce(groupSid: string): string {
+  return aceText('A', ['OI', 'CI'], RIGHTS.readExecute, groupSid)
+}
+
+/**
+ * The command that gives a new, empty folder the sandbox group's read entry (dshReadAce), as the person, through
+ * Windows PowerShell: koffi, through which every other grant is made, is in DeepSeek Harness, which is not installed
+ * yet on a first setup. It prints the group's SID (Get-LocalGroup, as sandbox-person.ps1 -Check finds it) and the
+ * folder's DACL before and after, for grantDshReadAhead to check. .NET's SetAccessControl writes the DACL through
+ * SetNamedSecurityInfo, as koffi's write does: what the folder inherits is worked out again from its parent, and
+ * nothing is in it yet to carry anything down to.
+ */
+export function readAheadScript(folder: string): string {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    'try {',
+    `$sid = (Get-LocalGroup -Name ${quoted(WINDOWS_SANDBOX_GROUP)}).SID`,
+    `$folder = [System.IO.DirectoryInfo]::new(${quoted(folder)})`,
+    "$before = $folder.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access')",
+    "$acl = $folder.GetAccessControl('Access')",
+    // ReadAndExecute; .NET adds SYNCHRONIZE to an allow entry: 0x1200a9, RIGHTS.readExecute.
+    "$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit', [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow))",
+    '$folder.SetAccessControl($acl)',
+    "'sid ' + $sid.Value",
+    "'before ' + $before",
+    "'after ' + [System.IO.DirectoryInfo]::new($folder.FullName).GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access')",
+    // What went wrong, on its own line of stdout (the only stream setup reads), and an exit code that says so.
+    "} catch { 'error ' + ($_.Exception.Message -replace '\\s+', ' '); exit 1 }",
+  ].join('\n')
+}
+
+/**
+ * Whether a folder's DACL after readAheadScript is the one before with the group's read entry added, and nothing else
+ * changed: the same entries, explicit and inherited, the same flags (but AI, which Windows sets as it writes).
+ * @returns what is not; `undefined` where it is exactly that.
+ */
+export function readAheadProblem(before: string, after: string, groupSid: string): string | undefined {
+  let was
+  let now
+  try {
+    was = parseSddl(before).dacl
+    now = parseSddl(after).dacl
+  } catch {
+    return 'its permissions could not be read'
+  }
+  if (was === null || now === null) return 'it has no access control list'
+  const wanted = ace('A', ['OI', 'CI'], RIGHTS.readExecute, groupSid)
+  if (was.aces.some((entry) => sameAce(entry, wanted))) return 'it had the entry already'
+  const added = now.aces.filter((entry) => !was.aces.some((other) => other.raw === entry.raw))
+  const one = added[0]
+  // The entries before, in their order, with that one put among the explicit ones (Windows' order: those before what
+  // is inherited): nothing lost, added or moved.
+  const rest = now.aces.filter((entry) => entry !== one).map((entry) => entry.raw)
+  const firstInherited = now.aces.findIndex((entry) => entry.flags.includes('ID'))
+  const inOrder = rest.length === was.aces.length && rest.every((raw, index) => raw === was.aces[index]?.raw) && (firstInherited === -1 || one === undefined || now.aces.indexOf(one) < firstInherited)
+  if (added.length !== 1 || one === undefined || !sameAce(one, wanted) || one.flags.includes('ID') || !inOrder) return `its permissions are not the ones before with the entry added (before ${before}, after ${after})`
+  // Protected (P) or not, as before. AI (auto-inherited) may be set now where it was not: Windows sets it on every DACL
+  // written through SetSecurityInfo with what it inherits worked out again, as koffi's writes set it on this folder
+  // when the entry was given after the install (seen on CI 52408686666: a new folder's D: became D:AI). It says how the
+  // inherited entries came, not who may do what.
+  const plain = (flags: string): string => flags.replace('AI', '').replace('AR', '')
+  if (plain(now.flags) !== plain(was.flags) || (was.flags.includes('AI') && !now.flags.includes('AI'))) return `its permissions' flags changed (before ${before}, after ${after})`
+  return undefined
+}
+
+/**
+ * Give DeepSeek Harness's install folder, new and empty, the read entry the sandbox's group has on DeepSeek Harness
+ * (dshReadAce) before npm writes into it, so that every file inherits it as npm makes it: given after the install, as
+ * before, Windows wrote the entry again into each of some 95,000 files, 32 to 64 s on CI (runs 49866448078,
+ * 52403867563, 52408686666); given ahead, 0.3 s, and the grants after the install 0.2 to 0.4 s (52412816218). The folder
+ * is then renamed to dsh/<version>, beside it in the same folder: a rename within a volume keeps the folder's own
+ * entries, and every entry it inherits comes from that same parent, so nothing it or its files hold changes.
+ * reapplyAccess then finds the entry there and writes nothing (grantReads records it as Fieldbook's).
+ * @returns the group's SID; or why not, and the folder is then to be made again (nothing of this kept).
+ */
+export async function grantDshReadAhead(run: RunProgram, systemRoot: string, folder: string, { record }: { readonly record?: (sid: string) => Promise<void> } = {}): Promise<{ readonly sid: string } | { readonly failed: string }> {
+  const script = readAheadScript(folder)
+  // runProgram's timeout ends the PowerShell (execFile kills the process it started; this one starts none of its own),
+  // and the folder is then made again under a new name (installDsh), so nothing late reaches the new one.
+  const result = await run(windowsPowerShellPath(systemRoot), ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { timeoutMs: 60_000 })
+  const line = (key: string): string | undefined => result.stdout.split(/\r?\n/).find((each) => each.startsWith(`${key} `))?.slice(key.length + 1).trim()
+  const sid = line('sid')
+  const before = line('before')
+  const after = line('after')
+  const error = line('error')
+  if (result.code !== 0 || sid === undefined || !/^S-1-5-21(-[0-9]{1,10}){4}$/.test(sid) || before === undefined || after === undefined) return { failed: `Windows PowerShell did not give it (exit code ${String(result.code)}${error === undefined ? '' : `: ${error}`})` }
+  const problem = readAheadProblem(before, after, sid)
+  if (problem !== undefined) return { failed: problem }
+  // Recorded before npm writes a file into the folder (the entry is on the empty folder alone until then): where the
+  // grants after the install are not reached (the agent busy, the lock held, setup stopped), the record still names it,
+  // so doctor, update's words and uninstall know of it. Where it cannot be recorded, the folder is made again.
+  if (record !== undefined) {
+    try {
+      await record(sid)
+    } catch (error) {
+      return { failed: `its entry could not be recorded: ${messageOf(error)}` }
+    }
+  }
+  return { sid }
+}
+
+/**
+ * Record the read entry given ahead to DeepSeek Harness's folder (grantDshReadAhead) as setup records a planned grant
+ * (withPlannedReads), under the access lock: by the folder's final name, dsh/<version>, as reapplyAccess names it
+ * (its real path, so that its own record of the folder is the same entry).
+ */
+export async function recordReadAhead(paths: Pick<FieldbookPaths, 'stateDir'>, target: string, sid: string, { lockWaitMs = 30_000 }: { readonly lockWaitMs?: number | undefined } = {}): Promise<void> {
+  const real = await realpath(dirname(target)).then((parent) => join(parent, basename(target)), () => target)
+  const recordFile = accessRecordFile(paths.stateDir)
+  await withAccessLock(paths.stateDir, async () => {
+    const now = await readAccessRecord(recordFile)
+    await writeAccessRecord(recordFile, { ...now, reads: withPlannedReads(now.reads, [{ path: real, aces: [ace('A', ['OI', 'CI'], RIGHTS.readExecute, sid)] }]) })
+  }, { waitMs: lockWaitMs })
+}
+
+/** Take off a read entry given ahead (grantDshReadAhead) for another SID than the group's. @returns why it could not be. */
+async function dropStrayReadAhead(native: WindowsNative, dshDir: string, readAheadSid: string | undefined, groupSid: string): Promise<string | undefined> {
+  if (readAheadSid === undefined || readAheadSid === groupSid) return undefined
+  try {
+    await removeFromPath(native.backend(), dshDir, [dshReadAce(readAheadSid)])
+    return undefined
+  } catch (error) {
+    return `the read entry given to DeepSeek Harness's folder before its install, for ${readAheadSid}, could not be taken off: ${messageOf(error)}`
+  }
+}
+
 /** The calls through koffi in Fieldbook's copy of dsh. */
 function nativeOf(koffi: string): WindowsNative {
   return {
@@ -420,6 +573,7 @@ function nativeOf(koffi: string): WindowsNative {
     accountSids: () => [WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_NET_ACCOUNT].map((name) => localAccountSid(koffi, name)).filter((sid): sid is string => sid !== undefined),
     backend: () => nativeAclBackend(koffi),
     realPath: (path) => realpath(path),
+    sidResolves: (sid) => sidResolves(koffi, sid),
   }
 }
 
@@ -458,6 +612,11 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
   // Every run: the reads, and every folder granted again under the group's SID now.
   const group = native.groupSid()
   if (group === undefined) return { finding: { ...none, kind: 'failed', why: `the group ${WINDOWS_SANDBOX_GROUP} is not there` }, changes }
+  // The read entry given ahead of npm (grantDshReadAhead) names the group Windows PowerShell found by its name, and koffi
+  // finds the same group by the same name. Were it another SID, that entry is taken off first, before anything else
+  // here may stop short of the grants (carried down from the folder, it is written out of every file).
+  const strayAhead = await dropStrayReadAhead(native, await realFolder(native, setup.dshDir), setup.readAheadSid, group)
+  if (strayAhead !== undefined) return { finding: { ...none, kind: 'failed', why: strayAhead }, changes }
   const spelled = setup.env['USERPROFILE']
   if (spelled === undefined || !win32.isAbsolute(spelled)) return { finding: { ...none, kind: 'failed', why: 'USERPROFILE does not say where your profile folder is' }, changes }
   const record = { windowsRunner: runner.path, koffi, groupSid: group }
@@ -470,11 +629,14 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
     outcome = await withAccessLock(paths.stateDir, async () => {
       if ((await setup.stopAgent()) === 'busy') return 'busy'
       let applied: Awaited<ReturnType<typeof reapplyAccess>>
+      const started = Date.now()
       try {
         applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid: group, personSid, home, readFolders, accountSids: native.accountSids(), save: (planned) => writeAccessRecord(recordFile, planned) })
       } catch (error) {
         return { error }
       }
+      // For the log (setup.log): how long the grants took, the read of DeepSeek Harness's folder among them.
+      say.detail(`the sandbox's permissions given: ${((Date.now() - started) / 1000).toFixed(1)} s`)
       await writeAccessRecord(recordFile, applied.record)
       return applied
     }, { waitMs: setup.lockWaitMs ?? 30_000 })
@@ -509,14 +671,17 @@ export async function grantWindowsReadsAgain(
   paths: FieldbookPaths,
   env: NodeJS.ProcessEnv,
   { nodeDir, dshDir }: { nodeDir: string; dshDir: string },
-  { stopAgent, native: given, lockWaitMs = 30_000 }: { readonly stopAgent: StopAgentFirst; readonly native?: WindowsNative | undefined; readonly lockWaitMs?: number | undefined },
+  { stopAgent, native: given, lockWaitMs = 30_000, readAheadSid }: { readonly stopAgent: StopAgentFirst; readonly native?: WindowsNative | undefined; readonly lockWaitMs?: number | undefined; readonly readAheadSid?: string | undefined },
 ): Promise<'done' | 'busy' | 'locked' | { readonly failed: string }> {
   const home = env['USERPROFILE']
-  if (home === undefined || !win32.isAbsolute(home)) return { failed: 'USERPROFILE does not say where your profile folder is' }
   try {
     const native = given ?? nativeOf(windowsKoffiFolder(dshDir))
     const groupSid = native.groupSid()
     if (groupSid === undefined) return { failed: `the group ${WINDOWS_SANDBOX_GROUP} is not there` }
+    // A read entry given ahead for another SID, taken off first (as setup's step 2 does).
+    const strayAhead = await dropStrayReadAhead(native, await realFolder(native, dshDir), readAheadSid, groupSid)
+    if (strayAhead !== undefined) return { failed: strayAhead }
+    if (home === undefined || !win32.isAbsolute(home)) return { failed: 'USERPROFILE does not say where your profile folder is' }
     const personSid = native.personSid()
     const recordFile = accessRecordFile(paths.stateDir)
     const real = await realReads(native, home, [nodeDir, dshDir, dirname(windowsRunnerPath(paths.dataDir))])
@@ -548,12 +713,59 @@ export async function personSidOf(run: RunProgram, systemRoot: string): Promise<
 }
 
 /**
+ * Whether a read grant's folder is in Fieldbook's own install, which uninstall removes whole: a version of its Node or
+ * of DeepSeek Harness (node/<version>, dsh/<version>), or the runner's folder (data/windows). Not node/ or dsh/
+ * themselves, nor anything above them: those are on the way, and their entries (each on that folder alone) cost
+ * nothing to take back. Compared as Windows compares names; a path that is spelled otherwise (through a link) is not
+ * taken for one, and its grant is taken back first, as any other.
+ */
+export function inOwnInstall(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeFolder' | 'dshFolder'>, path: string): boolean {
+  const spelled = (text: string): string => text.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+  const at = spelled(path)
+  const runner = spelled(setupScriptsFolder(paths))
+  return [paths.nodeFolder, paths.dshFolder].some((folder) => at.startsWith(`${spelled(folder)}\\`)) || at === runner || at.startsWith(`${runner}\\`)
+}
+
+/**
+ * Whether every SID the entries name no longer names anything here (sidResolves): koffi's look, after the elevated
+ * step's report. Without the call (tests that give none), never.
+ */
+export function groupsGone(native: WindowsNative, reads: readonly { readonly added: readonly string[] }[]): boolean {
+  const lookup = native.sidResolves
+  if (lookup === undefined) return false
+  const sids = [...new Set(reads.flatMap((entry) => entry.added.map((text) => parseAce(text).sid)))]
+  try {
+    return sids.every((sid) => !lookup(sid))
+  } catch {
+    return false
+  }
+}
+
+/** Seconds, for the log's and the report's timings. */
+function seconds(ms: number): string {
+  return `${(ms / 1000).toFixed(1)} s`
+}
+
+/**
  * Uninstall: what Fieldbook gave the sandbox taken back, as the person (with what the accounts made in each folder
  * given to the person), then the elevated step's undo (one UAC prompt), its report, and the passwords kept with DPAPI
  * removed. The accounts and the group are removed only once every grant is taken back: a grant left to a group that is
  * then gone (its SID unresolvable) could never be found and taken back by name again. So where a grant could not be
  * taken back, or could not even be tried (no koffi: DeepSeek Harness gone), the accounts stay, and that is a problem
  * the caller stops on; and the elevated step is always told whose they are, and leaves another person's (exit 8).
+ *
+ * But for the reads on Fieldbook's own install (inOwnInstall: its Node, DeepSeek Harness and the runner's folder), which
+ * uninstall removes right after this: those are left until the elevated step has removed the group, and then never
+ * taken back. Taking back the entry on DeepSeek Harness's folder makes Windows write it out of each of its 95,000
+ * files, only for the files to be deleted next: on CI 52403867563 that was 27.0 s of the 31.2 s the take-back took
+ * (a 20,000-file project's 3.3 s, Node's 0.2 s, the rest nothing), and 39.8 of 40.2 s; it was 42 to 47 s on the VMs. Once the group is
+ * gone, its entries let no one do anything: Windows does not give a removed group's SID to another (a local group's
+ * relative ID is never used again), so whatever of those folders is not removed (a file held open, the removal after
+ * this command ends stopped) is left with entries for no one, not granted to the sandbox. Gone means both: the elevated
+ * step's report says it removed the group (its exit 0 alone does not: it keeps a group of that name whose description
+ * is not Fieldbook's), and koffi finds that no SID the entries name names anything now (groupsGone). Where the group
+ * stays (the elevated step failed, was not run, or kept it, or the accounts are another person's on this computer),
+ * those reads are taken back after all, after the elevated step and before this returns, as every other.
  */
 export async function removeWindowsSandbox(context: WindowsSandboxContext & { readonly dshDir: string | undefined; readonly say: WindowsSay; readonly native?: WindowsSandboxSetup['native']; readonly lockWaitMs?: number }): Promise<WindowsSandboxRemoval> {
   const done: string[] = []
@@ -562,21 +774,30 @@ export async function removeWindowsSandbox(context: WindowsSandboxContext & { re
   const recordFile = accessRecordFile(paths.stateDir)
   const record = await readAccessRecord(recordFile)
   const granted = record.projects.length > 0 || record.reads.length > 0
+  const own = (path: string): boolean => inOwnInstall(paths, path)
   let native: NonNullable<WindowsSandboxSetup['native']> | undefined
+  // Whether the grants were gone through (each taken back or not), not given up on before (the access lock, koffi).
+  let tookBack = false
   if (granted) {
     if (context.dshDir === undefined) problems.push("the sandbox's permissions on your folders could not be taken back: DeepSeek Harness, whose koffi takes them back, is not installed (run setup.cmd again, then uninstall)")
     else {
       try {
         native = context.native ?? nativeOf(windowsKoffiFolder(context.dshDir))
         const calls = native
+        const times: string[] = []
+        const started = Date.now()
         // Under the access lock, the record read again inside it: never beside a supervisor reading or writing it.
         const removed = await withAccessLock(paths.stateDir, async () => {
-          const result = await removeAllAccess(calls.backend(), await readAccessRecord(recordFile), { owners: calls.accountSids() })
+          const result = await removeAllAccess(calls.backend(), await readAccessRecord(recordFile), { owners: calls.accountSids(), keepReads: own, timed: (path, ms) => times.push(`${path} ${seconds(ms)}`) })
           await writeAccessRecord(recordFile, result.record)
           return result
         }, { waitMs: context.lockWaitMs ?? 30_000 })
         for (const note of removed.notes) context.say.detail(note)
-        if (removed.failed.length === 0) done.push(`Took back the sandbox's permissions on ${record.projects.length === 1 ? 'one folder' : `${record.projects.length} folders`} and on Fieldbook's own`)
+        // For the log: how long each folder took (uninstall's own timings, as setup.log has setup's).
+        context.say.detail(`the sandbox's permissions taken back: ${seconds(Date.now() - started)} (${times.join('; ')})`)
+        tookBack = true
+        const which = record.projects.length === 0 ? "the folders on the way to Fieldbook's own" : record.projects.length === 1 ? 'one folder' : `${record.projects.length} folders`
+        if (removed.failed.length === 0) done.push(`Took back the sandbox's permissions on ${which} (${seconds(Date.now() - started)})`)
         else problems.push(`some of the sandbox's permissions could not be taken back (${removed.failed.slice(0, 3).join('; ')})`)
       } catch (error) {
         if (error instanceof LockTimeoutError) problems.push(`the sandbox's permissions on your folders were not taken back: ${error.message}`)
@@ -584,6 +805,7 @@ export async function removeWindowsSandbox(context: WindowsSandboxContext & { re
       }
     }
   }
+  let reportedGroupRemoved = false
   const registry = await readSandboxRegistry(context.run, context.systemRoot)
   if (registry !== undefined && problems.length > 0) {
     problems.push("so the sandbox's accounts were left, until those permissions are taken back")
@@ -599,9 +821,36 @@ export async function removeWindowsSandbox(context: WindowsSandboxContext & { re
       const code = await elevatedStep(context.run, scripts.elevated, { mode: 'uninstall', personSid, handoff })
       const report = elevatedRan(code) ? await personStep(context.run, scripts.person, { mode: 'report', handoff }) : undefined
       for (const line of report?.lines ?? []) context.say.detail(`${line.what}: ${line.text}`)
-      if (code === ELEVATED_EXIT.ok) done.push("Removed the sandbox's accounts, their group and Windows' network filters for them")
-      else if (code === ELEVATED_EXIT.otherPerson) done.push("Left the sandbox's accounts as they are: they are set up for another person on this computer")
+      if (code === ELEVATED_EXIT.ok) {
+        // Gone only where its report says it removed the group, and none of the SIDs the entries left name is still
+        // there: exit 0 also means the step kept a group of that name that Fieldbook did not make (its description).
+        reportedGroupRemoved = (report?.lines ?? []).some((line) => line.what === 'removed' && line.text === `the group ${WINDOWS_SANDBOX_GROUP}`)
+        done.push(reportedGroupRemoved ? "Removed the sandbox's accounts, their group and Windows' network filters for them" : "Removed the sandbox's accounts and Windows' network filters for them")
+      } else if (code === ELEVATED_EXIT.otherPerson) done.push("Left the sandbox's accounts as they are: they are set up for another person on this computer")
       else problems.push(`the sandbox's accounts were not removed: ${elevatedExitMessage(code)}`)
+    }
+  }
+  // The reads on Fieldbook's own install, left above: with the group gone they name no one, and the folders go next;
+  // where it stays, they are taken back now.
+  const left = tookBack ? (await readAccessRecord(recordFile)).reads.filter((entry) => own(entry.path)) : []
+  const groupRemoved = reportedGroupRemoved && native !== undefined && groupsGone(native, left)
+  if (left.length > 0 && groupRemoved) {
+    done.push("Left the entries on Fieldbook's own Node, DeepSeek Harness and runner, which are removed next: the group they named is gone")
+  } else if (left.length > 0 && native !== undefined) {
+    const calls = native
+    const started = Date.now()
+    try {
+      const removed = await withAccessLock(paths.stateDir, async () => {
+        const now = await readAccessRecord(recordFile)
+        const result = await removeAllAccess(calls.backend(), { v: 1, projects: [], reads: now.reads.filter((entry) => own(entry.path)) })
+        await writeAccessRecord(recordFile, { ...now, reads: [...now.reads.filter((entry) => !own(entry.path)), ...result.record.reads] })
+        return result
+      }, { waitMs: context.lockWaitMs ?? 30_000 })
+      context.say.detail(`the sandbox's permissions on Fieldbook's own install taken back: ${seconds(Date.now() - started)}`)
+      if (removed.failed.length === 0) done.push(`Took back the sandbox's permissions on Fieldbook's own Node, DeepSeek Harness and runner (${seconds(Date.now() - started)})`)
+      else problems.push(`some of the sandbox's permissions on Fieldbook's own install could not be taken back (${removed.failed.slice(0, 3).join('; ')})`)
+    } catch (error) {
+      problems.push(`the sandbox's permissions on Fieldbook's own install were not taken back: ${messageOf(error)}`)
     }
   }
   // The passwords kept for the person go once nothing of the sandbox is left to them (they let setup run again).
