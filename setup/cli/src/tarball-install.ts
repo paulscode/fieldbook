@@ -1244,7 +1244,9 @@ export async function installFromTarballs(options: TarballInstallOptions): Promi
         for (const parent of new Set(list.map((file) => file.path.slice(0, Math.max(0, file.path.lastIndexOf('/')))))) if (parent !== '') await madeFolder(join(base, ...parent.split('/')))
         for (let start = 0; start < list.length; start += 32) {
           if (signal.aborted) throw signal.reason as Error
-          written += await allSettled(list.slice(start, start + 32).map((file) => writeNew(join(base, ...file.path.split('/')), tar.subarray(file.offset, file.offset + file.size), file.mode)))
+          // (Counted after the await: `written += await ...` would read `written` before it, losing the other writers'.)
+          const count = await allSettled(list.slice(start, start + 32).map((file) => writeNew(join(base, ...file.path.split('/')), tar.subarray(file.offset, file.offset + file.size), file.mode)))
+          written += count
         }
       }
     } finally {

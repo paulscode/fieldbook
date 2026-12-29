@@ -444,7 +444,7 @@ describe('installing a lockfile from its tarballs', () => {
     const result = await install({ target: { os: 'linux', cpu: 'x64', libc: 'glibc' } }, output)
     // The optional packages for other systems are left out, and so is what only they need (only-for-mac).
     expect(installed()).toEqual(['@deepseek-ai/dsh', '@deepseek-ai/dsh/node_modules/ms', 'ms', 'yaml'])
-    expect(result).toMatchObject({ packages: 4, leftOut: 4, downloaded: 4, fromCache: 0 })
+    expect(result).toMatchObject({ packages: 4, leftOut: 4, downloaded: 4, fromCache: 0, files: 10 })
     expect(readFileSync(join(folder, 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', 'ms', 'index.js'), 'utf8')).toBe('nested')
     // pacote's .gitignore rule.
     expect(existsSync(join(folder, 'node_modules', '@deepseek-ai', 'dsh', '.npmignore'))).toBe(true)
