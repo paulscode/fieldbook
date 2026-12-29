@@ -96,12 +96,13 @@ export interface InstallRecord {
 export const DSH_DOWNLOAD = 'about 300 MB to download, under 1 GB on disk, about two minutes'
 
 /**
- * The same, for this system: on Windows npm writes its files far more slowly (5 to 7.5 minutes on GitHub's runners
- * for its 39,000 files, CI 52410311640 and 52410322498; 12 to 14 when it was 95,000), so it says about five minutes
- * there.
+ * The same, for this system: on Windows npm writes its files far more slowly. On GitHub's runners npm takes 5 to 7.5
+ * minutes for its 39,000 files, and 5.2 to 8.5 with the list of its files and the sandbox's read access (CI
+ * 52410311640 and 52410322498, Defender off there); with Defender scanning each file, as on a person's computer, it
+ * takes longer. So it says five to ten minutes there.
  */
 export function dshDownload(platform: NodeJS.Platform = process.platform): string {
-  return platform === 'win32' ? 'about 300 MB to download, under 1 GB on disk, about five minutes' : DSH_DOWNLOAD
+  return platform === 'win32' ? 'about 300 MB to download, under 1 GB on disk, five to ten minutes' : DSH_DOWNLOAD
 }
 
 /**

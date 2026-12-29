@@ -16,8 +16,13 @@ Setup installs with `npm ci --ignore-scripts`: no package's install script runs.
 `package.json` has one `overrides` entry, `"zod": "4.6.6"`. 68 of dsh's packages ask for zod at exactly 4.6.6, while
 the MCP SDK asks for `^4.2.0`. Left alone, npm puts zod 4.6.7 at the top and gives each of the 68 its own copy of
 4.6.6, 840 files each: 57,000 of the install's 95,000 files. With the override they all share one copy of 4.6.6,
-and the install is some 39,000 files. Nothing else in the lockfile changes. When the pin moves, check whether the new
-dsh still asks for one exact zod, and set the override to that version, or remove it.
+and the install is some 39,000 files.
+
+npm applies an override even where it falls outside a package's declared range, and says nothing. So at each pin move
+check every range on zod in the new lockfile, and set the override to a version all of them accept, or remove it.
+Today's consumers: the 68 dsh packages at exactly `4.6.6`; `@modelcontextprotocol/client` and
+`@modelcontextprotocol/core` at `^4.2.0`; and the peer ranges of `openai` (`^3.25 || ^4.0`), `@anthropic-ai/sdk` and
+`@agentclientprotocol/sdk` (`^3.25.0 || ^4.0.0`).
 
 Moving the pin is a deliberate task with its own checklist, not a version bump: a new dsh can change its
 configuration rows, its gateway and what it connects to.

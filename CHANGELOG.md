@@ -78,10 +78,8 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   server by pairing or with a token, moves to the server's HTTPS once you have confirmed its certificate authority,
   checks that the agent can reach that server and nothing else, and adds the `fieldbook` command (`run`, `doctor`,
   `web`, `update`, `uninstall`). The pin gives DeepSeek Harness's packages one shared copy of zod 4.6.6 (an
-  `overrides` entry in `pin/package.json`), where npm on its own gave 68 of them a copy each: the install is some
-  39,000 files and under 1 GB instead of 95,000 files and 1.3 GB. On Windows, where writing the files is most of the
-  install's time, npm's part of it takes 5 to 7.5 minutes on GitHub's runners instead of 12 to 18, and uninstall
-  under a minute and a half instead of up to 3.5.
+  `overrides` entry in `pin/package.json`): the install is about 39,000 files, under 1 GB. On Windows it takes five
+  to ten minutes, nearly all of it writing those files.
 - **The extension:** a panel in the secondary side bar, with sessions you can reopen; Edit this folder, Ask before
   edits, Plan and, behind its setting, Full access; a status line that says what the server is doing; Review and Undo
   for each turn, with git; context from files, selections and problems; goals, subagents and chats; web search per folder;
