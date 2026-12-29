@@ -139,7 +139,16 @@ function Note([string]$Text) {
   Write-Host $line
   Add-Content -LiteralPath (Join-Path $logs 'summary.txt') -Value $line
 }
-function Fail([string]$Text) { $script:failed.Add($Text); Note "FAILED: $Text" }
+# A failure also keeps the agent's log as it is then (logs\agent-log.txt), before uninstall takes it away. Read
+# sharing its write (the supervisor may be writing it), and copied again at each failure: the last copy is the latest.
+function Fail([string]$Text) {
+  $script:failed.Add($Text)
+  Note "FAILED: $Text"
+  if ($script:root) {
+    $text = Get-Content -LiteralPath (Join-Path $script:root 'state\agent.log') -Raw -ErrorAction SilentlyContinue
+    if ($null -ne $text) { Set-Content -LiteralPath (Join-Path $logs 'agent-log.txt') -Value $text -NoNewline -ErrorAction SilentlyContinue }
+  }
+}
 Note "part $Part$(if ($RealTimers) { ', with the real timers' } else { '' }), in $Dir"
 # T2's folders from an earlier run, at the top of the system drive: only those owned by this account or by the
 # Administrators (made by this script), each first given an owner-only DACL that nothing below inherits past (so no
@@ -648,8 +657,11 @@ if ($live) {
   Start-Sleep -Seconds 8
   SandboxSession 't4-after-deletes' $t4 'Set-Content -LiteralPath t4-after-deletes.txt -Value own'
   Written (Join-Path $t4 't4-after-deletes.txt') 'T4, the session after deletes'
-  $t4Said = @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue | Select-Object -Skip $t4LogBefore | Where-Object { $_ -like "*$t4*" -and ($_ -like '*moved out of it*' -or $_ -like '*could not be told*' -or $_ -like '*renewed before this session*') })
-  if ((GenerationOf $t4) -ne $t4Quiet) { Fail "T4: deletes, a rename inside and an editor's save renewed the folder ($($t4Said -join ' / '))" }
+  # Every line the supervisor said of the folder since (so a renewal always says why), and of those, the ones that make
+  # it due (moved out, came in, could not be told, renewed first).
+  $t4All = @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue | Select-Object -Skip $t4LogBefore | Where-Object { $_ -like "*windows access: $t4*" })
+  $t4Said = @($t4All | Where-Object { $_ -like '*moved out of it*' -or $_ -like '*came into it*' -or $_ -like '*could not be told*' -or $_ -like '*renewed before this session*' })
+  if ((GenerationOf $t4) -ne $t4Quiet) { Fail "T4: deletes, a rename inside and an editor's save renewed the folder ($(if ($t4All.Count -gt 0) { $t4All -join ' / ' } else { 'the agent log says nothing of the folder since' }))" }
   elseif ($t4Said.Count -gt 0) { Fail "T4: the supervisor took deletes or a rename inside for a move out: $($t4Said -join ' / ')" }
   else { Note "T4 (deletes, a rename inside, an editor's save while idle, one of them $t4HeldHow for a second): no renewal, nothing said, the next session kept the generation" }
   # Moved out while a session works there: refused to the next session (the folder renewed when that one ended).

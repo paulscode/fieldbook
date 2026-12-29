@@ -22,7 +22,9 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   folder and a delete, a rename inside it or an editor's save does not (a delete to the Recycle Bin is a move, and
   thousands at once count as a move; a file deleted or saved over while another program, such as an antivirus, still
   holds it open is looked for again about two seconds later, and counts as moved unless it is gone, or back inside
-  the folder, by then); files and
+  the folder, by then; so is one that comes in and cannot be opened, as on Windows Server 2019 a file whose delete is
+  still pending cannot, unless it comes under `.git` or another protected name: it counts as moved in unless it is
+  gone, or has the folder's permissions, by then); files and
   folders moved out of a folder stay writable by that folder's commands until its permissions are next renewed: what
   you move out while a turn works there, until that turn ends and I have renewed the folder (seconds; under a minute
   for a big one), and what you move out while no turn runs there is renewed away before the next turn's commands run;

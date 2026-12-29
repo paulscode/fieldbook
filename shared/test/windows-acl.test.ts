@@ -2642,6 +2642,67 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     watch.close()
   }, 60_000)
 
+  it("looks again at an arrival whose open is refused (ERROR_ACCESS_DENIED, as Server 2019 refuses a file whose delete is pending): deferred at once; gone by then, nothing; still refused at the look again, arrived", async () => {
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-relook-arrival-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    const outside = join(base, 'outside')
+    mkdirSync(project)
+    mkdirSync(outside)
+    const arrived: string[] = []
+    const unknown: string[] = []
+    const watch = watchMoves(KOFFI as string, project, { moved: () => undefined, arrived: (path) => void arrived.push(path), unknown: (why) => void unknown.push(why), failed: (why) => void unknown.push(`failed: ${why}`), expected: () => ({ projectSids: ['S-1-4-111-222-3'], groupSid: 'S-1-5-21-999999999-888888888-777777777-5555' }), protectedName: (path) => path.toLowerCase().split('\\').includes('.git') }, { pollMs: 60_000 })
+    /**
+     * A file outside that refuses its permissions' read to everyone, its owner too (OWNER RIGHTS: an owner may read them
+     * otherwise), moved in: the arrival's open (READ_CONTROL) is refused, as on Server 2019 for a delete pending.
+     */
+    const refusing = (name: string): void => {
+      const path = join(outside, name)
+      writeFileSync(path, 'x')
+      const denied = spawnSync('icacls.exe', [path, '/deny', '*S-1-1-0:(RC)', '*S-1-3-4:(RC)'], { encoding: 'utf8' })
+      expect(denied.status, `${denied.stdout}${denied.stderr}`).toBe(0)
+      renameSync(path, join(project, name))
+    }
+    const firstLook = async (): Promise<string> => {
+      for (let wait = 0; wait < 10; wait += 1) {
+        watch.check()
+        await new Promise((resolve) => setTimeout(resolve, 30))
+      }
+      watch.check()
+      return `at once: arrived ${JSON.stringify(arrived)}, cannot tell ${String(unknown.length)}, waiting ${String(watch.undecided ?? 0)}`
+    }
+    refusing('held-edit.txt')
+    const goneAtOnce = await firstLook()
+    expect(arrived, goneAtOnce).toEqual([])
+    expect(watch.undecided, goneAtOnce).toBe(1)
+    // Gone before the look again (the held file's delete done): nothing.
+    rmSync(join(project, 'held-edit.txt'))
+    await (watch.drain as () => Promise<void>)()
+    expect(arrived).toEqual([])
+    expect(unknown).toEqual([])
+    expect(watch.undecided).toBe(0)
+    // Still refused at the look again (moved in by someone else, its permissions refusing the supervisor): arrived.
+    refusing('refuses.txt')
+    const keptAtOnce = await firstLook()
+    expect(watch.undecided, keptAtOnce).toBe(1)
+    await (watch.drain as () => Promise<void>)()
+    expect(arrived).toEqual(['refuses.txt'])
+    expect(watch.undecided).toBe(0)
+    // Under a protected name: arrived (and protected) at once, never deferred.
+    mkdirSync(join(project, '.git'))
+    watch.check()
+    arrived.length = 0
+    refusing('x.txt')
+    renameSync(join(project, 'x.txt'), join(project, '.git', 'x.txt'))
+    for (let wait = 0; wait < 25 && !arrived.includes('.git\\x.txt'); wait += 1) {
+      watch.check()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    expect(arrived).toContain('.git\\x.txt')
+    console.log(`move watch, an arrival refused: gone by the look again: ${goneAtOnce}; still refused: ${keptAtOnce}; under .git: arrived ${JSON.stringify(arrived)}`)
+    watch.close()
+  }, 60_000)
+
   it('tells an object moved in from elsewhere with permissions of its own (not those the folder gives), at any path length, however new its creation time says it is (F-R6-ARRIVAL-1); one made in the folder inherits, and is nothing', async () => {
     const koffi = KOFFI as string
     const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-moves-in-')))

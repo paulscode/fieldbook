@@ -29,6 +29,23 @@
 // drained is decided before that session's commands start (MoveWatch.drain); at most RELOOKS_MOST wait in a watch
 // (past it, the rest count as moved at once), each look again out of the same budget.
 //
+// An arrival whose open is refused (ERROR_ACCESS_DENIED, `refused`) is looked at again the same way, unless it came
+// under a protected name. On Windows without POSIX deletes (Server 2019, measured on the owner's run), a file whose
+// delete is pending cannot be opened at all: a program that deletes a file another one holds open and then names a
+// new one in its place (PowerShell's Move-Item -Force over a file an editor holds) leaves a note of the held file
+// coming in that cannot be looked at, and the file is gone a moment later. Looked at again RELOOK_MS later: gone,
+// nothing; opened, judged as any other (inherits: nothing; its own: arrived); still refused, or anything not decided
+// (the budget spent, a round that cannot be made, more waiting than RELOOKS_MOST), arrived, as before. Security: one
+// moved in by someone else whose permissions refuse the supervisor still ends as arrived (a renewal), up to RELOOK_MS
+// later, and never after the commands of a session that started meanwhile: a session's start (and its end) waits for
+// it or decides it (MoveWatch.drain 'wait'); a renewal does not run while a session does, so those RELOOK_MS change
+// nothing for the session running. Not so under a protected name (by the note's name, or a name that may be a short
+// one): there its deny is given at once (F-R7-ARRIVAL-1: a `.git\hooks` file or a link a command made is written or
+// followed by the person's git as soon as it is there, while the session's commands run), so a refused one is still
+// arrived and protected at once (a deny does no harm). An ordinary name's arrival only makes the folder due, which
+// waits for the session's end anyway; the object's other names under a protected path, if any, came with notes of
+// their own, which are guarded.
+//
 // The other way: a file or folder moved into the project keeps the permissions it had where it was (Windows moves them
 // with it): another project's SID (its commands could still write it here), its own entries if they let others write
 // (an archive unpacked elsewhere), and no deny entry where it lands under a protected path (a `.git`, `.husky`); and so
@@ -70,9 +87,11 @@ export type Existence =
 
 /**
  * What looking at an object that came in found: its permissions as the folder gives them, or not (`ownProtected`: not,
- * and one of its names, read from the object, is under a protected path).
+ * and one of its names, read from the object, is under a protected path). `refused`: it could not be opened
+ * (ERROR_ACCESS_DENIED: a delete pending on Windows without POSIX deletes, or permissions that refuse the supervisor):
+ * as `unknown`, except that with `relook` one not under a protected name is looked at again (Relooks).
  */
-export type Arrival = 'inherits' | 'own' | 'ownProtected' | 'gone' | 'unknown'
+export type Arrival = 'inherits' | 'own' | 'ownProtected' | 'gone' | 'unknown' | 'refused'
 
 /**
  * The most objects looked at by their IDs in one minute: past it, the rest count as moved out (a renewal). Each costs
@@ -128,6 +147,8 @@ export interface Classified {
   readonly lookups: number
   /** With `relook`: those that left and could not be told for a reason that may pass, to be looked for again (Relooks). */
   readonly deferred?: readonly { readonly fileId: bigint; readonly name: string }[]
+  /** With `relook`: those that came in, not under a protected name, whose open was refused, to be looked at again (Relooks, `arrival`). */
+  readonly deferredArrivals?: readonly { readonly fileId: bigint; readonly name: string }[]
 }
 
 /** A FILETIME (100 ns since 1601) as ms since 1970. */
@@ -146,7 +167,8 @@ export function filetimeMs(filetime: bigint): number {
  * arrivals are not looked at and the batch is `unknown` (a renewal); those under a protected name are still looked at,
  * up to `guardedBudget`: past it they are not, and the batch is `unknown` too (the folder's protected paths are then
  * looked through again: project-access.ts). With `relook`, one that left and could not be told for a reason that may
- * pass (again, or no name left) is not decided here but `deferred`, to be looked for again (Relooks).
+ * pass (again, or no name left) is not decided here but `deferred`, to be looked for again (Relooks); and one that
+ * came in, not under a protected name, whose open was refused (`refused`), is `deferredArrivals`, to be looked at again.
  */
 export function classifyChanges(changes: readonly NameChange[], { exists, inside, budget, arrivalBudget, guardedBudget, arrival, protectedName = () => false, region, relook = false, deletedArea = inDeletedArea }: { readonly exists: (fileId: bigint) => Existence; readonly inside: (path: string) => boolean; readonly budget: { left: number }; readonly arrivalBudget?: { left: number } | undefined; readonly guardedBudget?: { left: number } | undefined; readonly arrival?: ((fileId: bigint, name: string) => Arrival) | undefined; readonly protectedName?: (path: string) => boolean; readonly region?: ((name: string) => string) | undefined; readonly relook?: boolean; readonly deletedArea?: (path: string) => boolean }): Classified {
   const left = new Map<bigint, string>()
@@ -215,16 +237,23 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
   }
   const arrived: string[] = []
   const protectedArrivals: string[] = []
+  const deferredArrivals: { fileId: bigint; name: string }[] = []
   const looked = [...(lookPlain ? ordinary : []), ...(lookGuarded ? underProtected : [])]
   for (const fileId of looked) {
     const name = came.get(fileId) as string
-    const found = safely<Arrival>(() => (arrival as (fileId: bigint, name: string) => Arrival)(fileId, name), () => 'unknown')
+    let found = safely<Arrival>(() => (arrival as (fileId: bigint, name: string) => Arrival)(fileId, name), () => 'unknown')
+    // Refused: looked at again, unless under a protected name (its deny at once: see the top of this file).
+    if (found === 'refused' && relook && !guarded.has(fileId)) {
+      deferredArrivals.push({ fileId, name })
+      continue
+    }
+    if (found === 'refused') found = 'unknown'
     if (found === 'own' || found === 'unknown' || found === 'ownProtected') arrived.push(name)
     // Under a protected name by its note, a look that cannot tell gives the deny too (a deny does no harm).
     if (found === 'ownProtected' || (found === 'unknown' && guarded.has(fileId))) protectedArrivals.push(name)
   }
   const lookups = (lookPlain ? plain : 0) + (lookGuarded ? underProtected.length : 0)
-  return { moved, arrived, ...(protectedArrivals.length === 0 ? {} : { protectedArrivals }), ...(unknown === undefined ? {} : { unknown }), lookups, ...(deferred.length === 0 ? {} : { deferred }) }
+  return { moved, arrived, ...(protectedArrivals.length === 0 ? {} : { protectedArrivals }), ...(unknown === undefined ? {} : { unknown }), lookups, ...(deferred.length === 0 ? {} : { deferred }), ...(deferredArrivals.length === 0 ? {} : { deferredArrivals }) }
 }
 
 /**
@@ -256,13 +285,16 @@ export function inDeletedArea(path: string, volumeRoots: readonly string[] = [])
 }
 
 /**
- * The objects that left a watched folder and could not be told for a reason that may pass, each waiting RELOOK_MS
- * from when it was first looked for, then looked for once more and decided: gone, or every name of it in the folder,
- * nothing; anything else (still there outside, still refused, no name, an error, the budget spent) moved out. Never
- * more than `most` wait. Times are a monotonic clock's (ms), so those waiting are in the order they are due.
+ * The objects that left a watched folder and could not be told for a reason that may pass, and those that came into it
+ * whose open was refused (`arrival`), each waiting RELOOK_MS from when it was first looked at, then looked at once more
+ * and decided. One that left: gone, or every name of it in the folder, nothing; anything else (still there outside,
+ * still refused, no name, an error, the budget spent) moved out. One that came: gone, or as the folder gives (inherits),
+ * nothing; anything else (its own permissions, still refused, an error, the budget spent, no look given) arrived. Never
+ * more than `most` wait, of both. Times are a monotonic clock's (ms), so those waiting are in the order they are due.
  */
 export class Relooks {
-  readonly #pending = new Map<bigint, { readonly name: string; readonly due: number }>()
+  // Keyed by kind and ID: an object can leave one part of the folder and come into another in one batch.
+  readonly #pending = new Map<string, { readonly fileId: bigint; readonly name: string; readonly due: number; readonly arrival: boolean }>()
   readonly #delayMs: number
   readonly #most: number
 
@@ -283,37 +315,63 @@ export class Relooks {
   }
 
   /**
-   * One more to wait (one already waiting keeps its time: it is decided no later for leaving again).
-   * @returns false where `most` wait already: it is not taken, and counts as moved out.
+   * One more to wait (one already waiting keeps its time: it is decided no later for leaving, or coming, again).
+   * `arrival`: one that came in, its open refused.
+   * @returns false where `most` wait already: it is not taken, and counts as moved out (arrived).
    */
-  add(fileId: bigint, name: string, now: number): boolean {
-    if (this.#pending.has(fileId)) return true
+  add(fileId: bigint, name: string, now: number, arrival = false): boolean {
+    const key = `${arrival ? 'a' : 'l'}${String(fileId)}`
+    if (this.#pending.has(key)) return true
     if (this.#pending.size >= this.#most) return false
-    this.#pending.set(fileId, { name, due: now + this.#delayMs })
+    this.#pending.set(key, { fileId, name, due: now + this.#delayMs, arrival })
     return true
   }
 
   /**
-   * Those due by `now` (every one with `all`), looked for again and decided, each a lookup out of `budget` (none left:
-   * moved out, not looked for).
-   * @returns the names of those moved out, and how many were looked for.
+   * Those due by `now` (every one with `all`), looked at again and decided, each a lookup out of `budget` (none left:
+   * moved out or arrived, not looked at). Those that came are looked at with `arrival` (none: arrived).
+   * @returns the names of those moved out, of those arrived (where any: with whether under a protected path by the
+   * object's own names), and how many were looked at.
    */
-  decide(now: number, { exists, inside, budget, all = false, deletedArea = inDeletedArea }: { readonly exists: (fileId: bigint) => Existence; readonly inside: (path: string) => boolean; readonly budget: { left: number }; readonly all?: boolean; readonly deletedArea?: (path: string) => boolean }): { readonly moved: string[]; readonly lookups: number } {
+  decide(now: number, { exists, inside, budget, all = false, deletedArea = inDeletedArea, arrival }: { readonly exists: (fileId: bigint) => Existence; readonly inside: (path: string) => boolean; readonly budget: { left: number }; readonly all?: boolean; readonly deletedArea?: (path: string) => boolean; readonly arrival?: ((fileId: bigint, name: string) => Arrival) | undefined }): { readonly moved: string[]; readonly arrived?: { readonly name: string; readonly protectedHere: boolean }[]; readonly lookups: number } {
     const moved: string[] = []
+    const arrived: { name: string; protectedHere: boolean }[] = []
     let lookups = 0
-    for (const [fileId, { name, due }] of this.#pending) {
+    for (const [key, { fileId, name, due, arrival: came }] of this.#pending) {
       if (!all && due > now) break
-      this.#pending.delete(fileId)
-      if (budget.left <= 0) {
-        moved.push(name)
+      this.#pending.delete(key)
+      if (budget.left <= 0 || (came && arrival === undefined)) {
+        if (came) arrived.push({ name, protectedHere: false })
+        else moved.push(name)
         continue
       }
       budget.left -= 1
       lookups += 1
+      if (came) {
+        const found = safely<Arrival>(() => (arrival as (fileId: bigint, name: string) => Arrival)(fileId, name), () => 'unknown')
+        if (found !== 'gone' && found !== 'inherits') arrived.push({ name, protectedHere: found === 'ownProtected' })
+        continue
+      }
       const found = safely<Existence>(() => exists(fileId), (why) => ({ state: 'unknown', why }))
       if (leftVerdict(found, inside, deletedArea) !== 'stays') moved.push(name)
     }
-    return { moved, lookups }
+    return { moved, ...(arrived.length === 0 ? {} : { arrived }), lookups }
+  }
+
+  /** Those that left let go (a renewal covers them); those that came still wait. */
+  clearLeft(): void {
+    for (const [key, { arrival }] of this.#pending) if (!arrival) this.#pending.delete(key)
+  }
+
+  /** Those that came, let go, and their names. */
+  takeArrivals(): string[] {
+    const names: string[] = []
+    for (const [key, { name, arrival }] of this.#pending) {
+      if (!arrival) continue
+      this.#pending.delete(key)
+      names.push(name)
+    }
+    return names
   }
 
   /** None waits any more (the watch closed: its folder's next session renews first). */
@@ -493,7 +551,11 @@ export function inheritsHere(dacl: string, { projectSids, groupSid, accountSids 
 export type DrainRelooks =
   /** Each waited for until it is due, RELOOK_MS at most from the drain's start; those still waiting then (left during the drain) looked for at once: moved unless already gone. */
   | 'wait'
-  /** Let go: a renewal begins now, after they left, and covers them (and, not given, leaves the folder due again). */
+  /**
+   * Let go: a renewal begins now, after they left, and covers them (and, not given, leaves the folder due again). Those
+   * that came are looked at again at once (arrived unless gone or as the folder gives), not let go: an arrival is also
+   * looked at once more after the renewal (project-access.ts #recheckFlagged).
+   */
   | 'covered'
   /** Those due decided, the rest left waiting (decided by the watch's timer). */
   | 'leave'
@@ -504,15 +566,19 @@ export interface RelookRound {
   readonly inside: (path: string) => boolean
   readonly budget: { left: number }
   readonly deletedArea?: (path: string) => boolean
+  /** How one that came in is looked at (watchMoves' arrival look). */
+  readonly arrival?: ((fileId: bigint, name: string) => Arrival) | undefined
 }
 
 /**
  * A watch's looks again (watchMoves: Windows' calls in `round`), apart from Windows so that it can be tested anywhere.
- * `defer` takes what a batch could not tell yet (past `most`, the rest are told as `undecided` at once: a renewal);
- * `due` decides those due (every one with `all`): moved ones told as `moved`; while `wanted` says no (a renewal is due
- * and none has begun: it begins after now, and covers them whatever became of them), they are let go; a round that
- * cannot be made (its path not read: thrown) lets them go and tells `undecided`. `drain` reads all that is told
- * (`read`) and takes those waiting as `mode` says.
+ * `defer` takes what a batch could not tell yet (past `most`, the rest are told as `undecided` at once: a renewal),
+ * `deferArrivals` the arrivals whose open was refused (past `most`, told as `arrived` at once); `due` decides those due
+ * (every one with `all`): moved ones told as `moved`, arrived ones as `arrived`; while `wanted` says no (a renewal is
+ * due and none has begun: it begins after now, and covers them whatever became of them), those that left are let go
+ * (those that came are still decided: see DrainRelooks 'covered'); a round that cannot be made (its path not read:
+ * thrown) lets those that left go and tells `undecided`, and tells those that came as `arrived`. `drain` reads all that
+ * is told (`read`) and takes those waiting as `mode` says.
  */
 export class RelookWatch {
   readonly #relooks: Relooks
@@ -521,18 +587,20 @@ export class RelookWatch {
   readonly #sleep: (ms: number) => Promise<void>
   readonly #round: () => RelookRound
   readonly #moved: (path: string) => void
+  readonly #arrived: (path: string, protectedHere: boolean) => void
   readonly #undecided: (why: string) => void
   readonly #wanted: () => boolean
   readonly #closed: () => boolean
   readonly #spent: (lookups: number, ms: number) => void
 
-  constructor({ delayMs = RELOOK_MS, most = RELOOKS_MOST, now, sleep, round, moved, undecided, wanted = () => true, closed = () => false, spent = () => undefined }: { readonly delayMs?: number; readonly most?: number; readonly now: () => number; readonly sleep: (ms: number) => Promise<void>; readonly round: () => RelookRound; readonly moved: (path: string) => void; readonly undecided: (why: string) => void; readonly wanted?: () => boolean; readonly closed?: () => boolean; readonly spent?: (lookups: number, ms: number) => void }) {
+  constructor({ delayMs = RELOOK_MS, most = RELOOKS_MOST, now, sleep, round, moved, arrived, undecided, wanted = () => true, closed = () => false, spent = () => undefined }: { readonly delayMs?: number; readonly most?: number; readonly now: () => number; readonly sleep: (ms: number) => Promise<void>; readonly round: () => RelookRound; readonly moved: (path: string) => void; readonly arrived?: (path: string, protectedHere: boolean) => void; readonly undecided: (why: string) => void; readonly wanted?: () => boolean; readonly closed?: () => boolean; readonly spent?: (lookups: number, ms: number) => void }) {
     this.#relooks = new Relooks({ delayMs, most })
     this.#delayMs = delayMs
     this.#now = now
     this.#sleep = sleep
     this.#round = round
     this.#moved = moved
+    this.#arrived = arrived ?? ((path) => moved(path))
     this.#undecided = undecided
     this.#wanted = wanted
     this.#closed = closed
@@ -551,12 +619,17 @@ export class RelookWatch {
     if (full > 0) this.#undecided(`${String(full)} ${full === 1 ? 'file or folder' : 'files or folders'} that left it and could not be told yet, more than Fieldbook looks for again`)
   }
 
+  /** Arrivals whose open was refused, to wait; past the most that may, told at once as arrived (as before the look again). */
+  deferArrivals(deferred: readonly { readonly fileId: bigint; readonly name: string }[]): void {
+    for (const { fileId, name } of deferred) if (!this.#relooks.add(fileId, name, this.#now(), true)) this.#arrived(name, false)
+  }
+
   /** Those due (every one with `all`), decided. */
   due(all: boolean): void {
     if (this.#closed() || this.#relooks.size === 0) return
     if (!this.#wanted()) {
-      this.#relooks.clear()
-      return
+      this.#relooks.clearLeft()
+      if (this.#relooks.size === 0) return
     }
     const started = this.#now()
     let lookups = 0
@@ -565,9 +638,14 @@ export class RelookWatch {
       const outcome = this.#relooks.decide(started, { ...round, all })
       lookups = outcome.lookups
       for (const path of outcome.moved) this.#moved(path)
+      for (const { name, protectedHere } of outcome.arrived ?? []) this.#arrived(name, protectedHere)
     } catch (error) {
+      // Those that came, arrived (as before the look again): never dropped.
+      const came = this.#relooks.takeArrivals()
+      const left = this.#relooks.size > 0
       this.#relooks.clear()
-      this.#undecided(`what left it could not be looked for again (${error instanceof Error ? error.message : String(error)})`)
+      for (const name of came) this.#arrived(name, false)
+      if (left || came.length === 0) this.#undecided(`what left it could not be looked for again (${error instanceof Error ? error.message : String(error)})`)
     } finally {
       this.#spent(lookups, this.#now() - started)
     }
@@ -580,6 +658,8 @@ export class RelookWatch {
       await read()
       if (this.#closed()) return
       if (mode === 'covered') {
+        this.#relooks.clearLeft()
+        this.due(true)
         this.#relooks.clear()
         return
       }

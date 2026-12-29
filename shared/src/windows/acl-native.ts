@@ -1215,7 +1215,7 @@ export interface MoveWatch {
   check(): void
   drain?(mode?: DrainRelooks): Promise<void>
   close(): void
-  /** How many objects that left wait to be looked for again, undecided (none once `drain` is done). */
+  /** How many objects that left, or came in refused, wait to be looked at again, undecided (none once `drain` is done). */
   readonly undecided?: number
   /**
    * What it has cost so far: objects looked at by ID, notes read, and the time spent reading and looking (ms); of
@@ -1418,7 +1418,10 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     cost.arrivals += 1
     try {
       const found = openById(fileId, READ_CONTROL | FILE_READ_ATTRIBUTES)
-      if (typeof found === 'number') return missing(found) ? 'gone' : 'unknown'
+      // Refused: on Windows without POSIX deletes, a file whose delete is pending cannot be opened (the owner's Server
+      // 2019 run: PowerShell's Move-Item -Force over a held file); or its permissions refuse the supervisor. Looked at
+      // again unless under a protected name (move-watch.ts says why that is safe).
+      if (typeof found === 'number') return missing(found) ? 'gone' : found === ERROR_ACCESS_DENIED ? 'refused' : 'unknown'
       try {
         // Under a protected path by its own names (a short name in the note is no guide), each relative to the folder.
         const relative = (path: string): string => path.replace(/^\\\\\?\\/, '').slice(win32.normalize(final as string).replace(/^\\\\\?\\/, '').length).replace(/^\\+/, '')
@@ -1441,7 +1444,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
       cost.arrivalMs += performance.now() - started
     }
   }
-  /** What left and could not be told for a reason that may pass (a delete pending), to be looked for again. */
+  /** What left and could not be told for a reason that may pass (a delete pending), and arrivals refused, to be looked at again. */
   const relooks = new RelookWatch({
     delayMs: relookMs,
     now: () => performance.now(),
@@ -1451,9 +1454,10 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
       const now = ops.finalPath(handle)
       if (typeof now === 'string') final = now
       folders = new Map()
-      return { exists: lookup, inside: (path) => insideFolder(final as string, path), budget, deletedArea }
+      return { exists: lookup, inside: (path) => insideFolder(final as string, path), budget, deletedArea, arrival }
     },
     moved: (path) => events.moved(path),
+    arrived: (path, protectedHere) => events.arrived?.(path, protectedHere),
     undecided: (why) => (events.undecided === undefined ? events.unknown(why) : events.undecided(why)),
     // A renewal is due and none has begun (one begun takes what is due first): it begins after now, and covers them.
     wanted: () => events.wanted?.() !== false,
@@ -1562,6 +1566,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         cost.lookups += outcome.lookups
         for (const path of outcome.moved) events.moved(path)
         relooks.defer(outcome.deferred ?? [])
+        relooks.deferArrivals(outcome.deferredArrivals ?? [])
         for (const path of outcome.arrived) events.arrived?.(path, outcome.protectedArrivals?.includes(path) === true)
         if (outcome.unknown !== undefined) events.unknown(outcome.unknown)
         } catch (error) {

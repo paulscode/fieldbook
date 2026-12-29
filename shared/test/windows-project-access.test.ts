@@ -1308,6 +1308,126 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     })
   })
 
+  describe('an arrival whose open is refused (ERROR_ACCESS_DENIED: a delete pending on Windows without POSIX deletes, the owner\'s Server 2019 run) is looked at again', () => {
+    it('with relook, one refused not under a protected name is deferred, not arrived; under a protected name (or a short name) it is arrived and protected at once; without relook, arrived as before', () => {
+      const protectedName = (name: string): boolean => name.toLowerCase().split('\\').includes('.git')
+      const batch = [change(FILE_ACTION.added, 60, 'held-edit.txt'), change(FILE_ACTION.added, 61, '.git\\hooks\\pre-commit'), change(FILE_ACTION.added, 62, 'PROGRA~1\\x'), change(FILE_ACTION.added, 63, 'other.txt')]
+      const arrival = (id: bigint): Arrival => (id === 63n ? 'unknown' : 'refused')
+      const options = { exists: (): Existence => ({ state: 'gone' }), inside: (path: string) => insideFolder(ROOT, path), budget: { left: 100 }, arrival, protectedName }
+      const outcome = classifyChanges(batch, { ...options, relook: true })
+      expect(outcome.deferredArrivals).toEqual([{ fileId: 60n, name: 'held-edit.txt' }])
+      // Any other error is as before: arrived at once.
+      expect(outcome.arrived).toEqual(['other.txt', '.git\\hooks\\pre-commit', 'PROGRA~1\\x'])
+      expect(outcome.protectedArrivals).toEqual(['.git\\hooks\\pre-commit', 'PROGRA~1\\x'])
+      const before = classifyChanges(batch, { ...options, budget: { left: 100 } })
+      expect(before.deferredArrivals).toBeUndefined()
+      expect(before.arrived).toEqual(['held-edit.txt', 'other.txt', '.git\\hooks\\pre-commit', 'PROGRA~1\\x'])
+    })
+
+    const make = ({ most, round, wanted = () => true }: { most?: number; round?: () => { exists: (id: bigint) => Existence; inside: (path: string) => boolean; budget: { left: number }; arrival?: (id: bigint, name: string) => Arrival }; wanted?: () => boolean } = {}) => {
+      const clock = { now: 0 }
+      const told = { moved: [] as string[], arrived: [] as [string, boolean][], undecided: [] as string[], looks: [] as bigint[] }
+      const now = new Map<bigint, Arrival>()
+      const watch = new RelookWatch({
+        delayMs: 1000,
+        ...(most === undefined ? {} : { most }),
+        now: () => clock.now,
+        sleep: async (ms) => void (clock.now += ms),
+        round: round ?? (() => ({ exists: () => ({ state: 'gone' }), inside: () => true, budget: { left: 100 }, arrival: (id) => (told.looks.push(id), now.get(id) ?? 'gone') })),
+        moved: (path) => void told.moved.push(path),
+        arrived: (path, protectedHere) => void told.arrived.push([path, protectedHere]),
+        undecided: (why) => void told.undecided.push(why),
+        wanted,
+      })
+      return { watch, clock, told, now }
+    }
+
+    it('RELOOK_MS later: gone, nothing; opens and inherits, nothing; its own, arrived (protected where its own names say so); still refused or unknown, arrived', () => {
+      const { watch, clock, told, now } = make()
+      watch.deferArrivals([1n, 2n, 3n, 4n, 5n, 6n].map((fileId) => ({ fileId, name: `f${String(fileId)}` })))
+      now.set(2n, 'inherits').set(3n, 'own').set(4n, 'refused').set(5n, 'unknown').set(6n, 'ownProtected')
+      clock.now = 999
+      watch.due(false)
+      expect(told.looks).toEqual([])
+      expect(watch.undecided).toBe(6)
+      clock.now = 1000
+      watch.due(false)
+      expect(told.looks).toEqual([1n, 2n, 3n, 4n, 5n, 6n])
+      expect(told.arrived).toEqual([['f3', false], ['f4', false], ['f5', false], ['f6', true]])
+      expect(told.moved).toEqual([])
+      expect(watch.undecided).toBe(0)
+    })
+
+    it("a session start's drain ('wait') decides them before it ends: still refused at the deadline, arrived; never dropped", async () => {
+      const { watch, clock, told, now } = make()
+      watch.deferArrivals([{ fileId: 1n, name: 'held-edit.txt' }])
+      now.set(1n, 'refused').set(2n, 'refused')
+      clock.now = 200
+      let reads = 0
+      await watch.drain(async () => {
+        reads += 1
+        // One more refused during the drain: decided at the deadline too.
+        if (reads === 1) watch.deferArrivals([{ fileId: 2n, name: 'during.txt' }])
+      })
+      expect(told.arrived).toEqual([['held-edit.txt', false], ['during.txt', false]])
+      expect(clock.now).toBeLessThanOrEqual(1200)
+      expect(watch.undecided).toBe(0)
+      // Gone by then (the Server 2019 case): nothing.
+      const gone = make()
+      gone.watch.deferArrivals([{ fileId: 1n, name: 'held-edit.txt' }])
+      await gone.watch.drain(async () => undefined)
+      expect(gone.told.looks).toEqual([1n])
+      expect(gone.told.arrived).toEqual([])
+      expect(gone.watch.undecided).toBe(0)
+    })
+
+    it("past the most that may wait, arrived at once; the budget spent or a round that cannot be made, arrived; a renewal due (wanted false) or begun ('covered') still decides them", async () => {
+      const full = make({ most: 1 })
+      full.watch.defer([{ fileId: 9n, name: 'left.txt' }])
+      full.watch.deferArrivals([{ fileId: 1n, name: 'a' }, { fileId: 2n, name: 'b' }])
+      expect(full.told.arrived).toEqual([['a', false], ['b', false]])
+      expect(full.watch.undecided).toBe(1)
+      const spent = make({ round: () => ({ exists: () => ({ state: 'gone' }), inside: () => true, budget: { left: 0 }, arrival: () => 'gone' }) })
+      spent.watch.deferArrivals([{ fileId: 1n, name: 'a' }])
+      spent.watch.due(true)
+      expect(spent.told.arrived).toEqual([['a', false]])
+      const broken = make({ round: () => { throw new Error('its path could not be read back') } })
+      broken.watch.deferArrivals([{ fileId: 1n, name: 'a' }])
+      broken.watch.due(true)
+      expect(broken.told.arrived).toEqual([['a', false]])
+      expect(broken.told.undecided).toEqual([])
+      expect(broken.watch.undecided).toBe(0)
+      let wanted = true
+      const due = make({ wanted: () => wanted })
+      due.watch.defer([{ fileId: 9n, name: 'left.txt' }])
+      due.watch.deferArrivals([{ fileId: 1n, name: 'a' }])
+      due.now.set(1n, 'own')
+      wanted = false
+      due.clock.now = 1000
+      due.watch.due(false)
+      expect(due.told.arrived).toEqual([['a', false]])
+      expect(due.told.moved).toEqual([])
+      expect(due.watch.undecided).toBe(0)
+      const covered = make()
+      covered.watch.defer([{ fileId: 9n, name: 'left.txt' }])
+      covered.watch.deferArrivals([{ fileId: 1n, name: 'a' }, { fileId: 2n, name: 'b' }])
+      covered.now.set(1n, 'refused')
+      await covered.watch.drain(async () => undefined, 'covered')
+      expect(covered.told.looks).toEqual([1n, 2n])
+      expect(covered.told.arrived).toEqual([['a', false]])
+      expect(covered.told.moved).toEqual([])
+      expect(covered.watch.undecided).toBe(0)
+    })
+
+    it('Relooks keeps one that left and one that came apart, even for the same ID; without an arrival look, one that came is arrived', () => {
+      const relooks = new Relooks({ delayMs: 10 })
+      expect(relooks.add(1n, 'out', 0)).toBe(true)
+      expect(relooks.add(1n, 'in', 0, true)).toBe(true)
+      expect(relooks.size).toBe(2)
+      expect(relooks.decide(10, { exists: () => ({ state: 'names', names: ['C:\\elsewhere\\out'] }), inside: (path) => insideFolder(ROOT, path), budget: { left: 10 } })).toEqual({ moved: ['out'], arrived: [{ name: 'in', protectedHere: false }], lookups: 1 })
+    })
+  })
+
   it('every object that comes in is looked at, however new its creation time says it is (a command can set it: F-R6-ARRIVAL-1); with permissions of its own it is an arrival; one that also left a name in the batch is not looked at', () => {
     const asked: string[] = []
     const arrival = (_id: bigint, name: string): Arrival => (asked.push(name), name.startsWith('own') ? 'own' : 'inherits')
