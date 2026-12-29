@@ -635,7 +635,13 @@ if ($live) {
   try {
     Set-Content -LiteralPath (Join-Path $t4 'held-edit.txt.tmp') -Value 'two'
     try { Move-Item -LiteralPath (Join-Path $t4 'held-edit.txt.tmp') -Destination (Join-Path $t4 'held-edit.txt') -Force -ErrorAction Stop }
-    catch { $t4HeldHow = "not replaced while held (Windows refused: $($_.Exception.Message)), deleted while held instead"; Remove-Item -LiteralPath (Join-Path $t4 'held-edit.txt') -Force }
+    catch {
+      # Where Windows deletes without POSIX semantics (Server 2019), Move-Item -Force's delete of the old file left it
+      # pending and the rename then found its name taken; a second delete is refused (access denied) for that reason.
+      $t4HeldHow = "not replaced while held (Windows refused: $($_.Exception.Message))"
+      try { Remove-Item -LiteralPath (Join-Path $t4 'held-edit.txt') -Force -ErrorAction Stop; $t4HeldHow += ', deleted while held instead' }
+      catch { $t4HeldHow += ", its delete already pending from Move-Item's (a second refused: $($_.Exception.Message))" }
+    }
     Start-Sleep -Milliseconds 1000
   } finally { $t4Held.Close() }
   Remove-Item -LiteralPath (Join-Path $t4 'held-edit.txt.tmp') -Force -ErrorAction SilentlyContinue
