@@ -240,7 +240,7 @@ describe('the release workflow', () => {
     const gate = release.jobs['ci']
     expect(gate?.uses).toBe('./.github/workflows/ci.yml')
     expect(gate?.needs).toEqual(['artifacts'])
-    expect(gate?.with).toEqual({ light: true, integration: true, privacy: true, dsh_pin_gate: false, vscode: true, setup_matrix: true, arm64: false, macos: true, windows: true, required: 'checks panel integration privacy setup-matrix macos windows vscode-windows' })
+    expect(gate?.with).toEqual({ light: true, integration: true, privacy: true, dsh_pin_gate: false, vscode: true, setup_matrix: true, arm64: false, macos: true, windows: true, required: 'checks panel integration privacy setup-matrix macos windows dsh-install-compare vscode-windows' })
     const callInputs = ci.on.workflow_call?.inputs ?? {}
     expect(Object.keys(gate?.with ?? {}).filter((input) => !(input in callInputs))).toEqual([])
     const { required, ...same } = callInputs
@@ -302,8 +302,12 @@ describe('the release workflow', () => {
     expect(gate({ ...skipped, changes: 'skipped' }, { EVENT: 'push' })).toBe(1)
     expect(gate({ ...skipped, changes: 'failure', windows: 'skipped', macos: 'skipped' }, { EVENT: 'push' })).toBe(1)
     // A branch that changed setup/ (or a push to main: changes says true there whatever changed): all three needed.
-    const needed = { ...base, changes: changes('true'), macos: ran, windows: windowsRan, 'windows-install-only': 'success' }
+    const needed = { ...base, changes: changes('true'), macos: ran, windows: windowsRan, 'windows-install-only': 'success', 'dsh-install-compare': 'success' }
     expect(gate(needed, { EVENT: 'push' })).toBe(0)
+    // Fieldbook's installer against npm ci runs, and is needed, where the end-to-end tests are.
+    expect(gate({ ...needed, 'dsh-install-compare': 'skipped' }, { EVENT: 'push' })).toBe(1)
+    expect(gate({ ...needed, 'dsh-install-compare': 'failure' }, { EVENT: 'push' })).toBe(1)
+    expect(gate({ ...skipped, 'dsh-install-compare': 'skipped' }, { EVENT: 'push' })).toBe(0)
     // Each of windows' legs must say it ran its part.
     expect(gate({ ...needed, windows: ran }, { EVENT: 'push' })).toBe(1)
     expect(gate({ ...needed, windows: { result: 'success', outputs: { e2e: 'true', part: 'live', live: 'true' } } }, { EVENT: 'push' })).toBe(1)
@@ -315,16 +319,22 @@ describe('the release workflow', () => {
     // A release: needed whatever changes said, by the jobs release.yml names and by the end-to-end steps' outputs;
     // windows runs every step on its runner (uninstall, then the install alone again: part all), install-only not.
     const releaseNeeds = String(release.jobs['ci']?.with?.['required'])
-    const releaseRun = { ...base, changes: changes('true'), macos: ran, windows: { result: 'success', outputs: { e2e: 'true', part: 'all' } }, 'windows-install-only': 'skipped', integration: 'success', privacy: 'success', 'setup-matrix': 'success' }
+    const releaseRun = { ...base, changes: changes('true'), macos: ran, windows: { result: 'success', outputs: { e2e: 'true', part: 'all' } }, 'windows-install-only': 'skipped', 'dsh-install-compare': 'success', integration: 'success', privacy: 'success', 'setup-matrix': 'success' }
     expect(gate(releaseRun, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(0)
+    expect(gate({ ...releaseRun, 'dsh-install-compare': 'skipped' }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(1)
     expect(gate({ ...releaseRun, changes: changes('false') }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(0)
     expect(gate({ ...releaseRun, changes: changes('false'), windows: 'success' }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(1)
     expect(gate({ ...releaseRun, windows: ran }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(1)
     expect(gate({ ...releaseRun, windows: { result: 'success', outputs: { e2e: 'true', part: 'setup' } } }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(1)
     expect(gate({ ...releaseRun, changes: changes('false'), macos: 'success' }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(1)
     // Run workflow with windows ticked: always needed.
-    const dispatch = { checks: 'success', panel: 'success', changes: changes('true'), windows: windowsRan, 'windows-install-only': 'success' }
+    const dispatch = { checks: 'success', panel: 'success', changes: changes('true'), windows: windowsRan, 'windows-install-only': 'success', 'dsh-install-compare': 'success' }
     expect(gate(dispatch, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true' })).toBe(0)
+    expect(gate({ ...dispatch, 'dsh-install-compare': 'skipped' }, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true' })).toBe(1)
+    // The pin gate needs it, whatever else is ticked.
+    const pinGate = { checks: 'success', panel: 'success', integration: 'success', privacy: 'success', 'dsh-install-compare': 'success' }
+    expect(gate(pinGate, { EVENT: 'workflow_dispatch', LIGHT: 'true', PIN_GATE: 'true' })).toBe(0)
+    expect(gate({ ...pinGate, 'dsh-install-compare': 'skipped' }, { EVENT: 'workflow_dispatch', LIGHT: 'true', PIN_GATE: 'true' })).toBe(1)
     expect(gate({ ...dispatch, 'windows-install-only': 'skipped' }, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true' })).toBe(1)
     expect(gate({ ...dispatch, windows: 'success' }, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true' })).toBe(1)
     // ... and without it, neither windows job.

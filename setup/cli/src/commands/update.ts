@@ -178,7 +178,7 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
       await installDsh({ paths, pinDir: core.pinDir, version: pin.dsh.version, nodePath: install.node.path, env, onOutput: () => undefined, ...(windowsSandbox ? { prepareFolder } : {}) })
     } catch (error) {
       if (!(error instanceof DshInstallError)) throw error
-      report.fail(`DeepSeek Harness could not be installed: ${error.message}`, error.inUseFix ?? 'Check the network connection to registry.npmjs.org, then run fieldbook update again.')
+      report.fail(`DeepSeek Harness could not be installed: ${error.message}`, error.inUseFix ?? error.fix ?? 'Check the network connection to registry.npmjs.org, then run fieldbook update again.')
       return EXIT.install
     }
     say(report, false, `DeepSeek Harness ${pin.dsh.version}`, repaired)

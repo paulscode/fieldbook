@@ -105,7 +105,7 @@ describe('installing the pinned dsh', () => {
 
   it('refuses what npm left that is not whole, and replaces a damaged install with a whole one', async () => {
     fakeNpm('process.exit(0)')
-    await expect(install()).rejects.toThrow(/npm finished, but the install is not whole/)
+    await expect(install()).rejects.toThrow(/the install finished, but is not whole/)
     fakeNpm(NPM_THAT_INSTALLS)
     const target = await install()
     rmSync(join(target, 'node_modules', 'yaml'), { recursive: true })
@@ -164,7 +164,7 @@ describe("the stats' write in progress, in the install", () => {
     expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5', process.platform, { deep: true })).toEqual([])
     // Only that name, at the top: one like it deeper down, or of another name, is still found.
     writeFileSync(join(target, 'node_modules', '.fieldbook-stats.0123456789ab.tmp'), 'x')
-    expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual(['node_modules/.fieldbook-stats.0123456789ab.tmp was not installed by npm.'])
+    expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual(['node_modules/.fieldbook-stats.0123456789ab.tmp was not part of the install.'])
     rmSync(join(target, 'node_modules', '.fieldbook-stats.0123456789ab.tmp'))
     expect((await removeLeftovers(paths)).removed).toEqual(['0.2.2-rc.5/.fieldbook-stats.0123456789ab.tmp'])
     expect(existsSync(join(target, '.fieldbook-stats.0123456789ab.tmp'))).toBe(false)
@@ -188,12 +188,12 @@ describe('whether an install is whole', () => {
     // As the adversarial review did: dsh's code replaced, its version left as it was.
     mkdirSync(join(target, 'node_modules', '@deepseek-ai', 'dsh', 'lib'), { recursive: true })
     writeFileSync(join(target, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'), 'console.log("not dsh")\n')
-    expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual(['node_modules/@deepseek-ai/dsh/lib/bin.js was not installed by npm.'])
+    expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual(['node_modules/@deepseek-ai/dsh/lib/bin.js was not part of the install.'])
     rmSync(join(target, 'node_modules', '@deepseek-ai', 'dsh', 'lib'), { recursive: true })
     writeFileSync(join(target, 'node_modules', 'yaml', 'package.json'), JSON.stringify({ version: '2.7.0', main: 'other.js' }))
-    expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual(['node_modules/yaml/package.json is not as npm installed it.'])
+    expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual(['node_modules/yaml/package.json is not as it was installed.'])
     rmSync(join(target, '.fieldbook-files'))
-    expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual([`${target} has no list of its files (.fieldbook-files), so whether each is as npm installed it cannot be told.`])
+    expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual([`${target} has no list of its files (.fieldbook-files), so whether each is as it was installed cannot be told.`])
   })
 
   it("on macOS, gives node-pty's spawn-helper the executable bit npm's skipped install script would, and finds one without it", async () => {
@@ -251,12 +251,12 @@ describe('the routine check, by the files\' stats', () => {
     fakeNpm(NPM_THAT_INSTALLS)
     const target = await install()
     writeFileSync(join(target, 'node_modules', 'yaml', 'extra.js'), 'x')
-    expect(await checkDshInstall(target, pinDir, VERSION)).toEqual(['node_modules/yaml/extra.js was not installed by npm.'])
+    expect(await checkDshInstall(target, pinDir, VERSION)).toEqual(['node_modules/yaml/extra.js was not part of the install.'])
     rmSync(join(target, 'node_modules', 'yaml', 'extra.js'))
     writeFileSync(yaml(target), JSON.stringify({ version: '2.7.0', main: 'other.js' }))
-    expect(await checkDshInstall(target, pinDir, VERSION)).toEqual(['node_modules/yaml/package.json is not as npm installed it.'])
+    expect(await checkDshInstall(target, pinDir, VERSION)).toEqual(['node_modules/yaml/package.json is not as it was installed.'])
     rmSync(join(target, 'node_modules', '@deepseek-ai', 'dsh', 'index.js'))
-    expect(await checkDshInstall(target, pinDir, VERSION)).toEqual(['node_modules/@deepseek-ai/dsh/index.js is missing.', 'node_modules/yaml/package.json is not as npm installed it.'])
+    expect(await checkDshInstall(target, pinDir, VERSION)).toEqual(['node_modules/@deepseek-ai/dsh/index.js is missing.', 'node_modules/yaml/package.json is not as it was installed.'])
   })
 
   it('reads again a file whose stats differ, and counts only a change of its contents; the stats then to keep anew', async () => {
@@ -277,7 +277,7 @@ describe('the routine check, by the files\' stats', () => {
     const target = await install()
     await new Promise((resolve) => setTimeout(resolve, 20))
     rewriteKeepingTimes(code(target))
-    expect(await checkDshInstall(target, pinDir, VERSION, 'linux')).toEqual(['node_modules/yaml/index.js is not as npm installed it.'])
+    expect(await checkDshInstall(target, pinDir, VERSION, 'linux')).toEqual(['node_modules/yaml/index.js is not as it was installed.'])
   })
 
   it('on Windows (no change time kept), misses that rewrite, as install-dsh.ts says; the deep check finds it', async () => {
@@ -289,7 +289,7 @@ describe('the routine check, by the files\' stats', () => {
     expect(readFileSync(join(target, '.fieldbook-stats'), 'utf8')).toMatch(/ - {2}\.\/node_modules\/yaml\/package\.json\n/)
     rewriteKeepingTimes(code(target))
     expect(await checkDshInstall(target, pinDir, VERSION, 'win32')).toEqual([])
-    expect(await checkDshInstall(target, pinDir, VERSION, 'win32', { deep: true })).toEqual(['node_modules/yaml/index.js is not as npm installed it.'])
+    expect(await checkDshInstall(target, pinDir, VERSION, 'win32', { deep: true })).toEqual(['node_modules/yaml/index.js is not as it was installed.'])
   })
 
   it('reads every file where the stats are missing (an install of an older Fieldbook) or are of another list', async () => {
@@ -305,7 +305,7 @@ describe('the routine check, by the files\' stats', () => {
     // Stats of another list count for nothing: a change they would not show is found by reading.
     writeFileSync(join(target, '.fieldbook-stats'), kept.replace(/^fieldbook-stats 1 [0-9a-f]{64}/, `fieldbook-stats 1 ${'0'.repeat(64)}`))
     rewriteKeepingTimes(code(target))
-    expect(await checkDshInstall(target, pinDir, VERSION, 'win32')).toEqual(['node_modules/yaml/index.js is not as npm installed it.'])
+    expect(await checkDshInstall(target, pinDir, VERSION, 'win32')).toEqual(['node_modules/yaml/index.js is not as it was installed.'])
   })
 })
 

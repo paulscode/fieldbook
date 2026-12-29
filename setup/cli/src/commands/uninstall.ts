@@ -49,6 +49,7 @@ import { EXIT, pathsOf } from '../context.ts'
 import type { Io } from '../context.ts'
 import { coreSource, isOurLauncher, readLauncher, readOwnPin } from '../core.ts'
 import { checkDshInstall } from '../install-dsh.ts'
+import { TARBALLS } from '../tarball-install.ts'
 import { MADE_FOLDERS_FILE, onlyOuter, readMadeFolders, readUserPathNote, removeEmptyFolders, USER_PATH_FILE } from '../folders.ts'
 import { processesIn, stopProcesses } from '../processes.ts'
 import { dshProjectKey, questionFolder } from '../question.ts'
@@ -401,7 +402,8 @@ const OWN_ENTRIES = {
   data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'proxy', 'tmp', 'windows', 'install.json', MADE_FOLDERS_FILE, USER_PATH_FILE, TOKEN_FOR_FILE, TOKEN_CA_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, LINKED_FILES_FILE, 'agent.where', 'agent.where.lock'],
   config: ['config.json', 'dsh.patch.yml', 'server-ca-*', 'fieldbook-sandbox.dpapi', 'fieldbook-sandboxnet.dpapi'],
   state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*', 'checkpoints', 'windows-access.json', 'windows-access', SESSIONS_SEEN_NAME, WINDOWS_SETTINGS_NAME],
-  cache: ['npm', 'first-question', 'node-v*'],
+  // npm's cache (npm ci's --cache), and the tarballs Fieldbook's own installer keeps (tarball-install.ts TARBALLS).
+  cache: ['npm', TARBALLS, 'first-question', 'node-v*'],
 } as const
 
 /** Whether a name in one of Fieldbook's folders is one Fieldbook names there. */

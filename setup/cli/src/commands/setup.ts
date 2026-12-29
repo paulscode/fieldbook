@@ -69,7 +69,7 @@ import { coreSource, installCore, isOurLauncher, launcherText, readLauncher, rea
 import type { CoreSource, InstalledCore, PinJson } from '../core.ts'
 import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders, readUserPathNote, recordMadeFolders } from '../folders.ts'
 import { dshDownload, DshInstallError, inspectDshInstall, installDsh, removeLeftovers, writeDshStats } from '../install-dsh.ts'
-import type { InstallDshOptions } from '../install-dsh.ts'
+import type { DshInstaller, InstallDshOptions } from '../install-dsh.ts'
 import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
 import { originOf, readTokenCa, readTokenHost, tokenIsFor, writeTokenCa, writeTokenHost } from '../token-host.ts'
@@ -745,14 +745,15 @@ class Setup {
       if (stats !== undefined && !this.#options.dryRun) await writeDshStats(root, stats)
       report.ok(`DeepSeek Harness ${pin.dsh.version} is installed, and whole, in ${tilde(root, env)}`)
     } else if (this.#options.dryRun) {
-      report.note(`Would install DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} with npm, from Fieldbook's lockfile (${takes}).`)
+      report.note(`Would install DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} from Fieldbook's lockfile (${takes}).`)
     } else {
       if (!(await this.#confirm(`Install DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} (${takes})?`, true))) {
         throw new StepFailed(EXIT.install, 'DeepSeek Harness was not installed: you said no.', ['Run fieldbook setup again when you are ready.'])
       }
       await this.#stopIdleAgent('to replace DeepSeek Harness')
-      report.note(`Installing DeepSeek Harness ${pin.dsh.version} with npm, from Fieldbook's lockfile (${takes}); no package's install script runs...`)
+      report.note(`Installing DeepSeek Harness ${pin.dsh.version} from Fieldbook's lockfile (${takes}): each package from the npm registry, checked against the lockfile's hash; no package's install script runs...`)
       const started = Date.now()
+      let installer = { by: 'tarballs' } as DshInstaller
       // A stop (Ctrl-C, SIGTERM, SIGHUP, or with --events the end of stdin) stops npm, and nothing of the install is kept.
       const stop = new AbortController()
       this.#stopsItself += 1
@@ -770,6 +771,7 @@ class Setup {
           env,
           signal: stop.signal,
           ...(this.#readAhead(computer, pin) ?? {}),
+          onInstaller: (how) => (installer = how),
           onOutput: (line) => report.detail(line),
           onProgress: (seconds) => {
             report.note(`still installing (${seconds} s)`)
@@ -779,14 +781,17 @@ class Setup {
       } catch (error) {
         if (stop.signal.aborted) throw new Cancelled('install')
         if (!(error instanceof DshInstallError)) throw error
-        if (error.inUseFix !== undefined) throw new StepFailed(EXIT.install, `DeepSeek Harness could not be installed: ${error.message}`, [error.inUseFix])
+        const fix = error.inUseFix ?? error.fix
+        if (fix !== undefined) throw new StepFailed(EXIT.install, `DeepSeek Harness could not be installed: ${error.message}`, [fix])
         throw new StepFailed(EXIT.install, `DeepSeek Harness could not be installed: ${error.message}`, [
-          `npm's own output is in ${tilde(join(this.#paths.stateDir, 'setup.log'), env)}. Check the network connection to registry.npmjs.org (and the proxy, if one is set), then run setup again.`,
+          `What the install said is in ${tilde(join(this.#paths.stateDir, 'setup.log'), env)}. Check the network connection to registry.npmjs.org (and the proxy, if one is set), then run setup again.`,
         ])
       } finally {
         unlisten()
       }
-      report.ok(`Installed DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} (${Math.round((Date.now() - started) / 1000)} s)`)
+      const seconds = Math.round((Date.now() - started) / 1000)
+      report.ok(`Installed DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} (${seconds} s, ${installer.by === 'tarballs' ? "by Fieldbook's installer, each package checked against the lockfile's hash" : 'with npm ci'})`)
+      if (installer.by === 'npm' && installer.why !== undefined) report.note(`npm ci did the install, as Fieldbook's own installer could not: ${installer.why}.`)
       this.#changes.push(`installed DeepSeek Harness ${pin.dsh.version}`)
     }
     let core

@@ -166,7 +166,7 @@ jobs:
       arm64: false
       macos: true
       windows: true
-      required: checks panel integration privacy setup-matrix macos windows vscode-windows
+      required: checks panel integration privacy setup-matrix macos windows dsh-install-compare vscode-windows
 
   draft:
     needs: [settings, artifacts, rebuild, ci]

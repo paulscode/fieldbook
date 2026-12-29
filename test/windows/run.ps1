@@ -266,8 +266,10 @@ if ($connected) {
   # setup.log, with the time each part of DeepSeek Harness's install took (and, through first-run.mjs, setup.txt has
   # each line setup said with its time); uninstall takes it away.
   Copy-Item -LiteralPath (Join-Path $root 'state\setup.log') -Destination (Join-Path $logs 'setup-log.txt') -Force -ErrorAction SilentlyContinue
-  $npmTimes = @(Get-Content -LiteralPath (Join-Path $logs 'setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '\| (npm ci|the installed packages|the list of its|their stats kept|moved into place|the sandbox.s read entry|its folder prepared|the sandbox.s permissions given).*: [\d.]+ s$' } | ForEach-Object { $_.Trim(' ', '|') })
+  $npmTimes = @(Get-Content -LiteralPath (Join-Path $logs 'setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '\| (npm ci|the install planned|tarballs downloaded|tarballs checked|files unpacked|bin links made|the installed packages|the list of its|their stats kept|moved into place|the sandbox.s read entry|its folder prepared|the sandbox.s permissions given).*: [\d.]+ s$' } | ForEach-Object { $_.Trim(' ', '|') })
   Note "DeepSeek Harness's install: $($npmTimes -join '; ')"
+  # Fieldbook's own installer, not npm ci: nothing on the runner asks for npm (setup-log.txt says why it did).
+  if (@($npmTimes | Where-Object { $_ -match '^files unpacked' }).Count -eq 0) { Fail "setup did not install DeepSeek Harness with Fieldbook's own installer (logs\setup-log.txt says why)" }
   $remade = @(Get-Content -LiteralPath (Join-Path $logs 'setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'folder made again: ' } | ForEach-Object { $_.Trim(' ', '|') })
   if ($remade.Count -gt 0) { Note "DeepSeek Harness's install: $($remade -join '; ')" }
   $said = Log 'setup'
@@ -1540,8 +1542,9 @@ if ($Part -in 'all', 'install-only') {
   # is not connected and uninstall takes everything away again without --clean.
   $code = Step 'install-only' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--install-only', '--yes') -Timed
   Copy-Item -LiteralPath (Join-Path $root 'state\setup.log') -Destination (Join-Path $logs 'install-only-setup-log.txt') -Force -ErrorAction SilentlyContinue
-  $npmTimes = @(Get-Content -LiteralPath (Join-Path $logs 'install-only-setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '\| (npm ci|the installed packages|the list of its|their stats kept|moved into place|the sandbox.s read entry|its folder prepared|the sandbox.s permissions given).*: [\d.]+ s$' } | ForEach-Object { $_.Trim(' ', '|') })
+  $npmTimes = @(Get-Content -LiteralPath (Join-Path $logs 'install-only-setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '\| (npm ci|the install planned|tarballs downloaded|tarballs checked|files unpacked|bin links made|the installed packages|the list of its|their stats kept|moved into place|the sandbox.s read entry|its folder prepared|the sandbox.s permissions given).*: [\d.]+ s$' } | ForEach-Object { $_.Trim(' ', '|') })
   Note "DeepSeek Harness's install: $($npmTimes -join '; ')"
+  if ($code -eq 0 -and @($npmTimes | Where-Object { $_ -match '^files unpacked' }).Count -eq 0) { Fail "setup --install-only did not install DeepSeek Harness with Fieldbook's own installer (logs\install-only-setup-log.txt says why)" }
   $remade = @(Get-Content -LiteralPath (Join-Path $logs 'install-only-setup-log.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'folder made again: ' } | ForEach-Object { $_.Trim(' ', '|') })
   if ($remade.Count -gt 0) { Note "DeepSeek Harness's install: $($remade -join '; ')" }
   if ($code -ne 0) { Fail "setup.ps1 --install-only ended with exit code $code" }

@@ -1,15 +1,20 @@
-// Installing the pinned dsh (PLAN §3.6 step 2, §3.7): `npm ci --ignore-scripts` of the pin's package.json and
-// package-lock.json, with the private Node's own npm and a cache of Fieldbook's own, into dsh/<version>/ in the
-// Fieldbook home. No package's install script runs (SPIKE.md §1: on Linux dsh needs none; on macOS the one thing
-// they would do, the executable bit of node-pty's spawn-helper, is done here: restoreSpawnHelper).
+// Installing the pinned dsh (PLAN §3.6 step 2, §3.7): the pin's package.json and package-lock.json installed as `npm ci
+// --ignore-scripts` would install them, into dsh/<version>/ in the Fieldbook home. By default Fieldbook's own installer
+// does it (tarball-install.ts: each of the lockfile's tarballs fetched from the registry, checked against its sha512
+// and unpacked, with npm's own tree, settings and bin links), about ten times quicker than npm ci on Windows; where it
+// cannot (npm settings it does not follow, a proxy it cannot use, the download failing) before it has written a
+// package's file, npm ci of the private Node's own npm does the install instead, in the same folder, and the log and
+// setup say why. A tarball whose sha512 is not the lockfile's stops the install, never falling back. No package's
+// install script runs either way (SPIKE.md §1: on Linux dsh needs none; on macOS the one thing they would do, the
+// executable bit of node-pty's spawn-helper, is done here: restoreSpawnHelper).
 //
-// npm installs into a folder beside the final one, which takes the final name only once npm has finished and the
-// install has been checked: so dsh/<version> is always a whole install, and a new pin can be installed beside an older
-// one that is in use (the switch to it is then one write of install.json).
+// The install goes into a folder beside the final one, which takes the final name only once the install has finished
+// and been checked: so dsh/<version> is always a whole install, and a new pin can be installed beside an older one
+// that is in use (the switch to it is then one write of install.json).
 //
-// "Whole" means more than the versions: once npm has installed the locked packages (each checked by npm against the
-// lockfile's integrity hash), the SHA-256 of every file it put there is listed in DSH_FILES, in the install, and a
-// deep check reads every file again against that list, and finds any file that is not on it.
+// "Whole" means more than the versions: once the locked packages are installed (each checked against the lockfile's
+// integrity hash), the SHA-256 of every file put there is listed in DSH_FILES, in the install, and a deep check reads
+// every file again against that list, and finds any file that is not on it.
 //
 // Reading all of them again is slow where it matters most: some 95,000 files, 2.4 to 3.3 ms each on Windows with
 // Defender looking at every one it is asked to open (240 to 319 s for setup run again, measured on Server 2019 and
@@ -37,8 +42,10 @@ import { killTree, resolveDshLauncher, writeFileAtomic } from '@fieldbook/shared
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { filesIn, filesList, sha256OfFile } from './node-files.ts'
 import { makeOwnFolder } from '@fieldbook/shared'
+import { installFromTarballs, NpmFallback, npmCiArgs, TarballRefused } from './tarball-install.ts'
+import type { Get, Target } from './tarball-install.ts'
 
-/** The list of the install's files and their SHA-256, in the install's folder, as made right after npm ci. */
+/** The list of the install's files and their SHA-256, in the install's folder, as made right after the install. */
 export const DSH_FILES = '.fieldbook-files'
 
 /**
@@ -64,7 +71,7 @@ const STATS_HEADER = 'fieldbook-stats 1'
 /** What the install takes, as SPIKE.md §1 measured it: for the person, before it starts (the shared words). */
 export { DSH_DOWNLOAD, dshDownload } from '@fieldbook/shared'
 
-/** Folders npm was installing into when it stopped: `.<version>.partial-<hex>`. */
+/** Folders an install was going into when it stopped: `.<version>.partial-<hex>`. */
 const PARTIAL = /^\.[0-9A-Za-z.+-]+\.(partial|old)-[0-9a-f]{12}$/
 
 interface LockPackage {
@@ -116,7 +123,7 @@ export async function inspectDshInstall(root: string, pinDir: string, version: s
   try {
     listed = await readFile(join(root, DSH_FILES), 'utf8')
   } catch {
-    return { problems: [`${root} has no list of its files (${DSH_FILES}), so whether each is as npm installed it cannot be told.`] }
+    return { problems: [`${root} has no list of its files (${DSH_FILES}), so whether each is as it was installed cannot be told.`] }
   }
   const kept = deep ? undefined : await readStats(root, listed)
   if (kept !== undefined) return quickCheck(root, listed, kept, platform)
@@ -203,9 +210,9 @@ async function quickCheck(root: string, listed: string, kept: Stats, platform: N
   const problems: string[] = []
   for (const path of sums.keys()) {
     if (!there.has(path)) problems.push(`${path.slice(2)} is missing.`)
-    else if (changed.has(path)) problems.push(`${path.slice(2)} is not as npm installed it.`)
+    else if (changed.has(path)) problems.push(`${path.slice(2)} is not as it was installed.`)
   }
-  for (const path of found) if (!sums.has(path)) problems.push(`${path.slice(2)} was not installed by npm.`)
+  for (const path of found) if (!sums.has(path)) problems.push(`${path.slice(2)} was not part of the install.`)
   const how = { by: 'stats', readAgain, files: found.length } as const
   if (problems.length > 0) return { problems: problems.length > 5 ? [...problems.slice(0, 5), '(and maybe more)'] : problems, how }
   const stale = [...sums.keys()].some((path) => current.get(path) !== kept.get(path))
@@ -236,9 +243,9 @@ function listDifferences(before: string, now: string): string[] {
   const problems: string[] = []
   for (const [path, sum] of then) {
     if (!found.has(path)) problems.push(`${path.slice(2)} is missing.`)
-    else if (found.get(path) !== sum) problems.push(`${path.slice(2)} is not as npm installed it.`)
+    else if (found.get(path) !== sum) problems.push(`${path.slice(2)} is not as it was installed.`)
   }
-  for (const path of found.keys()) if (!then.has(path)) problems.push(`${path.slice(2)} was not installed by npm.`)
+  for (const path of found.keys()) if (!then.has(path)) problems.push(`${path.slice(2)} was not part of the install.`)
   if (problems.length === 0) problems.push(`the list of its files, ${DSH_FILES}, is not as it was written.`)
   return problems.length > 5 ? [...problems.slice(0, 5), '(and maybe more)'] : problems
 }
@@ -312,7 +319,22 @@ export interface InstallDshOptions {
   readonly platform?: NodeJS.Platform
   /** How a folder is renamed (node:fs's rename; tests stand in for a folder Windows will not let go of). */
   readonly renameFolder?: RenameFolder
+  /**
+   * Which installer: Fieldbook's own from the lockfile's tarballs (the default), falling back to npm ci where it cannot
+   * run; or npm ci alone. FIELDBOOK_DSH_INSTALLER=npm in `env` chooses npm ci too.
+   */
+  readonly installer?: 'tarballs' | 'npm'
+  /** Once it is known, which installer did the install, and why npm ci did where it was not asked for. */
+  readonly onInstaller?: (how: DshInstaller) => void
+  /** Tests: the tarballs' system (optional packages judged for it), and how a tarball is fetched. */
+  readonly tarballs?: { readonly target?: Target; readonly get?: Get; readonly timeoutMs?: number; readonly retries?: number; readonly backoffMs?: number }
 }
+
+/** Which installer did the install: Fieldbook's own, or npm ci (asked for, or because Fieldbook's could not, and why). */
+export type DshInstaller = { readonly by: 'tarballs' } | { readonly by: 'npm'; readonly why?: string }
+
+/** The variable that makes setup and update install with npm ci alone (FIELDBOOK_DSH_INSTALLER=npm). */
+export const INSTALLER_VARIABLE = 'FIELDBOOK_DSH_INSTALLER'
 
 /** A folder's rename, as replace and checkReplaceable make it. */
 type RenameFolder = (from: string, to: string) => Promise<void>
@@ -322,16 +344,24 @@ export class DshInstallError extends Error {
   override name = 'DshInstallError'
   /** What to do, where it is not to look at npm's output and the network: the install there was in use. */
   readonly inUseFix?: string
+  /** What to do, where it is not to look at the network: a tarball that is not the one the lockfile names. */
+  readonly fix?: string
 
-  constructor(message: string, inUseFix?: string) {
+  constructor(message: string, inUseFix?: string, fix?: string) {
     super(message)
     if (inUseFix !== undefined) this.inUseFix = inUseFix
+    if (fix !== undefined) this.fix = fix
   }
 }
 
+/** What to do where a tarball's sha512 is not the lockfile's. */
+export const TAMPER_FIX =
+  "Run it again later. If it says the same, a package that arrived is not the one Fieldbook's lockfile names (the registry, a proxy or something on the way changed it): do not work around it, and report it to Fieldbook."
+
+
 /**
- * Install the pinned dsh into dsh/<version>: npm ci into a folder beside it, a check of what npm installed, then the
- * rename. A dsh/<version> that was there and not whole is replaced.
+ * Install the pinned dsh into dsh/<version>: Fieldbook's installer (or npm ci) into a folder beside it, a check of what
+ * was installed, then the rename. A dsh/<version> that was there and not whole is replaced.
  * @returns the folder it is in.
  * @throws DshInstallError
  */
@@ -367,13 +397,27 @@ export async function installDsh(options: InstallDshOptions): Promise<string> {
     }
     await copyFile(join(pinDir, 'package.json'), join(partial, 'package.json'))
     await copyFile(join(pinDir, 'package-lock.json'), join(partial, 'package-lock.json'))
-    await runNpm(options, partial)
-    took('npm ci')
+    const asked = options.installer ?? (options.env[INSTALLER_VARIABLE] === 'npm' ? 'npm' : 'tarballs')
+    if (asked === 'npm') {
+      options.onInstaller?.({ by: 'npm' })
+      await runNpm(options, partial)
+      took('npm ci')
+    } else {
+      const how = await installByTarballs(options, partial, took)
+      options.onInstaller?.(how)
+      if (how.by === 'npm') {
+        // Nothing of the packages was written: the folder holds the pin's two files, as npm ci wants it.
+        const inside = (await readdir(partial)).sort()
+        if (inside.join(' ') !== 'package-lock.json package.json') throw new DshInstallError(`the install could not fall back to npm ci: its folder already holds ${inside.join(', ')}`)
+        await runNpm(options, partial)
+        took('npm ci')
+      }
+    }
     const problems = await checkDshVersions(partial, pinDir, version)
-    if (problems.length > 0) throw new DshInstallError(`npm finished, but the install is not whole: ${problems.join(' ')}`)
+    if (problems.length > 0) throw new DshInstallError(`the install finished, but is not whole: ${problems.join(' ')}`)
     await restoreSpawnHelper(partial)
     took("the installed packages' versions checked")
-    // The list of what npm installed, for every later check (checkDshInstall), and the stats of those files for the
+    // The list of what was installed, for every later check (checkDshInstall), and the stats of those files for the
     // routine ones. Nothing else writes here meanwhile: the folder is this install's own, and has a name of its own.
     const list = await filesList(partial, LISTS)
     await writeFileAtomic(join(partial, DSH_FILES), list, { mode: 0o600 })
@@ -385,6 +429,45 @@ export async function installDsh(options: InstallDshOptions): Promise<string> {
     return target
   } finally {
     await rm(partial, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Fieldbook's own installer into the partial folder (tarball-install.ts), with a word every 30 s as npm's has.
+ * @returns how the install is to go on: done; or by npm ci, and why, where it could not run and wrote nothing.
+ * @throws DshInstallError where it was refused (a tarball not the lockfile's among them) or failed after writing.
+ */
+async function installByTarballs(options: InstallDshOptions, partial: string, took: (what: string) => void): Promise<DshInstaller> {
+  const started = Date.now()
+  const ticker = setInterval(() => options.onProgress?.(Math.round((Date.now() - started) / 1000)), 30_000)
+  try {
+    await installFromTarballs({
+      folder: partial,
+      cacheDir: options.paths.cacheDir,
+      nodePath: options.nodePath,
+      env: options.env,
+      onOutput: options.onOutput,
+      took,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.tarballs ?? {}),
+    })
+    return { by: 'tarballs' }
+  } catch (error) {
+    if (options.signal?.aborted === true) throw new DshInstallError('the install was stopped')
+    if (error instanceof NpmFallback) {
+      options.onOutput(`npm ci instead of Fieldbook's installer: ${error.message}`)
+      return { by: 'npm', why: error.message }
+    }
+    if (error instanceof TarballRefused) {
+      options.onOutput(`refused: ${error.message}`)
+      if (error.integrity) throw new DshInstallError(`${error.message}.`, undefined, TAMPER_FIX)
+      throw new DshInstallError(`the install was refused: ${error.message}.`)
+    }
+    const text = error instanceof Error ? error.message : String(error)
+    options.onOutput(`the install from the tarballs failed: ${text}`)
+    throw new DshInstallError(`the install from the lockfile's tarballs failed: ${text}`)
+  } finally {
+    clearInterval(ticker)
   }
 }
 
@@ -589,7 +672,7 @@ export function npmCliOf(nodePath: string, platform: NodeJS.Platform = process.p
 function runNpm(options: InstallDshOptions, folder: string): Promise<void> {
   // npm beside Node as nodejs.org ships it: lib/node_modules/npm, or on Windows node_modules\npm beside node.exe.
   const npm = npmCliOf(options.nodePath)
-  const args = [npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund', '--no-update-notifier', '--prefer-offline', '--cache', join(options.paths.cacheDir, 'npm'), '--loglevel', 'warn']
+  const args = [npm, ...npmCiArgs(join(options.paths.cacheDir, 'npm'))]
   options.onOutput(`npm ci: ${[options.nodePath, ...args].join(' ')}`)
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted === true) {

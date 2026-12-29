@@ -101,7 +101,7 @@ function io(answers: boolean[] = []): Io & { stdout: string; stderr: string } {
 /** A Fieldbook home as setup leaves it, with a session of the person's and one of setup's question. */
 async function installed(): Promise<void> {
   const node = join(paths.nodeDir('24.22.3'), 'bin', 'node')
-  for (const file of [node, join(paths.dshDir('0.2.2-rc.5'), 'package.json'), join(paths.dataDir, 'core', '0.1.0', 'fieldbook.js'), join(paths.stateDir, 'setup.log'), join(paths.cacheDir, 'npm', 'x')]) {
+  for (const file of [node, join(paths.dshDir('0.2.2-rc.5'), 'package.json'), join(paths.dataDir, 'core', '0.1.0', 'fieldbook.js'), join(paths.stateDir, 'setup.log'), join(paths.cacheDir, 'npm', 'x'), join(paths.cacheDir, 'dsh-tarballs', `${'0'.repeat(128)}.tgz`)]) {
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, 'x')
   }
@@ -620,7 +620,7 @@ describe('fieldbook update', () => {
     expect(await checkDshInstall(root, join(paths.dataDir, 'core', '0.1.0', 'pin'), '0.2.2-rc.5')).toEqual([])
     const out = io()
     expect(await main(['update'], out)).toBe(EXIT.ok)
-    expect(out.stdout).toContain('node_modules/yaml/package.json is not as npm installed it.')
+    expect(out.stdout).toContain('node_modules/yaml/package.json is not as it was installed.')
     expect(out.stdout).toContain('✓ Repaired DeepSeek Harness 0.2.2-rc.5')
   })
 })

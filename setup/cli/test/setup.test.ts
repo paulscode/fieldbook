@@ -332,7 +332,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token'], out)).toBe(EXIT.ok)
     expect(out.stdout).toMatch(/^Fieldbook setup 0\.1\.0: a dry run, which writes nothing and starts nothing\n/)
     expect(out.stdout).toMatch(/Node 24\.22\.3 is not in .* yet: setup\.sh puts it there before it runs this\./)
-    expect(out.stdout).toMatch(/Would install DeepSeek Harness 0\.2\.2-rc\.5 in .* with npm, from Fieldbook's lockfile/)
+    expect(out.stdout).toMatch(/Would install DeepSeek Harness 0\.2\.2-rc\.5 in .* from Fieldbook's lockfile/)
     expect(out.stdout).toContain(`✓ ${url} is an Outcrop server (gateway 0.1.0, model qwen3.8-flash-next, 262,144 tokens of context)`)
     expect(out.stdout).toMatch(/✓ The server accepts the token\. Would store it in /)
     expect(out.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands (reach the network only through Fieldbook's proxy, which asks you for each site \("Ask per site"\)|have no network, and ask to run outside the sandbox when they need it \("Off"\)|may use the network \("Allowed"\))/)
