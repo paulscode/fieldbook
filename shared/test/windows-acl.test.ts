@@ -2020,6 +2020,75 @@ describe('handle-relative Windows ACL safety and deterministic TOCTOU races (F-W
 const KOFFI = process.env['FIELDBOOK_TEST_KOFFI']
 const WINDOWS = process.platform === 'win32'
 
+/**
+ * Kernel32 calls the native look-again tests use, and an unelevated token as the supervisor has under UAC (the
+ * process's own, filtered: LUA_TOKEN, every privilege but SeChangeNotify gone, Administrators deny-only; Medium
+ * integrity), to make the watch's looks as it (`asLua`: on this thread, synchronously).
+ */
+function nativeLooks(koffiFolder: string) {
+  type Fn = (...args: unknown[]) => unknown
+  const k = createRequire(import.meta.url)(join(koffiFolder, 'index.cjs')) as { load(name: string): { func(convention: string, name: string, result: string, args: string[]): Fn } }
+  const kernel32 = k.load('kernel32.dll')
+  const advapi32 = k.load('advapi32.dll')
+  const CreateFileW = kernel32.func('__stdcall', 'CreateFileW', 'uintptr_t', ['str16', 'uint32', 'uint32', 'void *', 'uint32', 'uint32', 'void *'])
+  const SetFileInformationByHandle = kernel32.func('__stdcall', 'SetFileInformationByHandle', 'int', ['uintptr_t', 'int', 'void *', 'uint32'])
+  const CloseHandle = kernel32.func('__stdcall', 'CloseHandle', 'int', ['uintptr_t'])
+  const GetLastError = kernel32.func('__stdcall', 'GetLastError', 'uint32', [])
+  const GetCurrentProcess = kernel32.func('__stdcall', 'GetCurrentProcess', 'uintptr_t', [])
+  const OpenProcessToken = advapi32.func('__stdcall', 'OpenProcessToken', 'int', ['uintptr_t', 'uint32', 'void *'])
+  const CreateRestrictedToken = advapi32.func('__stdcall', 'CreateRestrictedToken', 'int', ['uintptr_t', 'uint32', 'uint32', 'void *', 'uint32', 'void *', 'uint32', 'void *', 'void *'])
+  const DuplicateTokenEx = advapi32.func('__stdcall', 'DuplicateTokenEx', 'int', ['uintptr_t', 'uint32', 'void *', 'int', 'int', 'void *'])
+  const SetTokenInformation = advapi32.func('__stdcall', 'SetTokenInformation', 'int', ['uintptr_t', 'int', 'void *', 'uint32'])
+  const SetThreadToken = advapi32.func('__stdcall', 'SetThreadToken', 'int', ['void *', 'uintptr_t'])
+  const RevertToSelf = advapi32.func('__stdcall', 'RevertToSelf', 'int', [])
+  const CheckTokenMembership = advapi32.func('__stdcall', 'CheckTokenMembership', 'int', ['uintptr_t', 'uintptr_t', 'void *'])
+  const ConvertStringSidToSidW = advapi32.func('__stdcall', 'ConvertStringSidToSidW', 'int', ['str16', 'void *'])
+  const handleOf = (value: unknown): bigint => BigInt(value as bigint | number)
+  const sid = (text: string): bigint => {
+    const out = Buffer.alloc(8)
+    expect(ConvertStringSidToSidW(text, out), `ConvertStringSidToSidW: ${String(GetLastError())}`).not.toBe(0)
+    return out.readBigUInt64LE(0)
+  }
+  const admins = sid('S-1-5-32-544')
+  const isMember = (token: bigint): boolean => {
+    const out = Buffer.alloc(4)
+    expect(CheckTokenMembership(token, admins, out), `CheckTokenMembership: ${String(GetLastError())}`).not.toBe(0)
+    return out.readInt32LE(0) !== 0
+  }
+  // An unelevated token, as the supervisor has under UAC: the process's own, filtered (LUA_TOKEN, every privilege
+  // but SeChangeNotify gone, Administrators deny-only), at Medium integrity, to impersonate.
+  const own = Buffer.alloc(8)
+  expect(OpenProcessToken(GetCurrentProcess(), 0x8b, own), `OpenProcessToken: ${String(GetLastError())}`).not.toBe(0)
+  const disable = Buffer.alloc(16)
+  disable.writeBigUInt64LE(admins, 0)
+  const filteredOut = Buffer.alloc(8)
+  expect(CreateRestrictedToken(own.readBigUInt64LE(0), 0x1 | 0x4, 1, disable, 0, null, 0, null, filteredOut), `CreateRestrictedToken: ${String(GetLastError())}`).not.toBe(0)
+  const impersonationOut = Buffer.alloc(8)
+  expect(DuplicateTokenEx(filteredOut.readBigUInt64LE(0), 0xf01ff, null, 2, 2, impersonationOut), `DuplicateTokenEx: ${String(GetLastError())}`).not.toBe(0)
+  const lua = impersonationOut.readBigUInt64LE(0)
+  const medium = Buffer.alloc(16)
+  medium.writeBigUInt64LE(sid('S-1-16-8192'), 0)
+  medium.writeUInt32LE(0x20, 8)
+  expect(SetTokenInformation(lua, 25, medium, 16), `SetTokenInformation (Medium): ${String(GetLastError())}`).not.toBe(0)
+  cleanup.push(() => {
+    CloseHandle(lua)
+    CloseHandle(filteredOut.readBigUInt64LE(0))
+    CloseHandle(own.readBigUInt64LE(0))
+  })
+  const elevated = isMember(0n)
+  expect(isMember(lua), 'the filtered token is in Administrators').toBe(false)
+  /** Something done as the filtered token (on this thread, synchronously), then as the process again. */
+  const asLua = <T,>(work: () => T): T => {
+    expect(SetThreadToken(null, lua), `SetThreadToken: ${String(GetLastError())}`).not.toBe(0)
+    try {
+      return work()
+    } finally {
+      RevertToSelf()
+    }
+  }
+  return { CreateFileW, SetFileInformationByHandle, CloseHandle, GetLastError, handleOf, elevated, asLua }
+}
+
 describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative ACL backend (koffi)", () => {
   it('grants, propagates, refreshes, refuses swapped junctions (leaf and intermediate), and removes access without touching outside', async () => {
     const koffi = KOFFI as string
@@ -2456,67 +2525,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
   }, 120_000)
 
   it('looks again for a file deleted or replaced while another program holds it open (a delete pending): deferred at once; gone by then, nothing; still held through the look again (a command keeping it pending), moved; the same under an unelevated (filtered) token; which check said so, in the log', async () => {
-    const koffiFolder = KOFFI as string
-    type Fn = (...args: unknown[]) => unknown
-    const k = createRequire(import.meta.url)(join(koffiFolder, 'index.cjs')) as { load(name: string): { func(convention: string, name: string, result: string, args: string[]): Fn } }
-    const kernel32 = k.load('kernel32.dll')
-    const advapi32 = k.load('advapi32.dll')
-    const CreateFileW = kernel32.func('__stdcall', 'CreateFileW', 'uintptr_t', ['str16', 'uint32', 'uint32', 'void *', 'uint32', 'uint32', 'void *'])
-    const SetFileInformationByHandle = kernel32.func('__stdcall', 'SetFileInformationByHandle', 'int', ['uintptr_t', 'int', 'void *', 'uint32'])
-    const CloseHandle = kernel32.func('__stdcall', 'CloseHandle', 'int', ['uintptr_t'])
-    const GetLastError = kernel32.func('__stdcall', 'GetLastError', 'uint32', [])
-    const GetCurrentProcess = kernel32.func('__stdcall', 'GetCurrentProcess', 'uintptr_t', [])
-    const OpenProcessToken = advapi32.func('__stdcall', 'OpenProcessToken', 'int', ['uintptr_t', 'uint32', 'void *'])
-    const CreateRestrictedToken = advapi32.func('__stdcall', 'CreateRestrictedToken', 'int', ['uintptr_t', 'uint32', 'uint32', 'void *', 'uint32', 'void *', 'uint32', 'void *', 'void *'])
-    const DuplicateTokenEx = advapi32.func('__stdcall', 'DuplicateTokenEx', 'int', ['uintptr_t', 'uint32', 'void *', 'int', 'int', 'void *'])
-    const SetTokenInformation = advapi32.func('__stdcall', 'SetTokenInformation', 'int', ['uintptr_t', 'int', 'void *', 'uint32'])
-    const SetThreadToken = advapi32.func('__stdcall', 'SetThreadToken', 'int', ['void *', 'uintptr_t'])
-    const RevertToSelf = advapi32.func('__stdcall', 'RevertToSelf', 'int', [])
-    const CheckTokenMembership = advapi32.func('__stdcall', 'CheckTokenMembership', 'int', ['uintptr_t', 'uintptr_t', 'void *'])
-    const ConvertStringSidToSidW = advapi32.func('__stdcall', 'ConvertStringSidToSidW', 'int', ['str16', 'void *'])
-    const handleOf = (value: unknown): bigint => BigInt(value as bigint | number)
-    const sid = (text: string): bigint => {
-      const out = Buffer.alloc(8)
-      expect(ConvertStringSidToSidW(text, out), `ConvertStringSidToSidW: ${String(GetLastError())}`).not.toBe(0)
-      return out.readBigUInt64LE(0)
-    }
-    const admins = sid('S-1-5-32-544')
-    const isMember = (token: bigint): boolean => {
-      const out = Buffer.alloc(4)
-      expect(CheckTokenMembership(token, admins, out), `CheckTokenMembership: ${String(GetLastError())}`).not.toBe(0)
-      return out.readInt32LE(0) !== 0
-    }
-    // An unelevated token, as the supervisor has under UAC: the process's own, filtered (LUA_TOKEN, every privilege
-    // but SeChangeNotify gone, Administrators deny-only), at Medium integrity, to impersonate.
-    const own = Buffer.alloc(8)
-    expect(OpenProcessToken(GetCurrentProcess(), 0x8b, own), `OpenProcessToken: ${String(GetLastError())}`).not.toBe(0)
-    const disable = Buffer.alloc(16)
-    disable.writeBigUInt64LE(admins, 0)
-    const filteredOut = Buffer.alloc(8)
-    expect(CreateRestrictedToken(own.readBigUInt64LE(0), 0x1 | 0x4, 1, disable, 0, null, 0, null, filteredOut), `CreateRestrictedToken: ${String(GetLastError())}`).not.toBe(0)
-    const impersonationOut = Buffer.alloc(8)
-    expect(DuplicateTokenEx(filteredOut.readBigUInt64LE(0), 0xf01ff, null, 2, 2, impersonationOut), `DuplicateTokenEx: ${String(GetLastError())}`).not.toBe(0)
-    const lua = impersonationOut.readBigUInt64LE(0)
-    const medium = Buffer.alloc(16)
-    medium.writeBigUInt64LE(sid('S-1-16-8192'), 0)
-    medium.writeUInt32LE(0x20, 8)
-    expect(SetTokenInformation(lua, 25, medium, 16), `SetTokenInformation (Medium): ${String(GetLastError())}`).not.toBe(0)
-    cleanup.push(() => {
-      CloseHandle(lua)
-      CloseHandle(filteredOut.readBigUInt64LE(0))
-      CloseHandle(own.readBigUInt64LE(0))
-    })
-    const elevated = isMember(0n)
-    expect(isMember(lua), 'the filtered token is in Administrators').toBe(false)
-    /** Something done as the filtered token (on this thread, synchronously), then as the process again. */
-    const asLua = <T,>(work: () => T): T => {
-      expect(SetThreadToken(null, lua), `SetThreadToken: ${String(GetLastError())}`).not.toBe(0)
-      try {
-        return work()
-      } finally {
-        RevertToSelf()
-      }
-    }
+    const { CreateFileW, SetFileInformationByHandle, CloseHandle, GetLastError, handleOf, elevated, asLua } = nativeLooks(KOFFI as string)
 
     const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-relook-')))
     cleanup.push(() => rmSync(base, { recursive: true, force: true }))
@@ -2526,7 +2535,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     const unknown: string[] = []
     const names = new Map<bigint, string>()
     const said = new Map<string, string[]>()
-    const watch = watchMoves(koffiFolder, project, { moved: (path) => void moved.push(path), unknown: (why) => void unknown.push(why), failed: (why) => void unknown.push(`failed: ${why}`) }, {
+    const watch = watchMoves(KOFFI as string, project, { moved: (path) => void moved.push(path), unknown: (why) => void unknown.push(why), failed: (why) => void unknown.push(`failed: ${why}`) }, {
       pollMs: 60_000,
       raw: (changes) => {
         for (const change of changes) if (change.action === 2 || change.action === 4) names.set(change.fileId, change.name)
@@ -2642,64 +2651,82 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     watch.close()
   }, 60_000)
 
-  it("looks again at an arrival whose open is refused (ERROR_ACCESS_DENIED, as Server 2019 refuses a file whose delete is pending): deferred at once; gone by then, nothing; still refused at the look again, arrived", async () => {
+  it("looks again at an arrival whose open is refused (ERROR_ACCESS_DENIED, as Server 2019 refuses a file whose delete is pending), as an unelevated supervisor: deferred at once; gone by then, nothing; still refused at the look again, arrived; under a protected name, arrived at once", async () => {
+    const { CreateFileW, CloseHandle, GetLastError, handleOf, elevated, asLua } = nativeLooks(KOFFI as string)
     const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-relook-arrival-')))
     cleanup.push(() => rmSync(base, { recursive: true, force: true }))
     const project = join(base, 'project')
     const outside = join(base, 'outside')
-    mkdirSync(project)
+    mkdirSync(join(project, '.git'), { recursive: true })
     mkdirSync(outside)
     const arrived: string[] = []
     const unknown: string[] = []
     const watch = watchMoves(KOFFI as string, project, { moved: () => undefined, arrived: (path) => void arrived.push(path), unknown: (why) => void unknown.push(why), failed: (why) => void unknown.push(`failed: ${why}`), expected: () => ({ projectSids: ['S-1-4-111-222-3'], groupSid: 'S-1-5-21-999999999-888888888-777777777-5555' }), protectedName: (path) => path.toLowerCase().split('\\').includes('.git') }, { pollMs: 60_000 })
+    /** Whether a path opens for READ_CONTROL (the arrival's look), or the Windows error. */
+    const opens = (path: string): string => {
+      const handle = handleOf(CreateFileW(path, 0x20000, 7, null, 3, 0x02000000, null))
+      if (handle === 0xffffffffffffffffn) return `refused (Windows error ${String(GetLastError())})`
+      CloseHandle(handle)
+      return 'opens'
+    }
     /**
      * A file outside that refuses its permissions' read to everyone, its owner too (OWNER RIGHTS: an owner may read them
-     * otherwise), moved in: the arrival's open (READ_CONTROL) is refused, as on Server 2019 for a delete pending.
+     * otherwise), moved in: the arrival's open (READ_CONTROL) is refused to the unelevated token, as on Server 2019 to
+     * any for a delete pending. (An elevated process may open it all the same: Administrators may hold backup rights.)
      */
-    const refusing = (name: string): void => {
+    const refusing = (name: string, to = name): string => {
       const path = join(outside, name)
       writeFileSync(path, 'x')
       const denied = spawnSync('icacls.exe', [path, '/deny', '*S-1-1-0:(RC)', '*S-1-3-4:(RC)'], { encoding: 'utf8' })
       expect(denied.status, `${denied.stdout}${denied.stderr}`).toBe(0)
-      renameSync(path, join(project, name))
+      const how = `${name}: as the process ${opens(path)}, unelevated ${asLua(() => opens(path))}`
+      expect(asLua(() => opens(path)), how).toMatch(/^refused \(Windows error 5\)/)
+      renameSync(path, join(project, to))
+      return how
     }
+    const check = (): void => asLua(() => watch.check())
     const firstLook = async (): Promise<string> => {
       for (let wait = 0; wait < 10; wait += 1) {
-        watch.check()
+        check()
         await new Promise((resolve) => setTimeout(resolve, 30))
       }
-      watch.check()
+      check()
       return `at once: arrived ${JSON.stringify(arrived)}, cannot tell ${String(unknown.length)}, waiting ${String(watch.undecided ?? 0)}`
     }
-    refusing('held-edit.txt')
+    const lookedAgain = async (): Promise<void> => {
+      await new Promise((resolve) => setTimeout(resolve, 1_800))
+      check()
+    }
+    const results: string[] = [`the process ${elevated ? 'is' : 'is not'} in Administrators`]
+    results.push(refusing('held-edit.txt'))
     const goneAtOnce = await firstLook()
     expect(arrived, goneAtOnce).toEqual([])
     expect(watch.undecided, goneAtOnce).toBe(1)
     // Gone before the look again (the held file's delete done): nothing.
     rmSync(join(project, 'held-edit.txt'))
-    await (watch.drain as () => Promise<void>)()
+    await lookedAgain()
+    results.push(`gone by the look again: ${goneAtOnce}; after: arrived ${JSON.stringify(arrived)}`)
     expect(arrived).toEqual([])
     expect(unknown).toEqual([])
     expect(watch.undecided).toBe(0)
     // Still refused at the look again (moved in by someone else, its permissions refusing the supervisor): arrived.
-    refusing('refuses.txt')
+    results.push(refusing('refuses.txt'))
     const keptAtOnce = await firstLook()
+    expect(arrived, keptAtOnce).toEqual([])
     expect(watch.undecided, keptAtOnce).toBe(1)
-    await (watch.drain as () => Promise<void>)()
+    await lookedAgain()
+    results.push(`still refused: ${keptAtOnce}; after: arrived ${JSON.stringify(arrived)}`)
     expect(arrived).toEqual(['refuses.txt'])
     expect(watch.undecided).toBe(0)
     // Under a protected name: arrived (and protected) at once, never deferred.
-    mkdirSync(join(project, '.git'))
-    watch.check()
     arrived.length = 0
-    refusing('x.txt')
-    renameSync(join(project, 'x.txt'), join(project, '.git', 'x.txt'))
-    for (let wait = 0; wait < 25 && !arrived.includes('.git\\x.txt'); wait += 1) {
-      watch.check()
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    }
-    expect(arrived).toContain('.git\\x.txt')
-    console.log(`move watch, an arrival refused: gone by the look again: ${goneAtOnce}; still refused: ${keptAtOnce}; under .git: arrived ${JSON.stringify(arrived)}`)
+    results.push(refusing('x.txt', '.git\\x.txt'))
+    const guardedAtOnce = await firstLook()
+    results.push(`under .git: ${guardedAtOnce}`)
+    expect(arrived, guardedAtOnce).toEqual(['.git\\x.txt'])
+    expect(watch.undecided, guardedAtOnce).toBe(0)
+    expect(unknown).toEqual([])
+    console.log(`move watch, an arrival refused: ${results.join('; ')}`)
     watch.close()
   }, 60_000)
 
