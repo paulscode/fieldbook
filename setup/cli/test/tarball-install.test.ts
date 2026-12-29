@@ -10,9 +10,9 @@ import { gzipSync } from 'node:zlib'
 import { fieldbookPaths } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { checkDshInstall, DshInstallError, installDsh, TAMPER_FIX } from '../src/install-dsh.ts'
+import { checkDshInstall, DshInstallError, installDsh, REFUSED_FIX, TAMPER_FIX } from '../src/install-dsh.ts'
 import type { DshInstaller } from '../src/install-dsh.ts'
-import { checkLayout, installFromTarballs, NpmFallback, npmRootOf, proxyFor, REGISTRY, TarballRefused, TARBALLS, tarFiles, unfollowedSettings } from '../src/tarball-install.ts'
+import { checkLayout, checkTarget, installFromTarballs, retryHeld, NpmFallback, npmRootOf, proxyFor, REGISTRY, TarballRefused, TARBALLS, tarFiles, unfollowedSettings } from '../src/tarball-install.ts'
 import type { Get, Response, TarballInstallOptions, Target } from '../src/tarball-install.ts'
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -27,6 +27,8 @@ interface Entry {
   /** The ustar prefix field. */
   readonly prefix?: string
   readonly linkname?: string
+  /** The header's size, for an entry that is not a file (its data, if any, is what follows in the tar). */
+  readonly size?: number
   /** A header whose checksum is wrong. */
   readonly badChecksum?: boolean
 }
@@ -58,8 +60,9 @@ function pad(data: Buffer): Buffer {
 /** A pax record: `<length> <key>=<value>\n`, its length counting itself. */
 function paxRecord(key: string, value: string): string {
   const body = ` ${key}=${value}\n`
-  let length = body.length + 1
-  while (String(length).length + body.length !== length) length += 1
+  const bytes = Buffer.byteLength(body)
+  let length = bytes + 1
+  while (String(length).length + bytes !== length) length += 1
   return `${length}${body}`
 }
 
@@ -75,8 +78,8 @@ function tar(entries: readonly (Entry | { readonly pax: Record<string, string>; 
     } else {
       const data = typeof entry.data === 'string' ? Buffer.from(entry.data) : (entry.data ?? Buffer.alloc(0))
       const type = entry.type ?? '0'
-      const size = type === '0' || type === '7' || type === '' ? data.length : 0
-      blocks.push(header(entry, size), pad(type === '0' || type === '7' ? data : Buffer.alloc(0)))
+      const isFile = type === '0' || type === '7' || type === ''
+      blocks.push(header(entry, entry.size ?? (isFile ? data.length : 0)), pad(isFile ? data : Buffer.alloc(0)))
     }
   }
   blocks.push(Buffer.alloc(1024))
@@ -89,12 +92,12 @@ function read(archive: Buffer, platform: NodeJS.Platform = 'linux'): Record<stri
 }
 
 describe("reading a package's tarball as pacote and node-tar would unpack it", () => {
-  it('strips the first part of each path, resolves . and empty parts away, and keeps only files', () => {
+  it('strips the first part of each path, resolves . parts away, and keeps only files', () => {
     const archive = tar([
       { name: 'package/', type: '5', mode: 0o755 },
       { name: 'package/package.json', data: '{}' },
       { name: 'package/./dist/index.js', data: 'a' },
-      { name: 'package/lib//b.js', data: 'b' },
+      { name: 'package/lib/b.js', data: 'b' },
       { name: 'package/empty-folder/', type: '5' },
       { name: 'package/link', type: '2', linkname: '/etc/passwd' },
       { name: 'package/hard', type: '1', linkname: 'package/package.json' },
@@ -114,11 +117,44 @@ describe("reading a package's tarball as pacote and node-tar would unpack it", (
     expect(Object.fromEntries(Object.entries(files).map(([path, file]) => [path, file.mode]))).toEqual({ 'run.sh': '777', 'ro.txt': '666', 'x-owner': '766', suid: '4777' })
   })
 
-  it("writes a .gitignore as .npmignore unless an .npmignore came before it, and a later entry wins", () => {
+  it('writes a .gitignore as .npmignore unless an .npmignore came before it, and refuses a path twice unless alike', () => {
     expect(read(tar([{ name: 'package/.gitignore', data: 'git' }]))).toEqual({ '.npmignore': { data: 'git', mode: '666' } })
     expect(read(tar([{ name: 'package/.npmignore', data: 'npm' }, { name: 'package/.gitignore', data: 'git' }]))).toEqual({ '.npmignore': { data: 'npm', mode: '666' } })
-    expect(read(tar([{ name: 'package/.gitignore', data: 'git' }, { name: 'package/.npmignore', data: 'npm' }]))).toEqual({ '.npmignore': { data: 'npm', mode: '666' } })
-    expect(read(tar([{ name: 'package/a', data: 'first' }, { name: 'package/a', data: 'second' }]))).toEqual({ a: { data: 'second', mode: '666' } })
+    // (node-tar would write the later's bytes keeping the earlier's mode, off Windows: refused instead.)
+    expect(() => tarFiles(tar([{ name: 'package/.gitignore', data: 'git' }, { name: 'package/.npmignore', data: 'npm' }]), 'pkg')).toThrow(/"\.npmignore" twice, not alike/)
+    expect(() => tarFiles(tar([{ name: 'package/a', data: 'first' }, { name: 'package/a', data: 'second' }]), 'pkg')).toThrow(/"a" twice, not alike/)
+    expect(() => tarFiles(tar([{ name: 'package/a', data: 'same', mode: 0o644 }, { name: 'package/a', data: 'same', mode: 0o755 }]), 'pkg')).toThrow(/"a" twice, not alike/)
+    // Alike, as in two packages of the pin (dist/index.js and ./dist/index.js): one file.
+    expect(read(tar([{ name: 'package/./dist/index.js', data: 'same' }, { name: 'package/dist/index.js', data: 'same' }]))).toEqual({ 'dist/index.js': { data: 'same', mode: '666' } })
+  })
+
+  it('refuses an entry whose size node-tar would read otherwise, so that both find the same entries', () => {
+    const hidden = { name: 'package/hidden.js', data: 'x'.repeat(100) }
+    // A folder with a size: node-tar takes it as 0 and writes hidden.js; skipping the size would hide it.
+    expect(() => tarFiles(tar([{ name: 'package/d/', type: '5', size: 1024 }, hidden]), 'pkg')).toThrow(/not a file \(type "5"\) has a size/)
+    // A pax size on a link: node-tar skips that much; ignoring it would write hidden.js.
+    expect(() => tarFiles(tar([{ pax: { size: '512' } }, { name: 'package/l', type: '2', linkname: 'x' }, hidden]), 'pkg')).toThrow(/not a file \(type "2"\) has a size/)
+    // A file named with a trailing slash and a size: node-tar takes it for a folder of size 0.
+    expect(() => tarFiles(tar([{ name: 'package/e/', type: '0', size: 512 }, hidden]), 'pkg')).toThrow(/not a file \(type "0"\) has a size/)
+    // A link with a size of its own, and a pax header before a long name.
+    expect(() => tarFiles(tar([{ name: 'package/l', type: '2', linkname: 'x', size: 512 }, hidden]), 'pkg')).toThrow(/has a size/)
+    expect(() => tarFiles(tar([{ pax: { path: 'package/x' } }, { longName: 'package/y' }, hidden]), 'pkg')).toThrow(/followed by another header/)
+    // The same entries without sizes are read as node-tar reads them.
+    expect(Object.keys(read(tar([{ name: 'package/d/', type: '5' }, { name: 'package/l', type: '2', linkname: 'x' }, { name: 'package/e/', type: '0' }, hidden])))).toEqual(['hidden.js'])
+  })
+
+  it.each([['a newline', 'package/a\nb.js'], ['a carriage return', 'package/a\rb'], ['an escape', 'package/\u001b[31mred'], ['a C1 control', 'package/a\u0085b'], ['DEL', 'package/a\u007f']])(
+    'refuses a control character (%s) on every system: it could add lines to the list of the install\'s files',
+    (_what, name) => {
+      for (const platform of ['linux', 'win32', 'darwin'] as const) expect(() => tarFiles(tar([{ pax: { path: name } }, { name: 'short', data: 'x' }]), 'pkg', platform)).toThrow(/a control character/)
+    },
+  )
+
+  it("refuses, on Windows, a name that could be an 8.3 short name (NODE_M~1), and takes it elsewhere", () => {
+    const archive = tar([{ name: 'package/NODE_M~1/b/x.js', data: 'x' }])
+    expect(() => tarFiles(archive, 'pkg', 'win32')).toThrow(/8\.3/)
+    expect(tarFiles(archive, 'pkg', 'linux').map((file) => file.path)).toEqual(['NODE_M~1/b/x.js'])
+    expect(tarFiles(tar([{ name: 'package/backup~', data: '' }, { name: 'package/a~b', data: '' }]), 'pkg', 'win32')).toHaveLength(2)
   })
 
   it('takes long paths from a pax header, a GNU long name and the ustar prefix', () => {
@@ -131,7 +167,10 @@ describe("reading a package's tarball as pacote and node-tar would unpack it", (
   })
 
   it.each([
-    ['an absolute path', 'package//etc/passwd', /an absolute path/],
+    ['an absolute path', '/etc/passwd', /an absolute path/],
+    ['an absolute path with the prefix', '/package/x.js', /an absolute path/],
+    ['an empty part', 'package//etc/passwd', /an empty part/],
+    ['an empty part further in', 'package/lib//b.js', /an empty part/],
     ["'..'", 'package/../../outside', /'\.\.'/],
     ["'..' further in", 'package/lib/../../outside', /'\.\.'/],
     ['a drive', 'package/C:/Windows/x', /a drive/],
@@ -141,7 +180,7 @@ describe("reading a package's tarball as pacote and node-tar would unpack it", (
     for (const platform of ['linux', 'win32', 'darwin'] as const) expect(() => tarFiles(tar([{ name, data: 'x' }]), 'pkg', platform)).toThrow(said)
   })
 
-  it.each([['CON'], ['nul.txt'], ['Com1.js'], ['lpt9'], ['CONIN$'], ['trailing-dot.'], ['trailing space '], ['a:b'], ['star*'], ['what?'], ['pipe|'], ['quote"'], ['less<'], ['ctrl\u0001']])(
+  it.each([['CON'], ['nul.txt'], ['Com1.js'], ['lpt9'], ['CONIN$'], ['trailing-dot.'], ['trailing space '], ['a:b'], ['star*'], ['what?'], ['pipe|'], ['quote"'], ['less<']])(
     "refuses a name Windows cannot hold on Windows (%j), and takes it elsewhere, as npm there writes it",
     (name) => {
       const archive = tar([{ name: `package/lib/${name}`, data: 'x' }])
@@ -191,38 +230,54 @@ describe('the layout of all the packages, checked before anything is written', (
 
 describe("npm's settings and proxy, as this installer follows them", () => {
   const layers = (data: Record<string, Record<string, unknown>>, source = '/home/you/.npmrc') => ({ data: new Map(Object.entries(data).map(([where, values]) => [where, { data: values, source: where === 'env' ? 'environment' : source }])) })
+  const known = new Set(['loglevel', 'init-author-name', 'save-exact', 'proxy', 'registry', 'cache', 'update-notifier', 'fund', 'audit', 'user-agent', 'cafile', 'strict-ssl', 'os', 'omit', 'install-strategy', 'engine-strict', 'umask', 'format-package-lock', 'node-version', 'npm-version'])
+  const context = { known, nodeVersion: 'v24.22.3', npmVersion: '11.19.1', scopes: new Set(['@img', '@deepseek-ai']) }
 
   it("follows npm's defaults, how it prints, where its files are, and the proxy", () => {
-    expect(unfollowedSettings(layers({ user: { loglevel: 'silent', 'init-author-name': 'You', 'save-exact': true, proxy: 'http://proxy.invalid:3128/', registry: 'https://registry.npmjs.org' }, env: { cache: '/tmp/x', 'update-notifier': false, fund: false, audit: false, 'user-agent': 'npm/11' } }))).toEqual([])
+    expect(unfollowedSettings(layers({ user: { loglevel: 'silent', 'init-author-name': 'You', 'save-exact': true, proxy: 'http://proxy.invalid:3128/', registry: 'https://registry.npmjs.org' }, env: { cache: '/tmp/x', 'update-notifier': false, fund: false, audit: false, 'user-agent': 'npm/11' } }), context)).toEqual([])
+  })
+
+  it('takes settings old or other tools leave that no npm ci of the pin reads, and npm ci\'s own values', () => {
+    const left = { python: 'C:\\Python27\\python.exe', msvs_version: '2017', 'unsafe-perm': true, 'metrics-registry': 'https://registry.npmjs.org/', '@corp:registry': 'https://corp.invalid/' }
+    expect(unfollowedSettings(layers({ user: left, env: { 'node-version': 'v24.22.3', 'npm-version': '11.19.1', 'format-package-lock': true } }), context)).toEqual([])
+    expect(unfollowedSettings(layers({ env: { 'node-version': 'v22.0.0', 'npm-version': '10.0.0', 'format-package-lock': false, '@img:registry': 'https://mirror.invalid/' } }), context)).toEqual([
+      'node-version (in the environment (npm_config_*))',
+      'npm-version (in the environment (npm_config_*))',
+      'format-package-lock (in the environment (npm_config_*))',
+      'the registry for @img (in the environment (npm_config_*))',
+    ])
   })
 
   it('names, without their values, the settings that would change what npm ci installs or how it reaches the registry', () => {
     const found = unfollowedSettings(
       layers({
-        user: { registry: 'https://mirror.invalid/', '//registry.npmjs.org/:_authToken': 'secret-token', cafile: '/etc/ca.pem', 'strict-ssl': false, '@corp:registry': 'https://corp.invalid/' },
-        env: { os: 'darwin', omit: ['optional'], 'install-strategy': 'linked', 'engine-strict': true, umask: 0o77, 'some-new-setting': 'x', npm_AbCdEf0123456789secret: true },
+        user: { registry: 'https://mirror.invalid/', '//registry.npmjs.org/:_authToken': 'secret-token', '//registry.npmjs.org/:ab12cd34ef': 'x', cafile: '/etc/ca.pem', 'strict-ssl': false, '@deepseek-ai:registry': 'https://corp.invalid/' },
+        env: { os: 'darwin', omit: ['optional'], 'install-strategy': 'linked', 'engine-strict': true, umask: 0o77, 'some-new-setting': 'x', npm_AbCdEf0123456789secret: true, 'abcdef12-3456-7890-abcd-ef1234567890': true },
       }),
+      context,
     )
     expect(found).toEqual([
       'registry (in /home/you/.npmrc)',
       "a registry's _authToken (in /home/you/.npmrc)",
+      "a registry's setting (in /home/you/.npmrc)",
       'cafile (in /home/you/.npmrc)',
       'strict-ssl (in /home/you/.npmrc)',
-      '@corp:registry (in /home/you/.npmrc)',
+      'the registry for @deepseek-ai (in /home/you/.npmrc)',
       'os (in the environment (npm_config_*))',
       'omit (in the environment (npm_config_*))',
       'install-strategy (in the environment (npm_config_*))',
       'engine-strict (in the environment (npm_config_*))',
       'umask (in the environment (npm_config_*))',
-      'some-new-setting (in the environment (npm_config_*))',
-      'a setting whose name is not repeated (in the environment (npm_config_*))',
+      'a setting Fieldbook does not know (in the environment (npm_config_*))',
+      'a setting Fieldbook does not know (in the environment (npm_config_*))',
+      'a setting Fieldbook does not know (in the environment (npm_config_*))',
     ])
-    expect(found.join(' ')).not.toMatch(/secret|mirror\.invalid|corp\.invalid/)
+    expect(found.join(' ')).not.toMatch(/secret|mirror\.invalid|corp\.invalid|ab12cd34ef|abcdef12|some-new/)
   })
 
   it('says an npmrc that could not be read', () => {
     const config = { data: new Map([['user', { data: {}, source: '/home/you/.npmrc', loadError: Object.assign(new Error('denied'), { code: 'EACCES' }) }]]) }
-    expect(unfollowedSettings(config)).toEqual(['/home/you/.npmrc could not be read (EACCES)'])
+    expect(unfollowedSettings(config, context)).toEqual(['/home/you/.npmrc could not be read (EACCES)'])
   })
 
   it("chooses the proxy as npm's agent does: https-proxy, proxy, then HTTPS_PROXY; never HTTP_PROXY for the registry", () => {
@@ -332,7 +387,7 @@ function respond(statusCode: number, bytes: Buffer, headers: Record<string, stri
 }
 
 /** A response that sends its headers and then nothing, for ever: what a stalled connection looks like. */
-function stalled(destroyed: { value: boolean }): Response {
+function stalled(destroyed: { value: boolean }): PassThrough & Response {
   const stream = new PassThrough()
   const original = stream.destroy.bind(stream)
   stream.destroy = ((error?: Error) => {
@@ -614,6 +669,88 @@ describe('installing a lockfile from its tarballs', () => {
   })
 })
 
+/** Put another tarball in place of a package's, in the lockfile (written to `where`) and at the registry. */
+function replaceTarball(location: string, bytes: Buffer, where: string): void {
+  const pkg = pin.find((item) => item.location === location) as FakePackage
+  ;(lock['packages'] as Record<string, Record<string, unknown>>)[location] = { ...(lock['packages'] as Record<string, Record<string, unknown>>)[location], version: pkg.version, resolved: resolvedOf(location), integrity: sri(bytes) }
+  writePin(where)
+  registry.served.set(resolvedOf(location), bytes)
+}
+
+describe('downloads, the cache and other systems: the limits', () => {
+  const glibc: Target = { libc: 'glibc' }
+
+  it('ends a download that sends more than its content-length, or says it is bigger than a tarball may be, at once', async () => {
+    const yaml = resolvedOf('node_modules/yaml')
+    const bytes = registry.served.get(yaml) as Buffer
+    registry.instead.set(yaml, [() => Promise.resolve(respond(200, bytes, { 'content-length': '10' }))])
+    expect(await install({ target: glibc }).catch((error: unknown) => (error as Error).message)).toBe('the download of the packages failed: it sent more than its 10 bytes')
+    registry.instead.set(yaml, [() => Promise.resolve(respond(200, bytes, { 'content-length': String(2 ** 31) }))])
+    expect(await install({ target: glibc }).catch((error: unknown) => (error as Error).message)).toBe("the download of the packages failed: it is 2147483648 bytes, more than a package's tarball may be")
+    expect(registry.requests.filter((url) => url === yaml)).toHaveLength(2)
+    onlyThePin()
+  })
+
+  it('ends a download that trickles on past its deadline, however often bytes come', async () => {
+    const yaml = resolvedOf('node_modules/yaml')
+    const destroyed = { value: false }
+    registry.instead.set(yaml, [
+      () => {
+        const drip = stalled(destroyed)
+        const timer = setInterval(() => drip.write(Buffer.from('x')), 20)
+        drip.once('close', () => clearInterval(timer))
+        return Promise.resolve(drip)
+      },
+    ])
+    const failed = await install({ target: glibc, timeoutMs: 1000, deadlineMs: 200, retries: 0 }).catch((error: unknown) => error)
+    expect(failed).toBeInstanceOf(NpmFallback)
+    expect((failed as Error).message).toBe('the download of the packages failed: not done after 0.2 s')
+    expect(destroyed.value).toBe(true)
+  })
+
+  it.skipIf(process.platform === 'win32')('does not use a tarball cache that is a link, and removes nothing where it leads', async () => {
+    const elsewhere = join(root, 'elsewhere')
+    mkdirSync(elsewhere)
+    writeFileSync(join(elsewhere, 'keep.txt'), 'mine')
+    writeFileSync(join(elsewhere, `${'0'.repeat(128)}.tgz`), 'mine too')
+    mkdirSync(cacheDir)
+    symlinkSync(elsewhere, join(cacheDir, TARBALLS))
+    await expect(install({ target: glibc })).rejects.toThrow(/the tarball cache .* is a link, not a folder, and is not used/)
+    expect(readdirSync(elsewhere).sort()).toEqual([`${'0'.repeat(128)}.tgz`, 'keep.txt'])
+    expect(registry.requests).toEqual([])
+    onlyThePin()
+  })
+
+  it('leaves in the cache what is not a tarball or a download of its own', async () => {
+    mkdirSync(join(cacheDir, TARBALLS), { recursive: true })
+    writeFileSync(join(cacheDir, TARBALLS, 'notes.txt'), 'mine')
+    await install({ target: glibc })
+    expect(readdirSync(join(cacheDir, TARBALLS))).toContain('notes.txt')
+  })
+
+  it("checks the pin for another system, by that system's rules, without writing anything", async () => {
+    // macOS's package holds two names macOS takes for one: its install there would be refused, the others' not.
+    replaceTarball('node_modules/mac-only', gzipSync(tar([{ name: 'package/package.json', data: JSON.stringify({ name: 'mac-only', version: '1.0.0' }) }, { name: 'package/README.md', data: 'a' }, { name: 'package/readme.md', data: 'b' }])), folder)
+    const options = { folder, cacheDir, nodePath: process.execPath, env: env(), onOutput: () => undefined, took: () => undefined, get: registry.get, backoffMs: 1 }
+    await expect(checkTarget({ ...options, target: { os: 'darwin', cpu: 'arm64' } })).rejects.toThrow(/"node_modules\/mac-only\/README\.md" and "node_modules\/mac-only\/readme\.md" differ only by case/)
+    expect(await checkTarget({ ...options, target: { os: 'linux', cpu: 'x64', libc: 'musl' } })).toMatchObject({ packages: 5, tarballs: 5 })
+    expect(await checkTarget({ ...options, target: { os: 'win32', cpu: 'x64' } })).toMatchObject({ packages: 4 })
+    expect(await checkTarget({ ...options, target: { os: 'win32', cpu: 'arm64' } })).toMatchObject({ packages: 5 })
+    onlyThePin()
+  })
+
+  it('tries again, on Windows only, what fails as a file held a moment does', async () => {
+    const failing = (codes: string[]): (() => Promise<string>) => () => {
+      const code = codes.shift()
+      return code === undefined ? Promise.resolve('done') : Promise.reject(Object.assign(new Error(code), { code }))
+    }
+    expect(await retryHeld(failing(['EBUSY', 'EPERM', 'EACCES']), { platform: 'win32', waitsMs: [1, 1, 1] })).toBe('done')
+    await expect(retryHeld(failing(['EBUSY', 'EBUSY']), { platform: 'win32', waitsMs: [1] })).rejects.toThrow('EBUSY')
+    await expect(retryHeld(failing(['EBUSY']), { platform: 'linux', waitsMs: [1] })).rejects.toThrow('EBUSY')
+    await expect(retryHeld(failing(['ENOENT']), { platform: 'win32', waitsMs: [1] })).rejects.toThrow('ENOENT')
+  })
+})
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Through installDsh, as setup and update call it.
 
@@ -671,6 +808,40 @@ describe('installDsh with Fieldbook’s installer', () => {
     expect(failed).toBeInstanceOf(DshInstallError)
     expect((failed as Error).message).toMatch(/^npm ci ended with exit code/)
     expect(readdirSync(paths.dshFolder)).toEqual([])
+  })
+
+  it('ends with the write that failed, and no npm ci, where a file cannot be written', async () => {
+    const output: string[] = []
+    const said: DshInstaller[] = []
+    // (A file already where a package's goes: the write, which never opens what is there, fails.)
+    const failed = await run({ onOutput: (line) => output.push(line), prepareFolder: async (partial) => {
+      mkdirSync(join(partial, 'node_modules', 'yaml'), { recursive: true })
+      writeFileSync(join(partial, 'node_modules', 'yaml', 'index.js'), 'there first')
+      return { done: 'a file put there first' }
+    } }, said).catch((error: unknown) => error)
+    expect(failed).toBeInstanceOf(DshInstallError)
+    expect((failed as Error).message).toMatch(/^the install from the lockfile's tarballs failed: EEXIST/)
+    expect(said).toEqual([])
+    expect(output.filter((line) => line.startsWith('npm ci'))).toEqual([])
+    expect(readdirSync(paths.dshFolder)).toEqual([])
+  })
+
+  it('does not fall back to npm ci into a folder that holds more than the pin', async () => {
+    writeFileSync(join(root, 'home', '.npmrc'), 'registry=https://mirror.invalid/\n')
+    const failed = await run({ prepareFolder: async (partial) => {
+      writeFileSync(join(partial, 'stray.txt'), 'x')
+      return { done: 'a file put there' }
+    } }).catch((error: unknown) => error)
+    expect((failed as Error).message).toBe('the install could not fall back to npm ci: its folder already holds package-lock.json, package.json, stray.txt')
+    expect(readdirSync(paths.dshFolder)).toEqual([])
+  })
+
+  it('says to report a refusal, and how to install meanwhile', async () => {
+    replaceTarball('node_modules/yaml', gzipSync(tar([{ name: 'package/package.json', data: '{}' }, { name: 'package/../escape.js', data: 'x' }])), pinDir)
+    const failed = await run().catch((error: unknown) => error)
+    expect(failed).toBeInstanceOf(DshInstallError)
+    expect((failed as DshInstallError).fix).toBe(REFUSED_FIX)
+    expect(REFUSED_FIX).toMatch(/FIELDBOOK_DSH_INSTALLER=npm/)
   })
 
   it('stops when it is told to, and keeps nothing of the install but what removeLeftovers would take', async () => {

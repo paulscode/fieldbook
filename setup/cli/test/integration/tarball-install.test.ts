@@ -7,6 +7,12 @@
 // The pin gate's dsh-install-compare job runs it on Ubuntu and Windows (on C:, where setup installs), so every move of
 // the pin proves the installer still makes npm's tree. Needs FIELDBOOK_TARBALL_COMPARE, a folder to work in (emptied
 // first), and the network; skipped without it. Run it with the pinned Node first on PATH: its npm is the one compared.
+//
+// And for every system npm could install the pin on (Linux x64 and arm64 with glibc and musl, macOS x64 and arm64,
+// Windows x64 and arm64), the installer's checks without unpacking (checkTarget): npm's tree for that system, every
+// tarball in it downloaded and checked, and what each holds read by that system's rules (Windows' names, case
+// folding on Windows and macOS). A refusal for any of them fails the gate, since an install there would be refused.
+// Needs FIELDBOOK_TARBALL_TARGETS, a folder to work in; the Ubuntu leg runs it.
 import { copyFileSync, mkdirSync, rmSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { join, resolve } from 'node:path'
@@ -14,9 +20,11 @@ import { describe, expect, it } from 'vitest'
 // @ts-expect-error: a script of the repository's, without types
 import { compareTrees } from '../../../../scripts/compare-trees.mjs'
 import { npmCliOf } from '../../src/install-dsh.ts'
-import { installFromTarballs, npmCiArgs } from '../../src/tarball-install.ts'
+import { checkTarget, installFromTarballs, npmCiArgs } from '../../src/tarball-install.ts'
+import type { Target } from '../../src/tarball-install.ts'
 
 const BASE = process.env['FIELDBOOK_TARBALL_COMPARE']
+const TARGETS_BASE = process.env['FIELDBOOK_TARBALL_TARGETS']
 const PIN = resolve(import.meta.dirname, '..', '..', '..', '..', 'pin')
 
 function pinInto(folder: string): void {
@@ -78,4 +86,28 @@ describe.skipIf(BASE === undefined)(`the pin installed by npm ci and by Fieldboo
     const warmCompared = (await compareTrees(byTarballs, again)) as { differences: string[] }
     expect(warmCompared.differences).toEqual([])
   }, 40 * 60_000)
+})
+
+/** Every system npm could install the pin on, with its rules. */
+const TARGETS: (Target & { readonly os: NodeJS.Platform })[] = [
+  { os: 'linux', cpu: 'x64', libc: 'glibc' },
+  { os: 'linux', cpu: 'x64', libc: 'musl' },
+  { os: 'linux', cpu: 'arm64', libc: 'glibc' },
+  { os: 'linux', cpu: 'arm64', libc: 'musl' },
+  { os: 'darwin', cpu: 'x64' },
+  { os: 'darwin', cpu: 'arm64' },
+  { os: 'win32', cpu: 'x64' },
+  { os: 'win32', cpu: 'arm64' },
+]
+
+describe.skipIf(TARGETS_BASE === undefined)(`the pin checked by Fieldbook's installer for every system${TARGETS_BASE === undefined ? ' (skipped: FIELDBOOK_TARBALL_TARGETS names no folder)' : ''}`, () => {
+  it.each(TARGETS.map((target) => [`${target.os} ${target.cpu}${target.libc === undefined ? '' : ` ${target.libc}`}`, target] as const))('would install on %s without a refusal', async (name, target) => {
+    const base = resolve(TARGETS_BASE ?? '')
+    const folder = join(base, name.replaceAll(' ', '-'))
+    rmSync(folder, { recursive: true, force: true })
+    pinInto(folder)
+    const found = await checkTarget({ folder, cacheDir: join(base, 'cache'), nodePath: process.execPath, env: process.env, target, onOutput: (line) => console.log(`  ${line}`), took: (what) => console.log(`  ${name}: ${what}`) })
+    console.log(`${name}: ${found.packages} packages (${found.leftOut} left out), ${found.tarballs} tarballs, ${found.files} files, none refused`)
+    expect(found.packages).toBeGreaterThan(500)
+  }, 10 * 60_000)
 })

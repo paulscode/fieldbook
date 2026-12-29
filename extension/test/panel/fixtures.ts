@@ -1167,7 +1167,7 @@ export const FIRST_RUN: readonly Fixture[] = [
   {
     name: 'first-run-installing',
     about: 'installing, with its progress bar, what it does and Cancel',
-    state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: { state: 'running', progress: { done: 2, total: 4 }, doing: 'Installing DeepSeek Harness (about 300 MB to download, two minutes) (60 s so far)', since: secondsAgo(75) }, running: true }) }),
+    state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: { state: 'running', progress: { done: 2, total: 4 }, doing: 'Installing DeepSeek Harness (about 160 MB to download, under a minute) (60 s so far)', since: secondsAgo(75) }, running: true }) }),
   },
   {
     name: 'first-run-installed-without-sandbox',

@@ -22,22 +22,31 @@
 //   A tarball whose sha512 differs stops the install, with no fallback: it may mean the package was tampered with.
 // - unpacking: the first part of each path stripped (`package/`); only files are written (pacote drops links, and
 //   folders are made only as files need them); a `.gitignore` becomes `.npmignore` unless an `.npmignore` came first
-//   (pacote's rule); where a path comes twice, the later wins; each file's mode is its mode in the tarball with
-//   0o666 added, less the process's umask, as node-tar opens it for pacote (so the executable bits match npm's on
-//   Linux and macOS); its modification time is when it was written (pacote's noMtime).
+//   (pacote's rule); `.` parts of a path are resolved away; each file's mode is its mode in the tarball with 0o666
+//   added, less the process's umask, as node-tar opens it for pacote (so the executable bits match npm's on Linux and
+//   macOS); its modification time is when it was written (pacote's noMtime).
 // - what it refuses, where npm would warn and skip or fix the path up (none of it is in a sound package, and the pin
-//   gate proves the pin has none): an absolute path, a drive or UNC path, `..`, an empty or `.` part, a backslash, a
-//   header whose checksum is wrong, an entry type it does not know; on Windows a name Windows cannot hold (a reserved
-//   name such as CON or NUL, a trailing dot or space, a character such as `:` or `*`); on Windows and macOS, two paths
-//   that differ only by case or Unicode form; a path given by two packages, or a file of one package where another is
-//   placed; a lockfile entry that is a link, bundled, or has no sha512 or no registry address.
+//   gate proves the pin has none, for every system npm installs it on): a path that starts with `/`, a drive, `..`, an
+//   empty part, a backslash, a control character (a newline included, which would break the list of the install's
+//   files); a path twice in one tarball, unless both are alike; a header whose checksum is wrong, an entry type it does not know, an entry
+//   that is not written but has a size (node-tar and this reading could then disagree on where the next entry is); on
+//   Windows a name Windows cannot hold (a reserved name such as CON or NUL, a trailing dot or space, a character such
+//   as `:` or `*`) or one with `~<digit>` (which could be an existing folder's 8.3 short name); on Windows and macOS,
+//   two paths that differ only by case or Unicode form; a path given by two packages, or a file of one package where
+//   another is placed; a lockfile entry that is a link, bundled, or has no sha512 or no registry address. A refusal
+//   says to report it, and that FIELDBOOK_DSH_INSTALLER=npm installs with npm ci meanwhile.
 // - writing: only inside the partial folder, which it checks is a folder and not a link, and which nothing but this
 //   writes into: every file is created new (O_EXCL), so nothing already there, a link included, is ever opened or
 //   followed. Long paths on Windows go through Node, which passes them on with the \\?\ prefix.
 //
+// - downloads: 16 at once, each ended where it waits 30 s for anything, takes 10 minutes in all, or passes its own
+//   content-length (or 512 MB); tried again three times. Memory: four tarballs checked at a time, then each written
+//   uncompressed once, to every place the lockfile puts it, with at most 768 MB of uncompressed tar held.
+//
 // The tarballs are kept in Fieldbook's cache folder (TARBALLS), by their sha512, written under a temporary name and
-// renamed only once checked, so a stopped download leaves nothing under a name that is read. After an install the
-// cache keeps only this pin's tarballs for this system. uninstall removes it.
+// renamed only once checked, so a stopped download leaves nothing under a name that is read. A cache folder that is a
+// link is not used (npm ci does the install). After an install the cache keeps only this pin's tarballs for this
+// system, removing nothing that is not a tarball or a download of its own. uninstall removes it.
 //
 // Where it cannot run (npm's settings, a proxy it cannot use, npm's modules missing, the download failing) before it
 // has written any of the packages' files, it says why and the caller runs npm ci in the same folder (NpmFallback).
@@ -45,6 +54,7 @@ import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { lstat, mkdir, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import type { IncomingHttpHeaders } from 'node:http'
 import { Agent, request } from 'node:https'
 import { createRequire } from 'node:module'
@@ -126,6 +136,8 @@ export interface TarballInstallOptions {
   readonly jobs?: number
   /** How long a download may wait for the server, or for its next bytes, before it is ended and tried again. */
   readonly timeoutMs?: number
+  /** How long a download may take in all before it is ended and tried again. */
+  readonly deadlineMs?: number
   /** Tries after the first, for a download that fails in a way that may pass. */
   readonly retries?: number
   /** The wait before the first retry; doubled before each next one. */
@@ -245,23 +257,38 @@ async function nodeFacts(nodePath: string, env: NodeJS.ProcessEnv, signal?: Abor
 /**
  * Settings that change nothing this installer does, or that it follows itself: how npm prints, what it saves, where
  * its own files are, its network tuning (the downloads here have their own), and the proxy (followed, as npm does).
+ * And a few that no npm ci of the pin reads, but old or other tools left in many npmrc files:
+ * - `python` and `msvs_version` (windows-build-tools wrote them): node-gyp's, and no install script runs here;
+ * - `unsafe-perm`: how npm 6 ran install scripts as root; npm 7 and later do not read it, and none runs here;
+ * - `metrics-registry`: where npm 6 sent its usage metrics; npm 7 and later do not read it.
  */
 const SETTINGS_IGNORED = new Set([
   'access', 'audit', 'audit-level', 'browser', 'cache', 'cache-max', 'cache-min', 'call', 'color', 'commit-hooks', 'depth', 'description', 'diff',
   'diff-dst-prefix', 'diff-ignore-all-space', 'diff-name-only', 'diff-no-prefix', 'diff-src-prefix', 'diff-text', 'diff-unified', 'editor',
   'email', 'fetch-retries', 'fetch-retry-factor', 'fetch-retry-maxtimeout', 'fetch-retry-mintimeout', 'fetch-timeout', 'foreground-scripts',
-  'format-package-lock', 'fund', 'git', 'git-tag-version', 'global-prefix', 'globalconfig', 'heading', 'https-proxy', 'ignore-scripts',
+  'fund', 'git', 'git-tag-version', 'global-prefix', 'globalconfig', 'heading', 'https-proxy', 'ignore-scripts',
   'init-author-email', 'init-author-name', 'init-author-url', 'init-license', 'init-module', 'init-private', 'init-type', 'init-version',
   'init.author.email', 'init.author.name', 'init.author.url', 'init.license', 'init.module', 'init.version', 'json', 'local-prefix', 'loglevel',
-  'logs-dir', 'logs-max', 'long', 'maxsockets', 'message', 'node-gyp', 'node-options', 'node-version', 'noproxy', 'npm-version', 'otp', 'pack-destination',
+  'logs-dir', 'logs-max', 'long', 'maxsockets', 'message', 'node-gyp', 'node-options', 'noproxy', 'otp', 'pack-destination',
   'parseable', 'prefer-offline', 'prefer-online', 'prefix', 'progress', 'provenance', 'proxy', 'save', 'save-bundle', 'save-dev', 'save-exact', 'save-optional',
   'save-peer', 'save-prefix', 'save-prod', 'scope', 'script-shell', 'searchexclude', 'searchlimit', 'searchopts', 'searchstaleness', 'shell',
   'sign-git-commit', 'sign-git-tag', 'tag', 'tag-version-prefix', 'timing', 'unicode', 'update-notifier', 'usage', 'user-agent', 'userconfig',
   'version', 'versions', 'viewer', 'yes',
+  'python', 'msvs_version', 'msvs-version', 'unsafe-perm', 'metrics-registry',
 ])
 
+/** What the settings are judged against: npm's own names, the private Node's and npm's versions, the pin's scopes. */
+export interface SettingsContext {
+  /** The names npm's definitions know: only these are ever repeated. */
+  readonly known: ReadonlySet<string>
+  readonly nodeVersion: string
+  readonly npmVersion: string
+  /** The scopes of the pin's packages (`@img`, ...): a registry set for another scope changes nothing. */
+  readonly scopes: ReadonlySet<string>
+}
+
 /** Settings this installer follows only at their default value (or the value npm ci gets anyway). */
-const SETTINGS_AT: Record<string, (value: unknown) => boolean> = {
+const SETTINGS_AT: Record<string, (value: unknown, context: SettingsContext) => boolean> = {
   registry: (value) => sameRegistry(value),
   'replace-registry-host': (value) => value === 'npmjs',
   'strict-ssl': (value) => value === true,
@@ -272,45 +299,49 @@ const SETTINGS_AT: Record<string, (value: unknown) => boolean> = {
   offline: (value) => value === false,
   omit: (value) => Array.isArray(value) && value.length === 0,
   include: (value) => Array.isArray(value) && value.length === 0,
+  // npm writes node_modules/.package-lock.json unindented with it false; this installer always indents it.
+  'format-package-lock': (value) => value === true,
+  // npm ci judges the optional packages' engines by these; this installer by the private Node's and its npm's own.
+  'node-version': (value, context) => value === context.nodeVersion,
+  'npm-version': (value, context) => value === context.npmVersion,
 }
 
 function sameRegistry(value: unknown): boolean {
   return typeof value === 'string' && value.replace(/\/*$/, '/') === REGISTRY
 }
 
-/**
- * A setting's name as said: npm's own names are lowercase words (`strict-ssl`, `init.author.name`); anything else (a
- * token pasted on a line of its own reads as a setting's name) is not repeated.
- */
-function settingName(key: string): string {
-  return /^(@[a-z0-9][a-z0-9._-]{0,40}:)?[a-z][a-z0-9.-]{0,40}$/.test(key) ? key : 'a setting whose name is not repeated'
-}
+/** A registry's own settings (`//host/:<name>`) whose names may be said. */
+const REGISTRY_SETTINGS = new Set(['_authToken', '_auth', 'username', '_password', 'email', 'certfile', 'keyfile', 'cafile', 'ca', 'cert', 'key', 'always-auth'])
 
 /** The layers of npm's settings that are not npm ci's own flags or npm's defaults. */
 const LAYERS = ['builtin', 'global', 'user', 'project', 'env']
 
 /**
- * What of npm's settings this installer does not follow, a phrase each (the setting's name and where it is set,
- * never its value): none where it can do the install as npm ci would.
+ * What of npm's settings this installer does not follow, a phrase each: the setting's name where npm's definitions
+ * know it (anything else could be a token pasted on a line of its own, which ini reads as a name), and where it is
+ * set; never its value. None where it can do the install as npm ci would.
  */
-export function unfollowedSettings(config: Pick<NpmConfig, 'data'>): string[] {
+export function unfollowedSettings(config: Pick<NpmConfig, 'data'>, context: SettingsContext): string[] {
   const found: string[] = []
+  const named = (key: string): string => (context.known.has(key) ? key : 'a setting Fieldbook does not know')
   for (const where of LAYERS) {
     const layer = config.data.get(where)
     if (layer === undefined) continue
     const place = where === 'env' ? 'the environment (npm_config_*)' : layer.source
-    if (layer.loadError !== undefined && layer.loadError !== null && layer.loadError.code !== 'ENOENT') found.push(`${place} could not be read (${layer.loadError.code ?? layer.loadError.message})`)
+    if (layer.loadError !== undefined && layer.loadError !== null && layer.loadError.code !== 'ENOENT') found.push(`${place} could not be read (${layer.loadError.code ?? 'an error'})`)
     for (const [key, value] of Object.entries(layer.data)) {
       if (key.startsWith('//')) {
         // A registry's own setting: auth, or a certificate (`//host/:_authToken`, `//host/:cafile`, ...).
         const which = key.slice(key.lastIndexOf(':') + 1)
-        found.push(`a registry's ${/^_?[A-Za-z-]{1,20}$/.test(which) ? which : 'setting'} (in ${place})`)
+        found.push(`a registry's ${REGISTRY_SETTINGS.has(which) ? which : 'setting'} (in ${place})`)
       } else if (key.endsWith(':registry')) {
-        if (!sameRegistry(value)) found.push(`${settingName(key)} (in ${place})`)
-      } else if (key in SETTINGS_AT) {
-        if (!(SETTINGS_AT[key]?.(value) ?? false)) found.push(`${key} (in ${place})`)
+        // A scope's registry matters only for the pin's own scopes, whose names may be said.
+        const scope = key.slice(0, -':registry'.length)
+        if (context.scopes.has(scope) && !sameRegistry(value)) found.push(`the registry for ${scope} (in ${place})`)
+      } else if (Object.hasOwn(SETTINGS_AT, key)) {
+        if (!(SETTINGS_AT[key]?.(value, context) ?? false)) found.push(`${key} (in ${place})`)
       } else if (!SETTINGS_IGNORED.has(key)) {
-        found.push(`${settingName(key)} (in ${place})`)
+        found.push(`${named(key)} (in ${place})`)
       }
     }
   }
@@ -534,16 +565,29 @@ export function tarFiles(tar: Buffer, what: string, platform: NodeJS.Platform = 
     for (let index = 0; index < 512; index += 1) if (index < 148 || index >= 156) sum += header[index] ?? 0
     if (numberField(header, 148, 8) !== sum) throw new TarballRefused(`${what}: a tar header's checksum is wrong`)
     const type = field(header, 156, 1)
-    const headerSize = numberField(header, 124, 12)
+    const headerSize = numberField(header, 124, 12) ?? 0
     const paxSize = pax?.get('size')
-    const size = paxSize !== undefined && FILE_TYPES.has(type) ? Number(paxSize) : (headerSize ?? 0)
+    const meta = type === 'x' || type === 'g' || type === 'L' || type === 'K'
+    // node-tar applies a pax header to the next entry of a normal type only; one before another header is refused.
+    if (meta && (pax !== undefined || (longName !== undefined && type !== 'K'))) throw new TarballRefused(`${what}: a pax header or long name is followed by another header`)
+    // The size, where node-tar and this reading agree on it, and refused where they could not: node-tar takes a pax
+    // size for every normal type and sets a folder's size (and that of a file named with a trailing /, which it takes
+    // for a folder) to 0, skipping no data. So an entry not written must have no size at all, nor a pax size.
+    const named = pax?.get('path') ?? longName ?? field(header, 0, 100)
+    const asFolder = type === '5' || (FILE_TYPES.has(type) && named.endsWith('/'))
+    let size: number
+    if (meta) size = headerSize
+    else if (FILE_TYPES.has(type) && !asFolder) size = paxSize !== undefined ? Number(paxSize) : headerSize
+    else if (SKIPPED_TYPES.has(type) || asFolder) {
+      if (headerSize !== 0 || paxSize !== undefined) throw new TarballRefused(`${what}: a tar entry that is not a file (type ${JSON.stringify(type)}) has a size`)
+      size = 0
+    } else throw new TarballRefused(`${what}: a tar entry of a type this installer does not know (${JSON.stringify(type)}): ${JSON.stringify(named)}`)
     if (!Number.isSafeInteger(size) || size < 0) throw new TarballRefused(`${what}: a tar entry's size is not a number`)
     const dataStart = offset + 512
     if (dataStart + size > tar.length) throw new TarballRefused(`${what}: the tar ends inside an entry`)
     const data = tar.subarray(dataStart, dataStart + size)
     offset = dataStart + Math.ceil(size / 512) * 512
     if (type === 'x') {
-      if (pax !== undefined) throw new TarballRefused(`${what}: two pax headers for one entry`)
       pax = paxRecords(data, what)
       continue
     }
@@ -554,7 +598,6 @@ export function tarFiles(tar: Buffer, what: string, platform: NodeJS.Platform = 
       continue
     }
     if (type === 'L') {
-      if (longName !== undefined) throw new TarballRefused(`${what}: two long names for one entry`)
       longName = data.toString('utf8').replace(/\0.*/s, '')
       continue
     }
@@ -575,8 +618,7 @@ export function tarFiles(tar: Buffer, what: string, platform: NodeJS.Platform = 
     const mode = paxMode !== undefined ? parseInt(paxMode, 8) : (numberField(header, 100, 8) ?? 0)
     pax = undefined
     longName = undefined
-    if (SKIPPED_TYPES.has(type) || (FILE_TYPES.has(type) && path.endsWith('/'))) continue
-    if (!FILE_TYPES.has(type)) throw new TarballRefused(`${what}: a tar entry of a type this installer does not know (${JSON.stringify(type)}): ${JSON.stringify(path)}`)
+    if (SKIPPED_TYPES.has(type) || asFolder || path.endsWith('/')) continue
     // pacote's rule: a .gitignore is written as .npmignore, unless an .npmignore came before it.
     const base = path.slice(path.lastIndexOf('/') + 1)
     if (base === '.npmignore') sawNpmignore.add(path)
@@ -589,8 +631,16 @@ export function tarFiles(tar: Buffer, what: string, platform: NodeJS.Platform = 
     if (inside === undefined) continue
     // node-tar for pacote: the mode with 0o666 added (pacote's fmode, with 0o600 always), within 0o7777; the umask
     // takes from it as the file is made.
-    files.delete(inside)
-    files.set(inside, { path: inside, offset: dataStart, size, mode: ((Number.isFinite(mode) ? mode : 0) | 0o666) & 0o7777 })
+    const file = { path: inside, offset: dataStart, size, mode: ((Number.isFinite(mode) ? mode : 0) | 0o666) & 0o7777 }
+    // A path twice: node-tar writes the later one's bytes over the earlier file, keeping the earlier's mode on Linux
+    // and macOS. Taken only where both are the same bytes and mode, so that either reading gives the same file (two
+    // packages of the pin, agent-base and https-proxy-agent under gaxios, have dist/index.js and ./dist/index.js
+    // alike); refused otherwise.
+    const before = files.get(inside)
+    if (before !== undefined && (before.mode !== file.mode || !tar.subarray(before.offset, before.offset + before.size).equals(data))) {
+      throw new TarballRefused(`${what}: the tar has ${JSON.stringify(inside)} twice, not alike`)
+    }
+    files.set(inside, file)
   }
   if (pax !== undefined || longName !== undefined) throw new TarballRefused(`${what}: the tar ends after a header for an entry that is not there`)
   return [...files.values()]
@@ -598,7 +648,9 @@ export function tarFiles(tar: Buffer, what: string, platform: NodeJS.Platform = 
 
 /**
  * Where in its package an entry's path writes: the path without its first part (node-tar's strip: 1), or nothing
- * where nothing is left (an entry at the top, which npm skips too).
+ * where nothing is left (an entry at the top, which npm skips too). `.` parts are resolved away, as node-tar does
+ * (`package/./dist/index.js` is dist/index.js: real tarballs have them); a path that starts with `/` or has an empty
+ * part is refused, where node-tar would strip or resolve it.
  * @throws TarballRefused for a path this installer does not write (see the top).
  */
 function packagePath(path: string, what: string, platform: NodeJS.Platform): string | undefined {
@@ -606,12 +658,15 @@ function packagePath(path: string, what: string, platform: NodeJS.Platform): str
     throw new TarballRefused(`${what}: the tar has ${JSON.stringify(path)}, ${why}`)
   }
   if (path.includes('\\')) refuse('a path with a backslash')
-  if (path.includes('\0')) refuse('a path with a NUL')
+  // C0 and C1 controls, NUL and newline among them: none in a sound package, and a newline in a name would break the
+  // line-per-file list of the install's files (.fieldbook-files).
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(path)) refuse('a control character')
+  if (path.startsWith('/')) refuse('an absolute path')
   const raw = path.split('/')
   raw.shift()
-  if (raw.length > 1 && raw[0] === '') refuse('an absolute path')
-  // `.` and empty parts name no folder: node-tar resolves them away (`package/./dist/index.js` is dist/index.js).
-  const parts = raw.filter((part) => part !== '' && part !== '.')
+  if (raw.includes('')) refuse('an empty part')
+  const parts = raw.filter((part) => part !== '.')
   if (parts.length === 0) return undefined
   if (/^[A-Za-z]:/.test(parts[0] ?? '')) refuse('a path with a drive')
   for (const part of parts) {
@@ -619,11 +674,14 @@ function packagePath(path: string, what: string, platform: NodeJS.Platform): str
     if (platform === 'win32') {
       const why = windowsCannotHold(part)
       if (why !== undefined) refuse(why)
+      // NODE_M~1 could name an existing node_modules by its 8.3 short name, past the layout check.
+      if (/~[0-9]/.test(part)) refuse('a name that could be a Windows short (8.3) name')
     }
   }
   if (parts.length > 1024) refuse('a path more than 1024 parts deep')
   return parts.join('/')
 }
+
 
 /**
  * Check that the files of all packages can be written as planned: no path given by two packages, no file where a
@@ -721,10 +779,17 @@ interface Downloads {
   readonly cache: string
   readonly get: Get
   readonly timeoutMs: number
+  readonly deadlineMs: number
   readonly retries: number
   readonly backoffMs: number
   readonly onOutput: (line: string) => void
 }
+
+/**
+ * The most a tarball's download may be: the lockfile gives no sizes, and the pin's biggest is 48 MB. A download that
+ * passes it, or its own content-length, is ended there, before more is written.
+ */
+const DOWNLOAD_MOST = 512 * 1024 * 1024
 
 /** A wait that ends early, with the abort's reason, when `signal` aborts. */
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -743,6 +808,15 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
     }
     signal.addEventListener('abort', stop, { once: true })
   })
+}
+
+/** Write all of `data` at `position`, as many writes as it takes (one write may write less). */
+async function writeAll(file: FileHandle, data: Uint8Array, position: number): Promise<void> {
+  for (let done = 0; done < data.length; ) {
+    const { bytesWritten } = await file.write(data, done, data.length - done, position + done)
+    if (bytesWritten <= 0) throw new Error(`a write wrote nothing (${done} of ${data.length} bytes)`)
+    done += bytesWritten
+  }
 }
 
 /**
@@ -774,6 +848,8 @@ async function downloadOnce(tarball: Tarball, how: Downloads, outer: AbortSignal
     timer = setTimeout(() => stop.abort(new DownloadError(`no answer for ${how.timeoutMs / 1000} s`, true)), how.timeoutMs)
   }
   arm()
+  // And the whole of it: a download that trickles in is ended too.
+  const deadline = setTimeout(() => stop.abort(new DownloadError(`not done after ${how.deadlineMs / 1000} s`, true)), how.deadlineMs)
   const final = join(how.cache, `${tarball.hex}.tgz`)
   const temp = join(how.cache, `${tarball.hex}.${randomBytes(6).toString('hex')}.part`)
   let response: Response | undefined
@@ -804,15 +880,18 @@ async function downloadOnce(tarball: Tarball, how: Downloads, outer: AbortSignal
       throw new DownloadError(`the registry answered ${status}`, status >= 500 || status === 408 || status === 429)
     }
     const length = Number(response.headers['content-length'] ?? Number.NaN)
+    if (Number.isFinite(length) && length > DOWNLOAD_MOST) throw new DownloadError(`it is ${length} bytes, more than a package's tarball may be`, false)
+    const most = Number.isFinite(length) ? length : DOWNLOAD_MOST
     const hash = createHash('sha512')
     let bytes = 0
     const file = await open(temp, 'wx', 0o600)
     try {
       for await (const chunk of response) {
         arm()
+        if (bytes + chunk.length > most) throw new DownloadError(Number.isFinite(length) ? `it sent more than its ${length} bytes` : `it passed ${most} bytes, more than a package's tarball may be`, false)
         hash.update(chunk)
+        await writeAll(file, chunk, bytes)
         bytes += chunk.length
-        await file.write(chunk)
       }
     } finally {
       await file.close()
@@ -831,6 +910,7 @@ async function downloadOnce(tarball: Tarball, how: Downloads, outer: AbortSignal
     throw error
   } finally {
     clearTimeout(timer)
+    clearTimeout(deadline)
     outer.removeEventListener('abort', end)
     stop.signal.removeEventListener('abort', destroy)
     await rm(temp, { force: true })
@@ -868,12 +948,28 @@ async function cachedBytes(tarball: Tarball, how: Downloads, signal: AbortSignal
   }
 }
 
-/** Keep only the tarballs named, and nothing else (a download cut short, another pin's tarballs). */
-async function pruneCache(cache: string, keep: ReadonlySet<string>): Promise<number> {
+/** The tarball cache's folder is a folder, not a link (a symbolic link, or on Windows a junction or other reparse point). */
+async function cacheIsFolder(cache: string): Promise<boolean> {
+  const found = await lstat(cache).catch(() => undefined)
+  return found !== undefined && found.isDirectory() && !found.isSymbolicLink()
+}
+
+/** What the cache may hold: a tarball by its sha512, or a download of one under way (or cut short). */
+const CACHE_NAME = /^[0-9a-f]{128}(\.tgz|\.[0-9a-f]{12}\.part)$/
+
+/**
+ * Keep only the tarballs named: remove the cache's other tarballs and downloads cut short, and nothing that is not
+ * the cache's own; nothing at all where the folder has become a link since.
+ */
+async function pruneCache(cache: string, keep: ReadonlySet<string>, onOutput: (line: string) => void): Promise<number> {
+  if (!(await cacheIsFolder(cache))) {
+    onOutput(`the tarball cache ${cache} is not a folder now (a link?): nothing in it removed`)
+    return 0
+  }
   let removed = 0
   for (const name of await readdir(cache).catch(() => [] as string[])) {
-    if (keep.has(name)) continue
-    await rm(join(cache, name), { recursive: true, force: true }).then(
+    if (keep.has(name) || !CACHE_NAME.test(name)) continue
+    await rm(join(cache, name), { force: true }).then(
       () => (removed += 1),
       () => undefined,
     )
@@ -912,10 +1008,24 @@ async function pool<T>(items: readonly T[], limit: number, outer: AbortSignal, w
   if (outer.aborted) throw outer.reason as Error
 }
 
+/** Do each of some works at once, and wait for every one to end; then throw the first failure, if any. */
+async function allSettled(works: readonly Promise<unknown>[]): Promise<number> {
+  const ended = await Promise.allSettled(works)
+  const failed = ended.find((result): result is PromiseRejectedResult => result.status === 'rejected')
+  if (failed !== undefined) throw failed.reason
+  return ended.length
+}
+
 const gunzipAsync = promisify(gunzip)
 
-/** The most a tarball may uncompress to: the pin's biggest is under 200 MB. */
-const TAR_MOST = 1024 * 1024 * 1024
+/** The most a tarball may uncompress to: the pin's biggest is 152 MB. */
+const TAR_MOST = 512 * 1024 * 1024
+
+/**
+ * How much uncompressed tar the writing holds at once (each tarball is uncompressed once, and written to every place
+ * the lockfile puts it); one bigger than this is still taken, alone.
+ */
+const TARS_HELD_MOST = 768 * 1024 * 1024
 
 /** The tar inside a checked tarball. @throws TarballRefused where it is not gzip, or uncompresses to more than TAR_MOST. */
 async function untgz(bytes: Buffer, label: string): Promise<Buffer> {
@@ -929,8 +1039,8 @@ async function untgz(bytes: Buffer, label: string): Promise<Buffer> {
 /**
  * Created new, never truncating or opening what is there. Not with libuv's UV_FS_O_FILEMAP on Windows, which node-tar
  * uses there for files under 512 KB: libuv then maps each file and flushes the view to disk at each write
- * (FlushViewOfFile), which made the unpacking of the pin's 39,000 files take 210 to 360 s on CI's Windows runners, where
- * plain writes take well under a minute.
+ * (FlushViewOfFile), which made the unpacking of the pin's 39,000 files take 210 to 363 s on CI's Windows runners,
+ * where plain writes take 24 to 46 s.
  */
 const CREATE_NEW = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY
 
@@ -938,7 +1048,7 @@ const CREATE_NEW = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRON
 async function writeNew(path: string, data: Buffer, mode: number): Promise<void> {
   const file = await open(path, CREATE_NEW, mode)
   try {
-    if (data.length > 0) await file.write(data, 0, data.length, 0)
+    await writeAll(file, data, 0)
   } finally {
     await file.close()
   }
@@ -949,11 +1059,44 @@ function message(error: unknown): string {
 }
 
 /**
- * Install the lockfile in `folder` (which holds the pin's package.json and package-lock.json) as npm ci would.
- * @throws NpmFallback where it cannot, having written none of the packages' files; TarballRefused where the install is
- * refused; the signal's reason where it is aborted; what the file system said where a file cannot be written.
+ * Do `work`, and on Windows do it again a few times, waiting longer each time, where it fails as a file held a moment
+ * by an antivirus or the indexer does (EPERM, EACCES, EBUSY): as npm's Arborist does around bin-links.
  */
-export async function installFromTarballs(options: TarballInstallOptions): Promise<TarballInstallResult> {
+export async function retryHeld<T>(work: () => Promise<T>, { platform = process.platform, waitsMs = [500, 1000, 2000, 4000, 8000], signal }: { readonly platform?: NodeJS.Platform; readonly waitsMs?: readonly number[]; readonly signal?: AbortSignal } = {}): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await work()
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? ''
+      const wait = waitsMs[attempt]
+      if (platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code) || wait === undefined) throw error
+      await sleep(wait, signal ?? new AbortController().signal)
+    }
+  }
+}
+
+/** What prepare found: npm's tree, the tarballs checked, and what each writes. */
+interface Prepared {
+  readonly npm: NpmModules
+  readonly flat: Record<string, unknown>
+  readonly placed: Placed[]
+  readonly leftOut: string[]
+  readonly tarballs: Tarball[]
+  readonly files: ReadonlyMap<string, TarFile[]>
+  readonly tarLengths: ReadonlyMap<string, number>
+  readonly how: Downloads
+  readonly cache: string
+  readonly downloaded: number
+  readonly downloadedBytes: number
+  readonly fromCache: number
+}
+
+/**
+ * Everything before any file is written: npm's settings, its tree, every tarball downloaded (or found in the cache)
+ * and checked, and what each holds read and checked by `platform`'s rules.
+ * @throws NpmFallback, TarballRefused, or the abort's reason.
+ */
+async function prepare(options: TarballInstallOptions, platform: NodeJS.Platform): Promise<Prepared> {
   const { folder, env, onOutput, took } = options
   const outer = options.signal ?? new AbortController().signal
   const npm = loadNpm(options.nodePath)
@@ -978,7 +1121,9 @@ export async function installFromTarballs(options: TarballInstallOptions): Promi
   } catch (error) {
     throw new NpmFallback(`npm's settings could not be read (${message(error)})`)
   }
-  const unfollowed = unfollowedSettings(config)
+  const pinned = JSON.parse(await readFile(join(folder, 'package-lock.json'), 'utf8')) as { packages?: Record<string, unknown> }
+  const scopes = new Set(Object.keys(pinned.packages ?? {}).flatMap((key) => [...key.matchAll(/node_modules\/(@[^/]+)\//g)].map((match) => match[1] ?? '')))
+  const unfollowed = unfollowedSettings(config, { known: new Set(Object.keys(npm.definitions)), nodeVersion: node.version, npmVersion: npm.version, scopes })
   if (unfollowed.length > 0) throw new NpmFallback(`npm's settings have what this installer does not follow: ${unfollowed.join(', ')}`)
   const flat = { ...config.flat }
   const proxy = proxyFor(flat, env)
@@ -988,9 +1133,10 @@ export async function installFromTarballs(options: TarballInstallOptions): Promi
   const tarballs = [...new Map(placed.map((item) => [item.tarball.hex, item.tarball])).values()]
   took(`the install planned by npm's own tree: ${placed.length} packages, ${leftOut.length} left out for this system`)
 
-  // Download what the cache does not have.
+  // Download what the cache does not have, into a cache folder that is a folder of its own, not a link elsewhere.
   const cache = join(options.cacheDir, TARBALLS)
   await makeOwnFolder(cache)
+  if (!(await cacheIsFolder(cache))) throw new NpmFallback(`the tarball cache ${cache} is a link, not a folder, and is not used`)
   const there = new Set(await readdir(cache).catch(() => [] as string[]))
   const missing = tarballs.filter((tarball) => !there.has(`${tarball.hex}.tgz`))
   const agent = options.get === undefined ? new Agent({ keepAlive: true, maxSockets: options.jobs ?? 16, ...(proxy.url === undefined ? {} : { proxyEnv: { HTTPS_PROXY: proxy.url.href } }) }) : undefined
@@ -998,6 +1144,7 @@ export async function installFromTarballs(options: TarballInstallOptions): Promi
     cache,
     get: options.get ?? httpsGet(agent as Agent),
     timeoutMs: options.timeoutMs ?? 30_000,
+    deadlineMs: options.deadlineMs ?? 600_000,
     retries: options.retries ?? 3,
     backoffMs: options.backoffMs ?? 1000,
     onOutput,
@@ -1016,17 +1163,46 @@ export async function installFromTarballs(options: TarballInstallOptions): Promi
     })
     took(`tarballs downloaded: ${downloaded} (${(downloadedBytes / 1e6).toFixed(1)} MB), ${tarballs.length - missing.length} already in the cache`)
 
-    // Check each against its sha512 again as it is read, and what it holds against what this installer takes.
-    await pool(tarballs, 8, outer, async (tarball, signal) => {
+    // Check each against its sha512 again as it is read, and what it holds against what this installer takes: four
+    // at a time, each uncompressed alone.
+    await pool(tarballs, 4, outer, async (tarball, signal) => {
       const tar = await untgz(await cachedBytes(tarball, how, signal, true), tarball.label)
-      files.set(tarball.hex, tarFiles(tar, tarball.label))
+      files.set(tarball.hex, tarFiles(tar, tarball.label, platform))
       tarLengths.set(tarball.hex, tar.length)
     })
-    checkLayout(placed.map((item) => ({ location: item.node.location, files: (files.get(item.tarball.hex) ?? []).map((file) => file.path) })))
+    checkLayout(placed.map((item) => ({ location: item.node.location, files: (files.get(item.tarball.hex) ?? []).map((file) => file.path) })), platform)
     took(`tarballs checked against the lockfile's sha512, and what each holds: ${tarballs.length}`)
   } finally {
     agent?.destroy()
   }
+  return { npm, flat, placed, leftOut, tarballs, files, tarLengths, how, cache, downloaded, downloadedBytes, fromCache: tarballs.length - missing.length }
+}
+
+/**
+ * Check the pin for another system, as the pin gate does for each one npm could install on: npm's tree for that
+ * system, every tarball in it downloaded and checked, and what each holds read and checked by that system's rules
+ * (Windows' names, case folding on Windows and macOS). Nothing is unpacked. `folder` holds the pin's package.json and
+ * package-lock.json; `target.os` is also whose rules apply.
+ * @returns how many packages, tarballs and files that system's install has.
+ * @throws TarballRefused where its install would be refused; NpmFallback where it could not be checked.
+ */
+export async function checkTarget(options: TarballInstallOptions & { readonly target: Target & { readonly os: NodeJS.Platform } }): Promise<{ readonly packages: number; readonly leftOut: number; readonly tarballs: number; readonly files: number }> {
+  const prepared = await prepare(options, options.target.os)
+  let files = 0
+  for (const item of prepared.placed) files += prepared.files.get(item.tarball.hex)?.length ?? 0
+  return { packages: prepared.placed.length, leftOut: prepared.leftOut.length, tarballs: prepared.tarballs.length, files }
+}
+
+/**
+ * Install the lockfile in `folder` (which holds the pin's package.json and package-lock.json) as npm ci would.
+ * @throws NpmFallback where it cannot, having written none of the packages' files; TarballRefused where the install is
+ * refused; the signal's reason where it is aborted; what the file system said where a file cannot be written (once
+ * every write under way has ended).
+ */
+export async function installFromTarballs(options: TarballInstallOptions): Promise<TarballInstallResult> {
+  const { folder, onOutput, took } = options
+  const outer = options.signal ?? new AbortController().signal
+  const { npm, flat, placed, leftOut, tarballs, files, tarLengths, how, cache, downloaded, downloadedBytes, fromCache } = await prepare(options, process.platform)
 
   // From here on the packages' files are written: no fallback to npm after this.
   const top = await lstat(folder)
@@ -1038,18 +1214,41 @@ export async function installFromTarballs(options: TarballInstallOptions): Promi
     await mkdir(path, { recursive: true })
     made.add(path)
   }
-  await pool(placed, 16, outer, async ({ node: tree, tarball }, signal) => {
-    const tar = await untgz(await cachedBytes(tarball, how, signal, false), tarball.label)
-    if (tar.length !== tarLengths.get(tarball.hex)) throw new TarballRefused(`the tarball of ${tarball.label} changed after it was checked`, true)
-    const base = join(folder, ...tree.location.split('/'))
-    const list = files.get(tarball.hex) ?? []
-    // pacote makes the package's folder, whatever it holds; then each folder its files need.
-    await madeFolder(base)
-    for (const parent of new Set(list.map((file) => file.path.slice(0, Math.max(0, file.path.lastIndexOf('/')))))) if (parent !== '') await madeFolder(join(base, ...parent.split('/')))
-    for (let start = 0; start < list.length; start += 128) {
-      if (signal.aborted) throw signal.reason as Error
-      await Promise.all(list.slice(start, start + 128).map((file) => writeNew(join(base, ...file.path.split('/')), tar.subarray(file.offset, file.offset + file.size), file.mode)))
-      written += Math.min(128, list.length - start)
+  // Each tarball uncompressed once, and written to every place the lockfile puts it; four at a time, and no more
+  // uncompressed tar held than TARS_HELD_MOST; 32 files of each at a time (128 open at most). A write that fails
+  // ends the writing once every write under way has ended, so that what is thrown is what failed.
+  const byTarball = new Map<string, Placed[]>()
+  for (const item of placed) byTarball.set(item.tarball.hex, [...(byTarball.get(item.tarball.hex) ?? []), item])
+  let held = 0
+  const waiting: (() => void)[] = []
+  const take = async (bytes: number): Promise<void> => {
+    while (held > 0 && held + bytes > TARS_HELD_MOST) await new Promise<void>((resolve) => waiting.push(resolve))
+    held += bytes
+  }
+  const give = (bytes: number): void => {
+    held -= bytes
+    for (const wake of waiting.splice(0)) wake()
+  }
+  await pool([...byTarball.values()], 4, outer, async (places, signal) => {
+    const tarball = (places[0] as Placed).tarball
+    const length = tarLengths.get(tarball.hex) ?? 0
+    await take(length)
+    try {
+      const tar = await untgz(await cachedBytes(tarball, how, signal, false), tarball.label)
+      if (tar.length !== length) throw new TarballRefused(`the tarball of ${tarball.label} changed after it was checked`, true)
+      const list = files.get(tarball.hex) ?? []
+      for (const { node: tree } of places) {
+        const base = join(folder, ...tree.location.split('/'))
+        // pacote makes the package's folder, whatever it holds; then each folder its files need.
+        await madeFolder(base)
+        for (const parent of new Set(list.map((file) => file.path.slice(0, Math.max(0, file.path.lastIndexOf('/')))))) if (parent !== '') await madeFolder(join(base, ...parent.split('/')))
+        for (let start = 0; start < list.length; start += 32) {
+          if (signal.aborted) throw signal.reason as Error
+          written += await allSettled(list.slice(start, start + 32).map((file) => writeNew(join(base, ...file.path.split('/')), tar.subarray(file.offset, file.offset + file.size), file.mode)))
+        }
+      }
+    } finally {
+      give(length)
     }
   })
   took(`files unpacked: ${written}`)
@@ -1059,21 +1258,7 @@ export async function installFromTarballs(options: TarballInstallOptions): Promi
   npm.binLinks.resetSeen()
   const withBins = placed.map((item) => item.node).filter((tree) => tree.package['bin'] !== undefined && tree.package['bin'] !== null)
   withBins.sort((one, other) => one.depth - other.depth || npm.localeCompare(one.path, other.path))
-  const linking = withBins.map(async (tree) => {
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        await npm.binLinks({ pkg: tree.package, path: tree.path, top: false, force: flat['force'] === true, global: false })
-        return
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code ?? ''
-        if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code) || attempt >= 5) throw error
-        await sleep(500 * 2 ** attempt, outer)
-      }
-    }
-  })
-  const linked = await Promise.allSettled(linking)
-  const failed = linked.find((result): result is PromiseRejectedResult => result.status === 'rejected')
-  if (failed !== undefined) throw failed.reason
+  await allSettled(withBins.map((tree) => retryHeld(() => npm.binLinks({ pkg: tree.package, path: tree.path, top: false, force: flat['force'] === true, global: false }), { signal: outer })))
   took(`bin links made by npm's bin-links: ${withBins.length} packages`)
 
   // npm's hidden lockfile, node_modules/.package-lock.json: the lockfile's entries for what is installed, in its order.
@@ -1086,7 +1271,7 @@ export async function installFromTarballs(options: TarballInstallOptions): Promi
     for (const [location, entry] of Object.entries(lock.packages)) if (installed.has(location)) packages[location] = entry
     await writeFile(join(folder, 'node_modules', '.package-lock.json'), `${JSON.stringify(hidden, null, 2)}\n`, { flag: 'wx' })
   }
-  const pruned = await pruneCache(cache, new Set(tarballs.map((tarball) => `${tarball.hex}.tgz`)))
+  const pruned = await pruneCache(cache, new Set(tarballs.map((tarball) => `${tarball.hex}.tgz`)), onOutput)
   if (pruned > 0) onOutput(`the tarball cache keeps this pin's ${tarballs.length} tarballs: ${pruned} others removed`)
-  return { packages: placed.length, leftOut: leftOut.length, downloaded, downloadedBytes, fromCache: tarballs.length - missing.length, files: written }
+  return { packages: placed.length, leftOut: leftOut.length, downloaded, downloadedBytes, fromCache, files: written }
 }

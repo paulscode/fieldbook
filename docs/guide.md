@@ -75,7 +75,7 @@ On Ubuntu or Debian: `sudo apt install bubblewrap git`. On a Mac, git comes with
 (`xcode-select --install`) or Homebrew (`brew install git`); setup checks for them without opening Apple's install
 dialog.
 
-The install downloads Node from nodejs.org (about 30 MB) and DeepSeek Harness from registry.npmjs.org (about 300 MB),
+The install downloads Node from nodejs.org (about 30 MB) and DeepSeek Harness from registry.npmjs.org (about 160 MB; 230 MB on Windows),
 so this computer needs the internet to install. After that, Fieldbook itself talks only to your server, except when
 you install or repair it. What else leaves your network is your choice: web search, and the sites you allow the
 agent's commands to reach.
@@ -85,8 +85,8 @@ a hash of it. Fieldbook installs it itself: it downloads each package from regis
 lockfile's hash before using any of it, and unpacks it where `npm ci` would, as npm would, with the rules of the npm
 that comes with Fieldbook's Node (which packages this system needs, and the links in `node_modules/.bin`). No
 package's install script runs. This is much quicker than `npm ci` on Windows. The downloads are kept in Fieldbook's
-cache folder, checked again each time they are used, so installing again (a repair) does not download them again;
-uninstall removes them.
+cache folder (the current pin's only), checked again each time they are used, so installing the same pin again (a
+repair) does not download them again; uninstall removes them.
 
 - **A package that is not the lockfile's** stops the install, and setup says so. It means that what arrived is not
   what Fieldbook was built with: something changed it, at the registry or on the way. Do not work around it; report it.
@@ -121,7 +121,7 @@ appears in the secondary side bar, on the right, beside Chat. You can drag it el
 3. Open the Fieldbook panel. Where Fieldbook is not set up, the panel is the setup guide, with three steps:
    - **1. Install the agent.** Click **Install**. It installs DeepSeek Harness (an open-source coding agent) into
      `~/.local/share/fieldbook`, Fieldbook's settings into `~/.config/fieldbook`, and a `fieldbook` command into
-     `~/.local/bin`. Nothing else is touched. It takes about two minutes (one to four on Windows). **Show details** shows what setup is saying;
+     `~/.local/bin`. Nothing else is touched. It takes under a minute on a fast connection (one to four minutes on Windows, where four is an estimate not yet measured with Defender on). **Show details** shows what setup is saying;
      **Cancel** stops it, and keeps nothing but Node's download (on Windows, also the sandbox's accounts, where you had
      already answered Windows' prompt: **Install** again finishes setup, and `fieldbook uninstall` then removes
      everything).

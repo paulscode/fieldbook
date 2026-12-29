@@ -49,7 +49,7 @@ rest, in seven steps, saying what it finds in each:
 
 1. **This computer:** the system, glibc (or the macOS version), free space, git, a proxy, and the sandbox, by trying
    it.
-2. **DeepSeek Harness**, installed from Fieldbook's lockfile (about 300 MB to download, under 1 GB on disk; no
+2. **DeepSeek Harness**, installed from Fieldbook's lockfile (about 160 MB to download, 230 MB on Windows, under 1 GB on disk; no
    package's install script runs), and Fieldbook's own core beside it. Fieldbook's own installer does it: each
    package's tarball from registry.npmjs.org, checked against the lockfile's sha512 before any of it is used, unpacked
    into the tree `npm ci` would make, with the rules of the npm beside Fieldbook's Node. A package that is not the

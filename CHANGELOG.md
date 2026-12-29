@@ -16,10 +16,12 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   decides which optional packages this system leaves out (and what only they need), and npm's own bin-links makes the
   `.bin` links. On CI's Windows runners the install takes 33 to 39 s (2 to 3 s of it the download, 27 to 32 s the
   unpacking), where `npm ci` took 5 to 7.5 minutes, and 435 to 538 s beside it in the same job; setup's install-only
-  run takes 95 s rather than about 7 minutes. On GitHub's macOS runner it takes 19 to 23 s, on Linux 7 to 9 s. CI's
+  run takes 95 s rather than about 7 minutes. On GitHub's macOS runner it takes 19 to 23 s, on Linux 5 to 9 s. The
+  pin downloads 157 MB on Linux and 229 MB on Windows. CI's
   new `dsh-install-compare` job installs the pin both ways, from nothing, on Ubuntu and on Windows, and compares the
   trees, every path, SHA-256 and link and on Linux every mode: no difference. It is part of the pin gate, so every
-  move of the pin proves the installer still makes npm's tree. A tarball whose sha512 is not the lockfile's stops the
+  move of the pin proves the installer still makes npm's tree; on Ubuntu it also checks the pin for every other system
+  npm could install it on (Linux arm64, musl, macOS, Windows arm64), each system's tarballs read by its rules. A tarball whose sha512 is not the lockfile's stops the
   install, with no fallback, since it may mean tampering; so does a path outside its package, a name Windows cannot
   hold, two names that differ only by case on Windows and macOS, or a lockfile entry that is not a registry tarball
   with a sha512. Where your npm settings ask for something the installer does not do (a registry of your own, a
@@ -27,9 +29,10 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   so and installs with `npm ci` as before; `FIELDBOOK_DSH_INSTALLER=npm` always does. A proxy is followed as npm
   follows it (`https-proxy`, `proxy`, `HTTPS_PROXY`, `NO_PROXY`). The tarballs are kept in Fieldbook's cache folder,
   only the current pin's, checked again each time they are used, and uninstall removes them. Windows' estimate is now
-  one to four minutes (it was four to eight). Found on the way: the tar library npm uses writes each file under
+  one to four minutes (it was four to eight); the upper end is not yet measured with Defender on (npm ci took 3.5
+  minutes on a Windows Server 2019 VM with it). Elsewhere it is now under a minute (it was about two). Found on the way: the tar library npm uses writes each file under
   512 KB on Windows through a file mapping, which libuv flushes to disk at each write; written that way, my installer's
-  unpacking took 210 to 260 s on CI, and written plainly, 27 to 46 s.
+  unpacking took 210 to 363 s on CI, and written plainly, 24 to 46 s.
 - **Faster checks and installs on Windows:** setup run again and doctor tell that DeepSeek Harness is whole by each
   file's size, times and file ID (inode and change time on Linux and macOS), kept beside the list of its files at
   install, and read again only a file where those differ, so no file's contents are read where nothing changed:

@@ -89,22 +89,25 @@ export interface InstallRecord {
 }
 
 /**
- * What installing DeepSeek Harness takes, as SPIKE.md §1 measured it (and the clean-machine tests since: 26 to 111 s on
- * Linux): said by setup before it installs, and by the extension's first run, in the same words. On Windows, see
- * dshDownload.
+ * What installing DeepSeek Harness takes: said by setup before it installs, and by the extension's first run, in the
+ * same words. Fieldbook's own installer (tarball-install.ts) downloads the pin's 597 tarballs, 157 MB on Linux, and
+ * unpacks them: 5 to 9 s on GitHub's Linux runners and 19 to 23 s on its macOS runner, the download a few seconds of
+ * it there (CI 52562901576, 52567418491); over a slower line the download takes most of it (157 MB at 20 Mbit/s is
+ * about a minute). npm ci took 26 to 111 s in the clean-machine tests. On Windows, see dshDownload.
  */
-export const DSH_DOWNLOAD = 'about 300 MB to download, under 1 GB on disk, about two minutes'
+export const DSH_DOWNLOAD = 'about 160 MB to download, under 1 GB on disk, under a minute'
 
 /**
  * The same, for this system: on Windows writing the 39,000 files takes far longer. Fieldbook's own installer
- * (tarball-install.ts) takes 33 to 39 s for them on GitHub's runners, the download 2 to 3 s of it (CI 52562901576,
- * Defender off there), where npm ci took 5 to 7.5 minutes; the list of its files, their stats and the sandbox's read
- * access add under 10 s. With Defender looking at each file, and over a slower line (229 MB), it takes longer: npm ci
+ * (tarball-install.ts) takes 30 to 42 s for them on GitHub's runners, the download 2 to 5 s of it (CI 52562901576,
+ * 52567418491, Defender off there), where npm ci took 5 to 7.5 minutes; the list of its files, their stats and the
+ * sandbox's read access add under 10 s. With Defender looking at each file, and over a slower line (229 MB on Windows),
+ * it takes longer: npm ci
  * took 3.5 minutes on a Windows Server 2019 VM with Defender on (the owner's run, 2026-12-29), where the installer has
  * not been measured yet. So it says one to four minutes there.
  */
 export function dshDownload(platform: NodeJS.Platform = process.platform): string {
-  return platform === 'win32' ? 'about 300 MB to download, under 1 GB on disk, one to four minutes' : DSH_DOWNLOAD
+  return platform === 'win32' ? 'about 230 MB to download, under 1 GB on disk, one to four minutes' : DSH_DOWNLOAD
 }
 
 /**

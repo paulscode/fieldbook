@@ -943,6 +943,9 @@ jobs:
     # tarball-install.test.ts, scripts/compare-trees.mjs). Part of the pin gate (dsh_pin_gate), so that every move of
     # the pin proves the installer still makes npm's tree; and it runs, and is needed, where the end-to-end tests of
     # setup do (changes' e2e: main's pushes, a branch that changed setup/ or pin/, a release, Run workflow with windows).
+    # On Ubuntu it also checks the pin for every other system npm could install it on (Fieldbook's checks, no unpacking).
+    # It was made needed at once, not held advisory until green twice on main's pushes as a new job usually is: it was
+    # green on the branch's runs 52562901576 and 52567418491 before it was merged, and it guards the default install.
     # On Windows it works on C:, in %LOCALAPPDATA%\Fieldbook (where setup installs, Defender told to leave it alone),
     # and its output has each part's time: npm ci 435 to 538 s there, the installer 50 to 53 s (CI 52562901576).
     needs: changes
@@ -976,9 +979,17 @@ jobs:
           key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
       - name: Install
         run: npm ci --ignore-scripts
-      - name: The pin installed by npm ci and by Fieldbook's installer, each from nothing, and the trees compared
+      # And on Ubuntu, the installer's checks for every system npm could install the pin on (Linux x64 and arm64 with
+      # glibc and musl, macOS x64 and arm64, Windows x64 and arm64), each system's tarballs read by its rules, nothing
+      # unpacked: a refusal for any of them fails the gate.
+      - name: The pin installed by npm ci and by Fieldbook's installer, each from nothing, and the trees compared (and on Ubuntu, the pin checked for every system)
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then base="$(cygpath -w "$LOCALAPPDATA")\\Fieldbook\\compare"; else base="$RUNNER_TEMP/compare"; fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            base="$(cygpath -w "$LOCALAPPDATA")\\Fieldbook\\compare"
+          else
+            base="$RUNNER_TEMP/compare"
+            export FIELDBOOK_TARBALL_TARGETS="$RUNNER_TEMP/targets"
+          fi
           FIELDBOOK_TARBALL_COMPARE="$base" npx vitest run --config test/vitest.integration.config.ts setup/cli/test/integration/tarball-install.test.ts
 
   vscode-windows:
@@ -1079,7 +1090,8 @@ jobs:
             required="$required windows-install-only"
           fi
           # Fieldbook's installer against npm ci (dsh-install-compare) runs where the end-to-end tests do, and is
-          # needed there (a release names it itself), as it is by the pin gate (above).
+          # needed there (a release names it itself), as it is by the pin gate (above). Needed from its first runs,
+          # not advisory first: green on two runs of its branch (52562901576, 52567418491) before it was merged.
           if [ "$e2e" = true ] && [ -z "${REQUIRED:-}" ] && [[ " $required " == *" windows "* ]] && [[ " $required " != *" dsh-install-compare "* ]]; then
             required="$required dsh-install-compare"
           fi

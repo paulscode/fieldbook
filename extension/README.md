@@ -40,7 +40,7 @@ agent do. Three things work differently:
 1. Open a project folder, and trust it when VS Code asks.
 2. Open the Fieldbook panel, in the secondary side bar. Where Fieldbook is not set up yet, the panel is its setup:
    - **Install the agent:** DeepSeek Harness and the Node it runs on, downloaded once from registry.npmjs.org and
-     nodejs.org and checked against the versions Fieldbook pins (about two minutes; about ten on Windows).
+     nodejs.org and checked against the versions Fieldbook pins (under a minute on a fast connection; one to four minutes on Windows).
    - **Connect your server:** its name, then pair this computer or paste a token. VS Code asks you to confirm before
      anything is sent to it.
    - **Check:** the server answers, nothing is configured to leave your network, and whether the sandbox works here.

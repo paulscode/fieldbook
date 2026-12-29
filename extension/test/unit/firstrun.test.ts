@@ -139,14 +139,14 @@ describe('the first run: installing', () => {
     expect(firstRun.view().install.doing).toBeUndefined()
   })
 
-  it('says how long the install takes on this system: one to four minutes on Windows, about two elsewhere', async () => {
-    for (const [platform, minutes] of [['win32', 'one to four minutes'], ['linux', 'about two minutes']] as const) {
+  it('says how long the install takes on this system: one to four minutes on Windows, under one elsewhere', async () => {
+    for (const [platform, size, minutes] of [['win32', 'about 230 MB', 'one to four minutes'], ['linux', 'about 160 MB', 'under a minute']] as const) {
       const { firstRun, runs } = setup({ platform })
       expect(firstRun.view().install.where.size).toMatch(new RegExp(`${minutes}$`))
       const installing = firstRun.install()
       await settle()
       runs[0]?.out({ type: 'step', step: 2, title: "DeepSeek Harness and Fieldbook's core" })
-      expect(firstRun.view().install.doing).toBe(`Installing DeepSeek Harness (about 300 MB to download, under 1 GB on disk, ${minutes})`)
+      expect(firstRun.view().install.doing).toBe(`Installing DeepSeek Harness (${size} to download, under 1 GB on disk, ${minutes})`)
       runs[0]?.exit(0)
       await installing
     }

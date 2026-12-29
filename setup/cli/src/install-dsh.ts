@@ -327,7 +327,7 @@ export interface InstallDshOptions {
   /** Once it is known, which installer did the install, and why npm ci did where it was not asked for. */
   readonly onInstaller?: (how: DshInstaller) => void
   /** Tests: the tarballs' system (optional packages judged for it), and how a tarball is fetched. */
-  readonly tarballs?: { readonly target?: Target; readonly get?: Get; readonly timeoutMs?: number; readonly retries?: number; readonly backoffMs?: number }
+  readonly tarballs?: { readonly target?: Target; readonly get?: Get; readonly timeoutMs?: number; readonly deadlineMs?: number; readonly retries?: number; readonly backoffMs?: number }
 }
 
 /** Which installer did the install: Fieldbook's own, or npm ci (asked for, or because Fieldbook's could not, and why). */
@@ -353,6 +353,13 @@ export class DshInstallError extends Error {
     if (fix !== undefined) this.fix = fix
   }
 }
+
+/**
+ * What to do where the install is refused for another reason than a hash (a path or a name the installer does not
+ * write): only a pin that changed can hold one, since the pin gate checks the pin for every system npm installs on.
+ */
+export const REFUSED_FIX =
+  'Report it to Fieldbook, with setup.log: a package of the pin holds something its installer does not write. Meanwhile FIELDBOOK_DSH_INSTALLER=npm makes setup and update install with npm ci instead, which writes such packages as npm does.'
 
 /** What to do where a tarball's sha512 is not the lockfile's. */
 export const TAMPER_FIX =
@@ -461,7 +468,7 @@ async function installByTarballs(options: InstallDshOptions, partial: string, to
     if (error instanceof TarballRefused) {
       options.onOutput(`refused: ${error.message}`)
       if (error.integrity) throw new DshInstallError(`${error.message}.`, undefined, TAMPER_FIX)
-      throw new DshInstallError(`the install was refused: ${error.message}.`)
+      throw new DshInstallError(`the install was refused: ${error.message}.`, undefined, REFUSED_FIX)
     }
     const text = error instanceof Error ? error.message : String(error)
     options.onOutput(`the install from the tarballs failed: ${text}`)
