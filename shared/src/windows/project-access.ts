@@ -77,8 +77,8 @@
 // to the Recycle Bin is a move, and a flood of deletes counts as one. One of a file another program still holds open (an
 // antivirus, an indexer: Windows says the delete is pending, or the file has no name left) is looked for again
 // RELOOK_MS later (move-watch.ts Relooks): gone by then, a delete; still held, or there under a name outside the
-// folder, a move. Every one waiting is decided before a session's commands start (#drain), and counts as moved where
-// it cannot be. A command can make the folder due after its turn this way (moving its own file to its temporary folder):
+// folder, a move. Everything that left before a session's start was drained is decided before its commands start
+// (#drain, the one drain there that waits: RELOOK_MS at most), and counts as moved where it cannot be. A command can make the folder due after its turn this way (moving its own file to its temporary folder):
 // that costs a renewal in the background, which the next turn waits for only if it starts before it is done. Never
 // renewed while a session runs a turn there but at its first since the supervisor started (or to finish one begun and
 // not finished, for a move, or for the setting where no other session runs there): a renewal walks the whole folder
@@ -115,6 +115,7 @@ import { isGeneration, isProjectSid, newGeneration, projectMarkerName, projectWr
 import { commandLabel, WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
 import type { OlderCommand, StopOutcome, UnwatchedFolders, WindowsCommandNotes } from './older-commands.ts'
 import type { MoveEvents, MoveWatch } from './acl-native.ts'
+import type { DrainRelooks } from './move-watch.ts'
 import { parseWindowsCommandLine, windowsProcesses } from '../agent/windows-processes.ts'
 import { deniedBeforeWrites, inheritsHere, insideFolder } from './move-watch.ts'
 import { quarantineName } from '../nested-git.ts'
@@ -162,7 +163,7 @@ const LINK_STUCK_RETRY_MS = 10_000
 const PROTECTED_RELOOK_MS = [1_000, 5_000] as const
 
 /** The most of those waiting for one folder. */
-const RELOOKS_MOST = 200
+const LINK_RELOOKS_MOST = 200
 
 /** How many stuck links one walk through a protected folder (#denyInside) tries before it leaves the rest. */
 const STUCK_IN_WALK = 3
@@ -781,7 +782,7 @@ interface FolderState {
   /** Links at protected names that could not be taken off them (lower-cased paths): the folder is failed while any is. */
   stuckLinks?: Set<string>
   /** Looks again for a link made in place (#relookLater) waiting. */
-  relooks?: number
+  linkRelooks?: number
   /** A look through its protected paths asked for within PROTECTED_RECHECK_MS of the last, waiting for then. */
   recheckTimer?: ReturnType<typeof setTimeout> | undefined
 }
@@ -1149,7 +1150,9 @@ export class WindowsProjectAccess {
    * down may have the new one: the next renewal's).
    */
   async #beginCovering(state: FolderState): Promise<{ readonly covering: FolderState['moved']; readonly failures: number; readonly watched: boolean }> {
-    await this.#drain(state)
+    // What waits to be looked for again left before this renewal begins: covered by it (and due again if it is not
+    // given: #endCovering), so not waited for again.
+    await this.#drain(state, 'covered')
     const token = { covering: state.moved, failures: state.failures ?? 0, watched: state.watch !== undefined }
     state.moved = undefined
     return token
@@ -1160,7 +1163,8 @@ export class WindowsProjectAccess {
    * along, what went unseen before); not given, it is due again. Moves out told of since stay due either way.
    */
   async #endCovering(state: FolderState, token: { readonly covering: FolderState['moved']; readonly failures: number; readonly watched: boolean }, done: boolean, why: string): Promise<void> {
-    await this.#drain(state).catch(() => undefined)
+    // What left during the renewal and waits to be looked for again is decided by the watch's timer (the next one's).
+    await this.#drain(state, 'leave').catch(() => undefined)
     if (!done) {
       if (state.moved === undefined) {
         const now = this.#now()
@@ -1212,6 +1216,9 @@ export class WindowsProjectAccess {
           // What came under a protected name may have gone unseen: those paths looked through again now.
           this.#recheckProtected(state)
         },
+        // What left and could not be decided when looked for again: moved out; nothing came in unseen, so the
+        // protected paths are not looked through again for it.
+        undecided: (why) => this.#moved(state, undefined, why),
         failed: (why) => this.#watchFailed(state, why),
         // Only what comes under a protected name looked at while a renewal is due and none runs (one begun takes what
         // is due: #beginCovering): its deny is given at once all the same.
@@ -1244,21 +1251,22 @@ export class WindowsProjectAccess {
   }
 
   /**
-   * All the folder's watch has been told, decided (MoveWatch.drain: in slices, and what left to be looked for again
-   * waited for, RELOOK_MS at most), errors said by the watch itself. Anything it still has undecided after (an object
-   * that left, not yet looked for again) counts as moved out: no session's commands start on what is not decided.
+   * All the folder's watch has been told, decided (MoveWatch.drain: in slices), errors said by the watch itself; what
+   * waits to be looked for again as `mode` says (move-watch.ts DrainRelooks). Waited for (the default: RELOOK_MS at
+   * most), anything still undecided after (an object that left, not yet looked for again) counts as moved out: no
+   * session's commands start on what left before the drain and is not decided.
    */
-  async #drain(state: FolderState): Promise<void> {
+  async #drain(state: FolderState, mode: DrainRelooks = 'wait'): Promise<void> {
     const watch = state.watch
     if (watch === undefined) return
     try {
-      if (watch.drain !== undefined) await watch.drain()
+      if (watch.drain !== undefined) await watch.drain(mode)
       else watch.check()
     } catch {
       // The watch says itself when it fails.
     }
-    const undecided = state.watch === watch ? (watch.undecided ?? 0) : 0
-    if (undecided > 0) this.#moved(state, undefined, `${String(undecided)} files or folders that left it were not looked for again in time`)
+    const undecided = mode === 'wait' && state.watch === watch ? (watch.undecided ?? 0) : 0
+    if (undecided > 0) this.#moved(state, undefined, `${String(undecided)} ${undecided === 1 ? 'file or folder' : 'files or folders'} that left it could not be looked for again in time`)
   }
 
   /** The person's choice for folders that cannot be watched; the default where it cannot be read. */
@@ -1540,14 +1548,14 @@ export class WindowsProjectAccess {
    * A protected name looked at again for a link, later (PROTECTED_RELOOK_MS after its deny): a folder a command made
    * there and still holds open can be made a junction in place, with no name changed, so no arrival is told; the watch's
    * attribute notes tell most such changes, and this, and each session's start and end (#lookTopNames), the rest (review
-   * H2). At most RELOOKS_MOST waiting for each folder.
+   * H2). At most LINK_RELOOKS_MOST waiting for each folder.
    */
   #relookLater(state: FolderState, path: string): void {
-    if ((state.relooks ?? 0) >= RELOOKS_MOST) return
+    if ((state.linkRelooks ?? 0) >= LINK_RELOOKS_MOST) return
     for (const ms of PROTECTED_RELOOK_MS) {
-      state.relooks = (state.relooks ?? 0) + 1
+      state.linkRelooks = (state.linkRelooks ?? 0) + 1
       const timer = setTimeout(() => {
-        state.relooks = Math.max(0, (state.relooks ?? 1) - 1)
+        state.linkRelooks = Math.max(0, (state.linkRelooks ?? 1) - 1)
         if (this.#closed) return
         state.denying = (state.denying ?? Promise.resolve()).then(() => this.#offProtectedName(state, path, 'arrived')).then(() => undefined, () => undefined)
       }, ms)

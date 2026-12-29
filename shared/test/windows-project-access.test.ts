@@ -9,7 +9,7 @@ import type { RunningCommand, WindowsProjectAccessOptions } from '../src/windows
 import { WindowsCommandNotes } from '../src/windows/older-commands.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import type { MoveEvents } from '../src/windows/acl-native.ts'
-import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, deniedBeforeWrites, FILE_ACTION, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, RELOOK_MS, RELOOKS_MOST, Relooks, wantedWhileDue } from '../src/windows/move-watch.ts'
+import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, deniedBeforeWrites, FILE_ACTION, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, RELOOK_MS, RELOOKS_MOST, Relooks, RelookWatch, inDeletedArea, wantedWhileDue } from '../src/windows/move-watch.ts'
 import type { Arrival, Existence, NameChange } from '../src/windows/move-watch.ts'
 import type { FolderEntry } from '../src/windows/project-access.ts'
 import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MOVE_SETTLE_MS, WATCH_IDLE_MS, MOVE_SETTLE_MOST_MS, BACKSTOP_MS, BACKSTOP_IDLE_MS, HELD_BACKOFF_MOST_MS, heldBackoffMs, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
@@ -1173,6 +1173,134 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(RELOOKS_MOST).toBeLessThanOrEqual(10_000)
   })
 
+  it("$Extend\\$Deleted counts only at a volume's root (a drive letter's, a volume GUID's, or where the folder's volume is mounted), in every form Windows gives a path back; a folder of that name elsewhere is any other (adversarial L1)", () => {
+    expect(inDeletedArea('C:\\$Extend\\$Deleted\\0012')).toBe(true)
+    expect(inDeletedArea('\\\\?\\c:\\$extend\\$deleted\\0012')).toBe(true)
+    expect(inDeletedArea('\\\\?\\Volume{0b1c2d3e-0000-0000-0000-100000000000}\\$Extend\\$Deleted\\0012')).toBe(true)
+    expect(inDeletedArea('D:\\mnt\\data\\$Extend\\$Deleted\\0012', ['D:\\mnt\\data\\'])).toBe(true)
+    expect(inDeletedArea('\\\\?\\D:\\mnt\\data\\$Extend\\$Deleted\\0012', ['D:\\mnt\\data'])).toBe(true)
+    // Made by anyone, anywhere else: not it.
+    expect(inDeletedArea('C:\\Users\\you\\AppData\\Local\\Temp\\$Extend\\$Deleted\\x')).toBe(false)
+    expect(inDeletedArea(`${ROOT}\\sub\\$Extend\\$Deleted\\x`)).toBe(false)
+    expect(inDeletedArea('D:\\mnt\\data\\$Extend\\$Deleted\\0012')).toBe(false)
+    expect(inDeletedArea('C:\\$Extend\\$DeletedNot\\x')).toBe(false)
+    // So a file moved out to such a folder is moved out at once, not looked for again.
+    const outcome = classifyChanges([change(FILE_ACTION.removed, 50, 'x.txt')], { exists: () => ({ state: 'names', names: ['C:\\Users\\you\\Temp\\$Extend\\$Deleted\\x.txt'] }), inside: (path) => insideFolder(ROOT, path), budget: { left: 10 }, relook: true })
+    expect(outcome).toMatchObject({ moved: ['x.txt'] })
+    expect(outcome.deferred).toBeUndefined()
+  })
+
+  describe("the watch's looks again (RelookWatch, as watchMoves uses it: review L5)", () => {
+    const make = ({ wanted = () => true, most, round, closed = () => false }: { wanted?: () => boolean; most?: number; round?: () => { exists: (id: bigint) => Existence; inside: (path: string) => boolean; budget: { left: number } }; closed?: () => boolean } = {}) => {
+      const clock = { now: 0 }
+      const told = { moved: [] as string[], undecided: [] as string[], slept: [] as number[], looks: [] as bigint[], spent: 0 }
+      const held = new Set<bigint>()
+      const watch = new RelookWatch({
+        delayMs: 1000,
+        ...(most === undefined ? {} : { most }),
+        now: () => clock.now,
+        sleep: async (ms) => {
+          told.slept.push(ms)
+          clock.now += ms
+        },
+        round: round ?? (() => ({ exists: (id) => (told.looks.push(id), held.has(id) ? { state: 'unknown', why: 'Windows error 5', again: true } : { state: 'gone' }), inside: () => true, budget: { left: 100 } })),
+        moved: (path) => void told.moved.push(path),
+        undecided: (why) => void told.undecided.push(why),
+        wanted,
+        closed,
+        spent: (lookups) => void (told.spent += lookups),
+      })
+      return { watch, clock, told, held }
+    }
+
+    it('waits for each until it is due, then decides it: let go by then, nothing; still held, moved', async () => {
+      const { watch, clock, told, held } = make()
+      watch.defer([{ fileId: 1n, name: 'gone.txt' }, { fileId: 2n, name: 'held.txt' }])
+      held.add(2n)
+      expect(watch.undecided).toBe(2)
+      clock.now = 300
+      let reads = 0
+      await watch.drain(async () => void (reads += 1))
+      expect(told.slept).toEqual([700])
+      expect(told.moved).toEqual(['held.txt'])
+      expect(watch.undecided).toBe(0)
+      expect(told.spent).toBe(2)
+      expect(reads).toBe(2)
+    })
+
+    it('a drain ends at its deadline: what left during it is looked for at once then (moved unless gone already), so a flood cannot keep a session waiting', async () => {
+      const { watch, clock, told, held } = make()
+      held.add(1n).add(2n)
+      watch.defer([{ fileId: 1n, name: 'first.txt' }])
+      let reads = 0
+      // Each read, something new left (as a command could keep doing).
+      await watch.drain(async () => {
+        reads += 1
+        if (reads === 2) {
+          clock.now += 900
+          watch.defer([{ fileId: 2n, name: 'during.txt' }])
+        }
+      })
+      expect(clock.now).toBeLessThanOrEqual(1000 + 900)
+      expect(told.moved).toEqual(['first.txt', 'during.txt'])
+      expect(watch.undecided).toBe(0)
+    })
+
+    it("while a renewal is due (wanted false), those waiting are let go, not looked for: the renewal begins after and covers them", async () => {
+      let wanted = true
+      const { watch, clock, told, held } = make({ wanted: () => wanted })
+      held.add(1n)
+      watch.defer([{ fileId: 1n, name: 'held.txt' }])
+      wanted = false
+      clock.now = 2000
+      watch.due(false)
+      expect(watch.undecided).toBe(0)
+      expect(told.looks).toEqual([])
+      expect(told.moved).toEqual([])
+    })
+
+    it('past the most that may wait, the rest are told undecided at once (one message, files or folders); a round that cannot be made lets them go, undecided; clear and closed let them go', async () => {
+      const { watch, told } = make({ most: 2 })
+      watch.defer([1n, 2n, 3n, 4n].map((fileId) => ({ fileId, name: `f${String(fileId)}` })))
+      expect(watch.undecided).toBe(2)
+      expect(told.undecided).toEqual(['2 files or folders that left it and could not be told yet, more than Fieldbook looks for again'])
+      watch.defer([{ fileId: 5n, name: 'f5' }])
+      expect(told.undecided[1]).toMatch(/^1 file or folder that left/)
+      watch.clear()
+      expect(watch.undecided).toBe(0)
+      const broken = make({ round: () => { throw new Error('its path could not be read back') } })
+      broken.watch.defer([{ fileId: 9n, name: 'x' }])
+      broken.watch.due(true)
+      expect(broken.watch.undecided).toBe(0)
+      expect(broken.told.undecided).toEqual(['what left it could not be looked for again (its path could not be read back)'])
+      expect(broken.told.moved).toEqual([])
+      let closed = false
+      const ended = make({ closed: () => closed })
+      ended.watch.defer([{ fileId: 1n, name: 'x' }])
+      closed = true
+      await ended.watch.drain(async () => undefined)
+      ended.watch.due(true)
+      expect(ended.told.looks).toEqual([])
+    })
+
+    it("a renewal's drains do not wait again: 'covered' lets those waiting go (the renewal covers them), 'leave' decides the due ones and leaves the rest to the timer", async () => {
+      const { watch, clock, told, held } = make()
+      held.add(1n)
+      watch.defer([{ fileId: 1n, name: 'a' }])
+      await watch.drain(async () => undefined, 'covered')
+      expect(watch.undecided).toBe(0)
+      expect(told.slept).toEqual([])
+      watch.defer([{ fileId: 2n, name: 'b' }])
+      clock.now = 600
+      watch.defer([{ fileId: 3n, name: 'c' }])
+      clock.now = 1100
+      await watch.drain(async () => undefined, 'leave')
+      expect(told.slept).toEqual([])
+      expect(told.looks).toEqual([2n])
+      expect(watch.undecided).toBe(1)
+    })
+  })
+
   it('every object that comes in is looked at, however new its creation time says it is (a command can set it: F-R6-ARRIVAL-1); with permissions of its own it is an arrival; one that also left a name in the batch is not looked at', () => {
     const asked: string[] = []
     const arrival = (_id: bigint, name: string): Arrival => (asked.push(name), name.startsWith('own') ? 'own' : 'inherits')
@@ -1482,11 +1610,13 @@ describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)
     let events: MoveEvents | undefined
     let waiting: 'gone' | 'moved' | 'left undecided' | undefined
     let undecided = 0
+    const modes: string[] = []
     const watchMoves = (_real: string, told: MoveEvents) => {
       events = told
       return {
         check: () => undefined,
-        drain: async () => {
+        drain: async (mode?: string) => {
+          modes.push(mode ?? 'wait')
           await new Promise((resolve) => setTimeout(resolve, 20))
           if (waiting === 'moved') events?.moved('kept-pending.txt')
           undecided = waiting === 'left undecided' ? 1 : 0
@@ -1505,6 +1635,7 @@ describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)
     const one = generation(access)
     await access.stopped(PROJECT, 's1')
     expect(events).toBeDefined()
+    modes.length = 0
     clock += 60_000
     // A file replaced while an antivirus held it: gone when looked for again; the session keeps the generation.
     waiting = 'gone'
@@ -1514,17 +1645,44 @@ describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)
     clock += 60_000
     // A command kept the file it moved out delete pending: still held when looked for again, moved out, renewed first.
     waiting = 'moved'
+    modes.length = 0
     await access.started(PROJECT, 's3')
     const two = generation(access)
     expect(two).not.toBe(one)
     expect(logs.some((line) => line.includes("renewed before this session's commands run: kept-pending.txt was moved out of it"))).toBe(true)
+    // A renewing start waits once (its first drain); the renewal's own drains do not wait again (review L1).
+    expect(modes).toEqual(['wait', 'covered', 'leave'])
     await access.stopped(PROJECT, 's3')
     clock += 60_000
     // A watch that leaves one undecided after its drain: moved, never a session started on it.
     waiting = 'left undecided'
     await access.started(PROJECT, 's4')
     expect(generation(access)).not.toBe(two)
-    expect(logs.some((line) => line.includes('1 files or folders that left it were not looked for again in time'))).toBe(true)
+    expect(logs.some((line) => line.includes('1 file or folder that left it could not be looked for again in time'))).toBe(true)
+    access.close()
+  })
+
+  it('what its watch could not decide when looked for again (undecided) renews like a move, without looking through the protected paths again (that is for what came in unseen: unknown)', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    let clock = 1_000_000
+    const listed: string[] = []
+    const { access, watches, logs } = keeper(backend, { now: () => clock, runningCommands: async () => [], protectedRecheckMs: 0, listFolder: async (path) => (listed.push(path), []) })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    const one = generation(access)
+    await access.stopped(PROJECT, 's1')
+    watches.events(PROJECT)?.undecided?.('2 files or folders that left it and could not be told yet, more than Fieldbook looks for again')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(listed).toEqual([])
+    clock += 60_000
+    await access.started(PROJECT, 's2')
+    expect(generation(access)).not.toBe(one)
+    expect(logs.some((line) => line.includes('more than Fieldbook looks for again'))).toBe(true)
+    await access.stopped(PROJECT, 's2')
+    // The other: the protected paths are looked through again.
+    watches.unknown(PROJECT)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(listed.length).toBeGreaterThan(0)
     access.close()
   })
 

@@ -11,9 +11,9 @@
 import { createRequire } from 'node:module'
 import { win32 } from 'node:path'
 import type { AclBackend, AclTarget, LinkAction, LinkOutcome, NameLook } from './acl.ts'
-import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, RELOOK_MS, Relooks, wantedWhileDue } from './move-watch.ts'
+import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, RELOOK_MS, RelookWatch, inDeletedArea, wantedWhileDue } from './move-watch.ts'
 import type { Expected } from './move-watch.ts'
-import type { Arrival, Existence, NameChange } from './move-watch.ts'
+import type { DrainRelooks, Arrival, Existence, NameChange } from './move-watch.ts'
 
 const SE_FILE_OBJECT = 1
 const OWNER_SECURITY_INFORMATION = 0x1
@@ -1181,6 +1181,11 @@ export interface MoveEvents {
   arrived?(path: string, protectedHere?: boolean): void
   /** Names left the folder and what became of them cannot be told (Windows' notes overflowed, too many at once). */
   unknown(why: string): void
+  /**
+   * What left could not be decided when looked for again (more waiting than are looked for again, a round that could
+   * not be made): moved out, as `unknown`, but nothing came in unseen (none is told of here). Not given: `unknown`.
+   */
+  undecided?(why: string): void
   /** The watch stopped working (the folder gone, a drive unplugged): nothing more is told; it is closed. */
   failed(why: string): void
   /**
@@ -1201,13 +1206,14 @@ export interface MoveEvents {
 /**
  * A folder's watch: `check` reads what Windows has told so far, for a slice of time at most (the rest on the next
  * tick), and decides the objects looked for again that are due; `drain` reads all of it, slice after slice, letting
- * the event loop go between them, and decides every object waiting to be looked for again (waiting until it is due,
- * RELOOK_MS at most: those still waiting then are looked for at once, and moved out unless gone); `close` ends it
- * (those waiting are let go: a closed watch makes its folder's next session renew first).
+ * the event loop go between them, and takes the objects waiting to be looked for again as its mode says (move-watch.ts
+ * DrainRelooks: by default each waited for until it is due, RELOOK_MS at most, those still waiting then looked for at
+ * once and moved out unless gone); `close` ends it (those waiting are let go: a closed watch makes its folder's next
+ * session renew first).
  */
 export interface MoveWatch {
   check(): void
-  drain?(): Promise<void>
+  drain?(mode?: DrainRelooks): Promise<void>
   close(): void
   /** How many objects that left wait to be looked for again, undecided (none once `drain` is done). */
   readonly undecided?: number
@@ -1259,6 +1265,9 @@ const EXTENDED_FILE_ID = 64
 const EXTENDED_NAME_LENGTH = 80
 const EXTENDED_NAME = 84
 
+/** An object's names could not all be read for a reason that may pass (a folder of one refused): looked for again. */
+class LookAgain extends Error {}
+
 /** A path as Windows takes it whatever its length (`\\?\`). */
 function longPath(path: string): string {
   return win32.toNamespacedPath(win32.resolve(path))
@@ -1278,7 +1287,7 @@ function longPath(path: string): string {
  * good; a share reports NTFS too, and is refused).
  * @throws when the folder cannot be opened or watched, or is not on NTFS on this computer.
  */
-export function watchMoves(koffiFolder: string, folder: string, events: MoveEvents, { pollMs = WATCH_POLL_MS, anyFileSystem = false, raw, infoClass = ReadDirectoryNotifyExtendedInformation, relookMs = RELOOK_MS }: { pollMs?: number; anyFileSystem?: boolean; raw?: (changes: readonly NameChange[]) => void; infoClass?: number; relookMs?: number } = {}): MoveWatch {
+export function watchMoves(koffiFolder: string, folder: string, events: MoveEvents, { pollMs = WATCH_POLL_MS, anyFileSystem = false, raw, infoClass = ReadDirectoryNotifyExtendedInformation, relookMs = RELOOK_MS, looked }: { pollMs?: number; anyFileSystem?: boolean; raw?: (changes: readonly NameChange[]) => void; infoClass?: number; relookMs?: number; looked?: (fileId: bigint, found: Existence) => void } = {}): MoveWatch {
   requireHandleLayout()
   const native = bindings(koffiFolder)
   const ops = windowsSecurityOps(native, koffiFolder)
@@ -1314,6 +1323,8 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     const found = BigInt(native.OpenFileById(handle, descriptor, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) >>> 0) as bigint | number)
     return found === 0xffffffffffffffffn || found === 0n ? (native.GetLastError() as number) : found
   }
+  // No object of that ID: OpenFileById says file or path not found, or invalid parameter (NTFS's answer for an ID whose
+  // record is not in use, or whose sequence number is not the record's now: the object it named is gone).
   const missing = (error: number): boolean => error === ERROR_FILE_NOT_FOUND || error === ERROR_PATH_NOT_FOUND || error === ERROR_INVALID_PARAMETER
   /** Each name's folder's path by its ID, for one batch (a folder of many files opened once). */
   let folders = new Map<bigint, string>()
@@ -1343,6 +1354,9 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         let path = folders.get(parentId)
         if (path === undefined) {
           const parent = openById(parentId, FILE_READ_ATTRIBUTES)
+          // Refused: an unelevated supervisor cannot open its volume's $Extend\$Deleted, where a file deleted with POSIX
+          // semantics and still held open has its one name. Looked for again (it only ever waits: never taken as gone).
+          if (parent === ERROR_ACCESS_DENIED) throw new LookAgain(`the folder of its name ${name} refused (Windows error 5)`)
           if (typeof parent === 'number') throw new WindowsCallError(`OpenFileById (the folder of ${name})`, parent)
           try {
             const found = ops.finalPath(parent)
@@ -1370,8 +1384,9 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
       // open), which passes: looked for again (Relooks).
       if (typeof found === 'number') return missing(found) ? { state: 'gone' } : { state: 'unknown', why: `Windows error ${String(found)}`, ...(found === ERROR_ACCESS_DENIED ? { again: true } : {}) }
       try {
-        // Deleted while another program holds it open, with POSIX semantics (DeleteFileW's and a rename over it's on
-        // Windows 10 1809 and later): it opens, and its one name is in the volume's $Extend\$Deleted. Looked for again.
+        // Deleted while another program holds it open, with POSIX semantics (DeleteFileW's, and a rename over it's, as
+        // measured on GitHub's Server 2022 runners): it opens, its delete pending, and its one name is in its volume's
+        // $Extend\$Deleted. Looked for again.
         const standard = Buffer.alloc(24)
         if ((native.NtQueryInformationFile(found, Buffer.alloc(16), standard, standard.length, FileStandardInformation) as number) >>> 0 === STATUS_SUCCESS && standard.readUInt8(20) !== 0) return { state: 'unknown', why: 'its delete is pending (another program holds it open)', again: true }
         return { state: 'names', names: namesOf(found) }
@@ -1379,8 +1394,21 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         native.CloseHandle(found)
       }
     } catch (error) {
-      return { state: 'unknown', why: error instanceof Error ? error.message : String(error) }
+      return { state: 'unknown', why: error instanceof Error ? error.message : String(error), ...(error instanceof LookAgain ? { again: true } : {}) }
     }
+  }
+  /** Where the watched folder's volume is mounted (GetVolumePathNameW: `C:\`, or a folder), for its $Extend\$Deleted. */
+  const volumeRoots: string[] = []
+  {
+    const mount = Buffer.alloc(2 * 1024)
+    if ((native.GetVolumePathNameW((final as string).replace(/^\\\\\?\\/, ''), mount, 1024) as number) !== 0) volumeRoots.push(mount.toString('utf16le').replace(/\0.*$/s, ''))
+  }
+  const deletedArea = (path: string): boolean => inDeletedArea(path, volumeRoots)
+  /** A lookup by ID, told to `looked` (tests: which check said what). */
+  const lookup = looked === undefined ? exists : (fileId: bigint): Existence => {
+    const found = exists(fileId)
+    looked(fileId, found)
+    return found
   }
   const arrival = events.expected === undefined ? undefined : (fileId: bigint, name: string): Arrival => {
     const expected = events.expected?.()
@@ -1414,31 +1442,27 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     }
   }
   /** What left and could not be told for a reason that may pass (a delete pending), to be looked for again. */
-  const relooks = new Relooks({ delayMs: relookMs })
-  /** Those of them due (every one with `all`), looked for again and decided; while the folder is due anyway, let go. */
-  const relookDue = (all: boolean): void => {
-    if (closed || relooks.size === 0) return
-    // A renewal is due and none has begun (one begun takes what is due first): it begins after now, so it covers
-    // these whatever became of them.
-    if (events.wanted?.() === false) {
-      relooks.clear()
-      return
-    }
-    const started = performance.now()
-    try {
+  const relooks = new RelookWatch({
+    delayMs: relookMs,
+    now: () => performance.now(),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    // The folder's path as it is now (the person may have renamed it), names' folders read afresh.
+    round: () => {
       const now = ops.finalPath(handle)
       if (typeof now === 'string') final = now
       folders = new Map()
-      const outcome = relooks.decide(started, { exists, inside: (path) => insideFolder(final as string, path), budget, all })
-      cost.lookups += outcome.lookups
-      for (const path of outcome.moved) events.moved(path)
-    } catch (error) {
-      relooks.clear()
-      events.unknown(`what left it could not be looked for again (${error instanceof Error ? error.message : String(error)})`)
-    } finally {
-      cost.busyMs += performance.now() - started
-    }
-  }
+      return { exists: lookup, inside: (path) => insideFolder(final as string, path), budget, deletedArea }
+    },
+    moved: (path) => events.moved(path),
+    undecided: (why) => (events.undecided === undefined ? events.unknown(why) : events.undecided(why)),
+    // A renewal is due and none has begun (one begun takes what is due first): it begins after now, and covers them.
+    wanted: () => events.wanted?.() !== false,
+    closed: () => closed,
+    spent: (lookups, ms) => {
+      cost.lookups += lookups
+      cost.busyMs += ms
+    },
+  })
   // The OVERLAPPED first, the notes after it (DWORD-aligned); kept referenced until the read is cancelled and done.
   const memory = Buffer.alloc(OVERLAPPED_SIZE + WATCH_BUFFER)
   const base = native.koffi.address(memory)
@@ -1534,12 +1558,10 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         // is looked at as an arrival.
         const nested = events.expected?.()?.nested ?? []
         const region = nested.length === 0 ? undefined : (name: string): string => deepestNested(nested, [win32.join(final as string, name)])?.root ?? ''
-        const outcome = classifyChanges(looked, { exists, inside: (path) => insideFolder(final as string, path), budget, arrivalBudget, guardedBudget, arrival, region, relook: true, ...(events.protectedName === undefined ? {} : { protectedName: events.protectedName }) })
+        const outcome = classifyChanges(looked, { exists: lookup, inside: (path) => insideFolder(final as string, path), budget, arrivalBudget, guardedBudget, arrival, region, relook: true, deletedArea, ...(events.protectedName === undefined ? {} : { protectedName: events.protectedName }) })
         cost.lookups += outcome.lookups
         for (const path of outcome.moved) events.moved(path)
-        let full = 0
-        for (const { fileId, name } of outcome.deferred ?? []) if (!relooks.add(fileId, name, performance.now())) full += 1
-        if (full > 0) events.unknown(`${String(full)} files deleted while another program held them open, more than Fieldbook looks for again`)
+        relooks.defer(outcome.deferred ?? [])
         for (const path of outcome.arrived) events.arrived?.(path, outcome.protectedArrivals?.includes(path) === true)
         if (outcome.unknown !== undefined) events.unknown(outcome.unknown)
         } catch (error) {
@@ -1579,21 +1601,13 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         check()
       })
     }
-    relookDue(false)
+    relooks.due(false)
   }
-  // Everything told read, and every object waiting to be looked for again decided: each when it is due, and those
-  // still waiting RELOOK_MS after the drain began (what left meanwhile among them) at once, so that it ends in time.
-  const drain = async (): Promise<void> => {
-    const deadline = performance.now() + relookMs
-    for (;;) {
+  // Everything told read, slice after slice, and those waiting to be looked for again taken as `mode` says.
+  const drain = (mode?: DrainRelooks): Promise<void> =>
+    relooks.drain(async () => {
       while (slice()) await new Promise((resolve) => setImmediate(resolve))
-      if (closed) return
-      relookDue(performance.now() >= deadline)
-      const next = relooks.nextDue()
-      if (next === undefined || closed) return
-      await new Promise((resolve) => setTimeout(resolve, Math.max(1, Math.min(next, deadline) - performance.now())))
-    }
-  }
+    }, mode)
   const timer = setInterval(check, pollMs)
   timer.unref()
   if (!issue()) {
@@ -1610,7 +1624,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     close: end,
     cost,
     get undecided() {
-      return relooks.size
+      return relooks.undecided
     },
   }
 }

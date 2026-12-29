@@ -21,7 +21,8 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   out of it: I watch the folder for what leaves it and look each object up by its file ID, so a move out renews the
   folder and a delete, a rename inside it or an editor's save does not (a delete to the Recycle Bin is a move, and
   thousands at once count as a move; a file deleted or saved over while another program, such as an antivirus, still
-  holds it open is looked for again about two seconds later, and counts as moved only if it is still there); files and
+  holds it open is looked for again about two seconds later, and counts as moved unless it is gone, or back inside
+  the folder, by then); files and
   folders moved out of a folder stay writable by that folder's commands until its permissions are next renewed: what
   you move out while a turn works there, until that turn ends and I have renewed the folder (seconds; under a minute
   for a big one), and what you move out while no turn runs there is renewed away before the next turn's commands run;

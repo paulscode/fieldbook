@@ -2455,23 +2455,96 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     rmSync(`${parent}-after`, { recursive: true })
   }, 120_000)
 
-  it('looks again for a file deleted or replaced while another program holds it open (a delete pending): gone by then, nothing; still held through the look again (a command keeping it pending), moved; drain decides every one, in time', async () => {
-    const koffi = KOFFI as string
+  it('looks again for a file deleted or replaced while another program holds it open (a delete pending): deferred at once; gone by then, nothing; still held through the look again (a command keeping it pending), moved; the same under an unelevated (filtered) token; which check said so, in the log', async () => {
+    const koffiFolder = KOFFI as string
+    type Fn = (...args: unknown[]) => unknown
+    const k = createRequire(import.meta.url)(join(koffiFolder, 'index.cjs')) as { load(name: string): { func(convention: string, name: string, result: string, args: string[]): Fn } }
+    const kernel32 = k.load('kernel32.dll')
+    const advapi32 = k.load('advapi32.dll')
+    const CreateFileW = kernel32.func('__stdcall', 'CreateFileW', 'uintptr_t', ['str16', 'uint32', 'uint32', 'void *', 'uint32', 'uint32', 'void *'])
+    const SetFileInformationByHandle = kernel32.func('__stdcall', 'SetFileInformationByHandle', 'int', ['uintptr_t', 'int', 'void *', 'uint32'])
+    const CloseHandle = kernel32.func('__stdcall', 'CloseHandle', 'int', ['uintptr_t'])
+    const GetLastError = kernel32.func('__stdcall', 'GetLastError', 'uint32', [])
+    const GetCurrentProcess = kernel32.func('__stdcall', 'GetCurrentProcess', 'uintptr_t', [])
+    const OpenProcessToken = advapi32.func('__stdcall', 'OpenProcessToken', 'int', ['uintptr_t', 'uint32', 'void *'])
+    const CreateRestrictedToken = advapi32.func('__stdcall', 'CreateRestrictedToken', 'int', ['uintptr_t', 'uint32', 'uint32', 'void *', 'uint32', 'void *', 'uint32', 'void *', 'void *'])
+    const DuplicateTokenEx = advapi32.func('__stdcall', 'DuplicateTokenEx', 'int', ['uintptr_t', 'uint32', 'void *', 'int', 'int', 'void *'])
+    const SetTokenInformation = advapi32.func('__stdcall', 'SetTokenInformation', 'int', ['uintptr_t', 'int', 'void *', 'uint32'])
+    const SetThreadToken = advapi32.func('__stdcall', 'SetThreadToken', 'int', ['void *', 'uintptr_t'])
+    const RevertToSelf = advapi32.func('__stdcall', 'RevertToSelf', 'int', [])
+    const CheckTokenMembership = advapi32.func('__stdcall', 'CheckTokenMembership', 'int', ['uintptr_t', 'uintptr_t', 'void *'])
+    const ConvertStringSidToSidW = advapi32.func('__stdcall', 'ConvertStringSidToSidW', 'int', ['str16', 'void *'])
+    const handleOf = (value: unknown): bigint => BigInt(value as bigint | number)
+    const sid = (text: string): bigint => {
+      const out = Buffer.alloc(8)
+      expect(ConvertStringSidToSidW(text, out), `ConvertStringSidToSidW: ${String(GetLastError())}`).not.toBe(0)
+      return out.readBigUInt64LE(0)
+    }
+    const admins = sid('S-1-5-32-544')
+    const isMember = (token: bigint): boolean => {
+      const out = Buffer.alloc(4)
+      expect(CheckTokenMembership(token, admins, out), `CheckTokenMembership: ${String(GetLastError())}`).not.toBe(0)
+      return out.readInt32LE(0) !== 0
+    }
+    // An unelevated token, as the supervisor has under UAC: the process's own, filtered (LUA_TOKEN, every privilege
+    // but SeChangeNotify gone, Administrators deny-only), at Medium integrity, to impersonate.
+    const own = Buffer.alloc(8)
+    expect(OpenProcessToken(GetCurrentProcess(), 0x8b, own), `OpenProcessToken: ${String(GetLastError())}`).not.toBe(0)
+    const disable = Buffer.alloc(16)
+    disable.writeBigUInt64LE(admins, 0)
+    const filteredOut = Buffer.alloc(8)
+    expect(CreateRestrictedToken(own.readBigUInt64LE(0), 0x1 | 0x4, 1, disable, 0, null, 0, null, filteredOut), `CreateRestrictedToken: ${String(GetLastError())}`).not.toBe(0)
+    const impersonationOut = Buffer.alloc(8)
+    expect(DuplicateTokenEx(filteredOut.readBigUInt64LE(0), 0xf01ff, null, 2, 2, impersonationOut), `DuplicateTokenEx: ${String(GetLastError())}`).not.toBe(0)
+    const lua = impersonationOut.readBigUInt64LE(0)
+    const medium = Buffer.alloc(16)
+    medium.writeBigUInt64LE(sid('S-1-16-8192'), 0)
+    medium.writeUInt32LE(0x20, 8)
+    expect(SetTokenInformation(lua, 25, medium, 16), `SetTokenInformation (Medium): ${String(GetLastError())}`).not.toBe(0)
+    cleanup.push(() => {
+      CloseHandle(lua)
+      CloseHandle(filteredOut.readBigUInt64LE(0))
+      CloseHandle(own.readBigUInt64LE(0))
+    })
+    const elevated = isMember(0n)
+    expect(isMember(lua), 'the filtered token is in Administrators').toBe(false)
+    /** Something done as the filtered token (on this thread, synchronously), then as the process again. */
+    const asLua = <T,>(work: () => T): T => {
+      expect(SetThreadToken(null, lua), `SetThreadToken: ${String(GetLastError())}`).not.toBe(0)
+      try {
+        return work()
+      } finally {
+        RevertToSelf()
+      }
+    }
+
     const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-relook-')))
     cleanup.push(() => rmSync(base, { recursive: true, force: true }))
     const project = join(base, 'project')
     mkdirSync(project)
     const moved: string[] = []
     const unknown: string[] = []
-    const watch = watchMoves(koffi, project, { moved: (path) => void moved.push(path), unknown: (why) => void unknown.push(why), failed: (why) => void unknown.push(`failed: ${why}`) }, { pollMs: 60_000 })
-    const results: string[] = []
-    /** What the watch makes of it at once, read for a while (the first look made while the file is held). */
-    const firstLook = async (): Promise<string> => {
+    const names = new Map<bigint, string>()
+    const said = new Map<string, string[]>()
+    const watch = watchMoves(koffiFolder, project, { moved: (path) => void moved.push(path), unknown: (why) => void unknown.push(why), failed: (why) => void unknown.push(`failed: ${why}`) }, {
+      pollMs: 60_000,
+      raw: (changes) => {
+        for (const change of changes) if (change.action === 2 || change.action === 4) names.set(change.fileId, change.name)
+      },
+      looked: (fileId, found) => {
+        const name = names.get(fileId) ?? fileId.toString(16)
+        said.set(name, [...(said.get(name) ?? []), found.state === 'unknown' ? `unknown${found.again === true ? ' (again)' : ''}: ${found.why}` : found.state === 'names' ? `names: ${found.names.join(' | ')}` : 'gone'])
+      },
+    })
+    const results: string[] = [`the process ${elevated ? 'is' : 'is not'} in Administrators; the filtered token is not`]
+    const check = (unelevated = false): void => (unelevated ? asLua(() => watch.check()) : watch.check())
+    /** The first look, made while the file is held (read for a while). */
+    const firstLook = async (unelevated = false): Promise<string> => {
       for (let wait = 0; wait < 10; wait += 1) {
-        watch.check()
+        check(unelevated)
         await new Promise((resolve) => setTimeout(resolve, 30))
       }
-      watch.check()
+      check(unelevated)
       return `at once: moved ${JSON.stringify(moved)}, cannot tell ${String(unknown.length)}, waiting ${String(watch.undecided ?? 0)}`
     }
     const drained = async (): Promise<number> => {
@@ -2479,54 +2552,92 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
       await (watch.drain as () => Promise<void>)()
       return performance.now() - started
     }
-    // An editor's save over a file an antivirus still has open (Move-Item -Force, run.ps1's T4): the old file is let go
-    // soon after, and is gone when looked for again.
-    writeFileSync(join(project, 'edited.txt'), 'one')
-    watch.check()
+    const made = (name: string): void => {
+      writeFileSync(join(project, name), 'x')
+      watch.check()
+    }
+
+    // An editor's save over a file an antivirus still has open, as a rename with POSIX semantics makes it (Node's own
+    // rename, MoveFileExW, is refused over a file held open on GitHub's runners): FileRenameInfoEx, replace if exists.
+    made('edited.txt')
     let holder = openSync(join(project, 'edited.txt'), 'r')
     writeFileSync(join(project, 'edited.txt.tmp'), 'two')
-    let replaced = 'replaced'
-    try {
-      renameSync(join(project, 'edited.txt.tmp'), join(project, 'edited.txt'))
-    } catch (error) {
-      // Some Windows builds refuse a rename over a file held open (no POSIX semantics): said, not tested there.
-      replaced = `the rename over it refused (${(error as NodeJS.ErrnoException).code ?? String(error)})`
-    }
+    const source = handleOf(CreateFileW(join(project, 'edited.txt.tmp'), 0x00110000, 7, null, 3, 0, null))
+    expect(source !== 0xffffffffffffffffn, `CreateFileW: ${String(GetLastError())}`).toBe(true)
+    const target = Buffer.from(`\\??\\${join(project, 'edited.txt')}`, 'utf16le')
+    const info = Buffer.alloc(20 + target.length + 2)
+    info.writeUInt32LE(0x1 | 0x2, 0)
+    info.writeUInt32LE(target.length, 16)
+    target.copy(info, 20)
+    const renamed = SetFileInformationByHandle(source, 22, info, info.length) !== 0
+    const renameError = renamed ? 0 : (GetLastError() as number)
+    CloseHandle(source)
+    expect(renamed, `FileRenameInfoEx (POSIX, replace) over a file held open: Windows error ${String(renameError)}`).toBe(true)
     const replacedAtOnce = await firstLook()
     expect(moved, replacedAtOnce).toEqual([])
+    expect(watch.undecided, replacedAtOnce).toBe(1)
     closeSync(holder)
     let took = await drained()
-    results.push(`${replaced} while held, let go before the look again: ${replacedAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}, cannot tell ${String(unknown.length)}`)
+    results.push(`replaced (POSIX rename) while held, let go before the look again: ${replacedAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}, cannot tell ${String(unknown.length)}`)
     expect(moved).toEqual([])
     expect(unknown).toEqual([])
     expect(watch.undecided).toBe(0)
-    rmSync(join(project, 'edited.txt.tmp'), { force: true })
-    watch.check()
+
     // A plain delete of a file held open, let go soon after: nothing either.
-    writeFileSync(join(project, 'deleted.txt'), 'x')
-    watch.check()
+    made('deleted.txt')
     holder = openSync(join(project, 'deleted.txt'), 'r')
     rmSync(join(project, 'deleted.txt'))
     const deletedAtOnce = await firstLook()
     expect(moved, deletedAtOnce).toEqual([])
+    expect(watch.undecided, deletedAtOnce).toBe(1)
     closeSync(holder)
     took = await drained()
     results.push(`deleted while held, let go: ${deletedAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}`)
     expect(moved).toEqual([])
     expect(unknown).toEqual([])
-    // Held through the look again (as a command could keep a file it moved out delete pending): moved, and the drain
-    // that decides it ends within RELOOK_MS of its start (and a little).
-    writeFileSync(join(project, 'kept.txt'), 'x')
-    watch.check()
+
+    // Held through the look again (as a command could keep a file it moved out delete pending): moved by the look
+    // again itself (not by an error), and the drain that decides it ends within RELOOK_MS of its start (and a little).
+    made('kept.txt')
     holder = openSync(join(project, 'kept.txt'), 'r')
     rmSync(join(project, 'kept.txt'))
     const keptAtOnce = await firstLook()
+    expect(watch.undecided, keptAtOnce).toBe(1)
     took = await drained()
     closeSync(holder)
     results.push(`deleted while held, still held at the look again: ${keptAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}, cannot tell ${String(unknown.length)}`)
-    expect(moved.includes('kept.txt') || unknown.length > 0).toBe(true)
+    expect(moved).toEqual(['kept.txt'])
+    expect(unknown).toEqual([])
     expect(watch.undecided).toBe(0)
     expect(took).toBeLessThan(5_000)
+    moved.length = 0
+
+    // The same as an unelevated supervisor sees it (systematic review M1): both looks made as the filtered token.
+    made('unelevated.txt')
+    holder = openSync(join(project, 'unelevated.txt'), 'r')
+    rmSync(join(project, 'unelevated.txt'))
+    const unelevatedAtOnce = await firstLook(true)
+    expect(moved, unelevatedAtOnce).toEqual([])
+    expect(watch.undecided, unelevatedAtOnce).toBe(1)
+    closeSync(holder)
+    await new Promise((resolve) => setTimeout(resolve, 1_800))
+    check(true)
+    results.push(`unelevated, deleted while held, let go: ${unelevatedAtOnce}; looked for again: moved ${JSON.stringify(moved)}, waiting ${String(watch.undecided ?? 0)}`)
+    expect(moved).toEqual([])
+    expect(unknown).toEqual([])
+    expect(watch.undecided).toBe(0)
+    // And held through the look again, unelevated: moved.
+    made('unelevated-kept.txt')
+    holder = openSync(join(project, 'unelevated-kept.txt'), 'r')
+    rmSync(join(project, 'unelevated-kept.txt'))
+    await firstLook(true)
+    expect(watch.undecided).toBe(1)
+    await new Promise((resolve) => setTimeout(resolve, 1_800))
+    check(true)
+    closeSync(holder)
+    expect(moved).toEqual(['unelevated-kept.txt'])
+    expect(unknown).toEqual([])
+    results.push(`which check said what (first look, look again): ${[...said].map(([name, looks]) => `${name}: ${looks.join(' / ')}`).join('; ')}`)
     console.log(`move watch, looked for again: ${results.join('; ')}`)
     watch.close()
   }, 60_000)
