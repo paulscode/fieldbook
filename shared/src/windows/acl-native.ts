@@ -1354,7 +1354,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         let path = folders.get(parentId)
         if (path === undefined) {
           const parent = openById(parentId, FILE_READ_ATTRIBUTES)
-          // Refused: an unelevated supervisor cannot open its volume's $Extend\$Deleted, where a file deleted with POSIX
+          // Refused: an unelevated supervisor may be refused its volume's $Extend\$Deleted, where a file deleted with POSIX
           // semantics and still held open has its one name. Looked for again (it only ever waits: never taken as gone).
           if (parent === ERROR_ACCESS_DENIED) throw new LookAgain(`the folder of its name ${name} refused (Windows error 5)`)
           if (typeof parent === 'number') throw new WindowsCallError(`OpenFileById (the folder of ${name})`, parent)

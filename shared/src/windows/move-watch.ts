@@ -15,7 +15,8 @@
 // rename over it, while another program, an antivirus or an indexer, still holds it open), found with its delete
 // pending, with no name left, with its name in its volume's $Extend\$Deleted (deleted with POSIX semantics, still held
 // open: measured on GitHub's Server 2022 runners, for DeleteFileW and for a rename over a file), or with a folder of
-// one of its names refused (an unelevated supervisor cannot open $Extend\$Deleted). Gone by then, it was deleted;
+// one of its names refused (an unelevated supervisor may be refused $Extend\$Deleted: not seen on CI, where the
+// delete-pending check came first under a filtered token too). Gone by then, it was deleted;
 // every name of it in the folder, nothing; anything else (still there under a name outside the folder, still not to
 // be told, an error, the budget spent), moved out. Never taken as deleted at the first look: a command could set the
 // delete pending on a file it moved out just as it is looked for, and clear it after, and the file would stay outside,

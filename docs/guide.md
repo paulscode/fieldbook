@@ -208,7 +208,8 @@ What is different on Windows:
   thousands of files go at once (an install) Fieldbook cannot look at each and counts that as a move too. A file
   deleted or saved over while another program still has it open (an antivirus scanning new files, an indexer) is still
   there for a moment: Fieldbook looks for it again about two seconds later, and counts it as deleted only if it is
-  gone by then; one still held open then (or there under another name outside the folder) counts as moved. A turn
+  gone by then, or as nothing if every name of it is back inside the folder; one still held open then (or there under
+  another name outside the folder) counts as moved. A turn
   that starts in the folder within those two seconds waits up to a second and a half for that second look. So
   **files and folders you move out of a folder stay writable by that folder's commands until its permissions are
   next renewed**: what you move out while a turn is working there, until that turn ends and

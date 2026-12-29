@@ -78,7 +78,8 @@
 // antivirus, an indexer: Windows says the delete is pending, or the file has no name left) is looked for again
 // RELOOK_MS later (move-watch.ts Relooks): gone by then, a delete; still held, or there under a name outside the
 // folder, a move. Everything that left before a session's start was drained is decided before its commands start
-// (#drain, the one drain there that waits: RELOOK_MS at most), and counts as moved where it cannot be. A command can make the folder due after its turn this way (moving its own file to its temporary folder):
+// (#drain, the one drain there that waits: RELOOK_MS at most), and counts as moved where it cannot be. A command can
+// make the folder due after its turn this way (moving its own file to its temporary folder):
 // that costs a renewal in the background, which the next turn waits for only if it starts before it is done. Never
 // renewed while a session runs a turn there but at its first since the supervisor started (or to finish one begun and
 // not finished, for a move, or for the setting where no other session runs there): a renewal walks the whole folder

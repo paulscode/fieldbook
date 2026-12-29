@@ -1238,11 +1238,13 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
         reads += 1
         if (reads === 2) {
           clock.now += 900
-          watch.defer([{ fileId: 2n, name: 'during.txt' }])
+          // One still held (moved) and one already let go (gone: a delete, nothing) when the deadline comes.
+          watch.defer([{ fileId: 2n, name: 'during.txt' }, { fileId: 3n, name: 'gone-by-then.txt' }])
         }
       })
       expect(clock.now).toBeLessThanOrEqual(1000 + 900)
       expect(told.moved).toEqual(['first.txt', 'during.txt'])
+      expect(told.looks).toContain(3n)
       expect(watch.undecided).toBe(0)
     })
 
@@ -1281,6 +1283,11 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
       await ended.watch.drain(async () => undefined)
       ended.watch.due(true)
       expect(ended.told.looks).toEqual([])
+      // A closed watch never looks them up; its end() clears them (the folder renews first, being blind).
+      expect(ended.watch.undecided).toBe(1)
+      ended.watch.clear()
+      expect(ended.watch.undecided).toBe(0)
+      expect(ended.told.moved).toEqual([])
     })
 
     it("a renewal's drains do not wait again: 'covered' lets those waiting go (the renewal covers them), 'leave' decides the due ones and leaves the rest to the timer", async () => {
