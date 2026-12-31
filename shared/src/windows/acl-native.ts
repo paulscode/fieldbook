@@ -1364,8 +1364,12 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
   const missing = (error: number): boolean => error === ERROR_FILE_NOT_FOUND || error === ERROR_PATH_NOT_FOUND || error === ERROR_INVALID_PARAMETER
   /** Each name's folder's path by its ID, for one batch (a folder of many files opened once). */
   let folders = new Map<bigint, string>()
-  /** Every name of an opened object, read from it (no path is followed); throws where they cannot all be read. */
-  const namesOf = (object: bigint): string[] => {
+  /**
+   * Every name of an opened object, read from it (no path is followed); throws where they cannot all be read. With
+   * `refused`, a name whose folder refuses the supervisor is counted there and left out instead (the move watch: one
+   * name outside is a move out at once, whatever its others are).
+   */
+  const namesOf = (object: bigint, refused?: { count: number }): string[] => {
     if ((ops.tag(object).attributes & FILE_ATTRIBUTE_DIRECTORY) !== 0) {
       const path = ops.finalPath(object)
       if (typeof path !== 'string') throw new Error('its path could not be read')
@@ -1391,7 +1395,15 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         if (path === undefined) {
           const parent = openById(parentId, FILE_READ_ATTRIBUTES)
           // Refused: an unelevated supervisor may be refused its volume's $Extend\$Deleted, where a file deleted with POSIX
-          // semantics and still held open has its one name. Looked for again (it only ever waits: never taken as gone).
+          // semantics and still held open has its one name. Looked for again (it only ever waits: never taken as gone);
+          // with `refused`, counted, and the other names still read.
+          if (parent === ERROR_ACCESS_DENIED && refused !== undefined) {
+            refused.count += 1
+            const next = out.readUInt32LE(at)
+            if (next === 0) break
+            at += next
+            continue
+          }
           if (parent === ERROR_ACCESS_DENIED) throw new LookAgain('the folder of one of its names refused (Windows error 5)')
           if (typeof parent === 'number') throw new WindowsCallError('OpenFileById (the folder of one of its names)', parent)
           try {
@@ -1408,7 +1420,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         if (next === 0) break
         at += next
       }
-      if (names.length !== entries) throw new Error(`${String(names.length)} of its ${String(entries)} names read`)
+      if (names.length + (refused?.count ?? 0) !== entries) throw new Error(`${String(names.length)} of its ${String(entries)} names read`)
       return names
     }
     throw new Error('more names than Fieldbook reads')
@@ -1425,7 +1437,9 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         // $Extend\$Deleted. Looked for again.
         const standard = Buffer.alloc(24)
         if ((native.NtQueryInformationFile(found, Buffer.alloc(16), standard, standard.length, FileStandardInformation) as number) >>> 0 === STATUS_SUCCESS && standard.readUInt8(20) !== 0) return { state: 'unknown', why: 'its delete is pending (another program holds it open)', again: true }
-        return { state: 'names', names: namesOf(found) }
+        const refused = { count: 0 }
+        const names = namesOf(found, refused)
+        return { state: 'names', names, ...(refused.count === 0 ? {} : { refused: refused.count }) }
       } finally {
         native.CloseHandle(found)
       }

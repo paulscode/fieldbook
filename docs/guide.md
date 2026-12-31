@@ -226,10 +226,10 @@ What is different on Windows:
   deleted or saved over while another program still has it open (an antivirus scanning new files, an indexer) is still
   there for a moment: Fieldbook looks for it again about two seconds later: gone, it was deleted; every name of it
   back inside the folder, nothing; a name outside the folder, moved. One still held open then is looked for again,
-  less often each time, for up to half a minute (an indexer or Defender can hold a file just saved over that long),
-  and counts as deleted once it is gone, or as moved if it is still held after that, or when a turn starts or ends
-  in the folder first. When something counts as moved, the agent's log says
-  what Fieldbook found (a name outside the folder, a delete still pending, a Windows error). A file that comes into
+  less often each time (at most six seconds apart), for up to half a minute (an indexer or Defender can hold a file
+  just saved over that long), and counts as deleted once it is gone, as nothing once every name of it is back
+  inside, or as moved if it is still held after that, or when a turn starts or ends in the folder first. When
+  something counts as moved, the agent's log says what Fieldbook found (a name outside the folder, a delete still pending, a Windows error). A file that comes into
   the folder and cannot be opened is looked at again once (on Windows Server 2019, a file whose delete is still pending cannot be: an editor's save over a file another
   program holds can leave one): Fieldbook looks at it again about two seconds later, and it counts as moved in (a
   renewal) unless it is gone or has the folder's permissions by then; under `.git` or another protected name it is not

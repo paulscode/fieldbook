@@ -87,8 +87,11 @@ export interface NameChange {
 export type Existence =
   /** No object of that ID on the volume: it was deleted. */
   | { readonly state: 'gone' }
-  /** It is there, with these names (absolute paths), all of them. */
-  | { readonly state: 'names'; readonly names: readonly string[] }
+  /**
+   * It is there, with these names (absolute paths), all of them but `refused` (where any: names whose folder refused
+   * the supervisor, as $Extend\$Deleted may an unelevated one; not told apart, so it waits unless a name is outside).
+   */
+  | { readonly state: 'names'; readonly names: readonly string[]; readonly refused?: number }
   /**
    * It could not be told (refused, deleted but still held open, its names not read whole, an error): taken as moved
    * out. `again`: for a reason that may pass (refused: a delete pending while another program holds it), looked for
@@ -294,10 +297,10 @@ function leftVerdict(found: Existence, inside: (path: string) => boolean, delete
   // No name, or one in its volume's $Extend\$Deleted (where NTFS keeps a file deleted with POSIX semantics while it is
   // held open): deleted, still held.
   if (found.state === 'names') {
-    if (found.names.length === 0) return 'again'
     // A name outside (neither in the folder nor in $Deleted) is a move out at once, whatever its other names are: one
-    // of them deleted while held does not make it wait.
+    // of them deleted while held (in $Deleted, or a name whose folder refused the supervisor) does not make it wait.
     if (found.names.some((name) => !inside(name) && !deletedArea(name))) return 'moved'
+    if (found.names.length === 0 || (found.refused ?? 0) > 0) return 'again'
     return found.names.some((name) => deletedArea(name)) ? 'again' : 'stays'
   }
   return found.again === true ? 'again' : 'moved'
@@ -310,9 +313,11 @@ function leftVerdict(found: Existence, inside: (path: string) => boolean, delete
 function foundWhy(found: Existence, inside: (path: string) => boolean, deletedArea: (path: string) => boolean): string {
   if (found.state === 'gone') return 'gone'
   if (found.state === 'names') {
-    if (found.names.length === 0) return 'no name left: deleted, still held open'
+    const all = found.names.length + (found.refused ?? 0)
     const outside = found.names.filter((name) => !inside(name) && !deletedArea(name)).length
-    if (outside > 0) return found.names.length === 1 ? 'a name outside it' : `${String(outside)} of its ${String(found.names.length)} names outside it`
+    if (outside > 0) return all === 1 ? 'a name outside it' : `${String(outside)} of its ${String(all)} names outside it`
+    if ((found.refused ?? 0) > 0) return all === 1 ? 'the folder of its one name refused (Windows error 5)' : `the folders of ${String(found.refused)} of its ${String(all)} names refused (Windows error 5)`
+    if (found.names.length === 0) return 'no name left: deleted, still held open'
     if (found.names.some((name) => deletedArea(name))) return found.names.length === 1 ? 'its one name in $Extend\\$Deleted: deleted, still held open' : 'a name of it in $Extend\\$Deleted: deleted, still held open'
     return 'every name of it inside'
   }
@@ -361,7 +366,7 @@ interface Waiting {
  * out, with what the look found (`movedWhy`). One that came: gone, or as the folder gives (inherits), nothing; anything
  * else (its own permissions, still refused, an error, the budget spent, no look given) arrived: looked at again once,
  * no patience. Never more than `most` wait, of both (one waiting again takes no more room). Times are a monotonic
- * clock's (ms), and those waiting are kept in the order they are due (nextDue takes the first).
+ * clock's (ms); those waiting are not kept in order (nextDue and decide look through them all).
  */
 export class Relooks {
   // Keyed by kind and ID: an object can leave one part of the folder and come into another in one batch. `first`: when
@@ -370,7 +375,6 @@ export class Relooks {
   readonly #delayMs: number
   readonly #most: number
   readonly #patienceMs: number
-  #latest = Number.NEGATIVE_INFINITY
 
   constructor({ delayMs = RELOOK_MS, most = RELOOKS_MOST, patienceMs = RELOOK_PATIENCE_MS }: { readonly delayMs?: number; readonly most?: number; readonly patienceMs?: number } = {}) {
     this.#delayMs = delayMs
@@ -383,10 +387,11 @@ export class Relooks {
     return this.#pending.size
   }
 
-  /** When the first of them is due (ms), or undefined where none waits. */
+  /** When the first of them is due (ms), or undefined where none waits (looked through: they are not kept in order, as one waiting again can be due after one added later). */
   nextDue(): number | undefined {
-    for (const { due } of this.#pending.values()) return due
-    return undefined
+    let first: number | undefined
+    for (const { due } of this.#pending.values()) if (first === undefined || due < first) first = due
+    return first
   }
 
   /**
@@ -398,25 +403,10 @@ export class Relooks {
     const key = `${arrival ? 'a' : 'l'}${String(fileId)}`
     if (this.#pending.has(key)) return true
     if (this.#pending.size >= this.#most) return false
-    this.#inOrder(key, { fileId, name, due: now + this.#delayMs, first: now, arrival })
+    this.#pending.set(key, { fileId, name, due: now + this.#delayMs, first: now, arrival })
     return true
   }
 
-  /**
-   * One put to wait, where its due time falls among the others: at the end (a monotonic clock's now and the same delay
-   * make each due no earlier than any before it), but for a clock that went back. `#latest`: the latest due ever put
-   * (none decided since can be later).
-   */
-  #inOrder(key: string, waiting: Waiting): void {
-    if (this.#pending.size === 0 || this.#latest <= waiting.due) {
-      this.#latest = this.#pending.size === 0 ? waiting.due : Math.max(this.#latest, waiting.due)
-      this.#pending.set(key, waiting)
-      return
-    }
-    const all = [...this.#pending, [key, waiting] as const].sort((x, y) => x[1].due - y[1].due)
-    this.#pending.clear()
-    for (const [each, it] of all) this.#pending.set(each, it)
-  }
 
   /**
    * Those due by `now` (every one with `all`), looked at again and decided, each a lookup out of `budget` (none left:
@@ -433,7 +423,7 @@ export class Relooks {
     let lookups = 0
     for (const [key, waiting] of this.#pending) {
       const { fileId, name, due, first, arrival: came } = waiting
-      if (!all && due > now) break
+      if (!all && due > now) continue
       this.#pending.delete(key)
       if (budget.left <= 0 || (came && arrival === undefined)) {
         if (came) arrived.push({ name, protectedHere: false })
@@ -456,8 +446,10 @@ export class Relooks {
       // Still deleted and held: looked for again, within its patience (a drain's deadline, `all`, decides it now).
       // Each wait as long as it has waited so far, from RELOOK_MS up to four times it: about seven looks in the half
       // minute, not twenty (a flood of held files would otherwise spend the budget of looks).
-      const wait = Math.min(Math.max(this.#delayMs, now - first), 4 * this.#delayMs)
-      if (verdict === 'again' && !all && now + wait - first <= this.#patienceMs) {
+      // The last wait ends at the patience, not before it (the watch looks on its ticks, a little late each time).
+      const left = first + this.#patienceMs - now
+      const wait = Math.min(Math.max(this.#delayMs, now - first), 4 * this.#delayMs, left)
+      if (verdict === 'again' && !all && left > 0) {
         again.push([key, { ...waiting, due: now + wait }])
         continue
       }
@@ -465,7 +457,7 @@ export class Relooks {
       movedWhy.push(`looked for again ${seconds(now - first)} after the first look: ${foundWhy(found, inside, deletedArea)}`)
     }
     // Put back after the loop (a Map's loop would come to them again), each where its time falls.
-    for (const [key, waiting] of again) this.#inOrder(key, waiting)
+    for (const [key, waiting] of again) this.#pending.set(key, waiting)
     return { moved, ...(moved.length === 0 ? {} : { movedWhy }), ...(arrived.length === 0 ? {} : { arrived }), lookups }
   }
 

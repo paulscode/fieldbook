@@ -1221,8 +1221,10 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
       relooks.add(1n, 'held.txt', 50)
       const budget = { left: 10 }
       expect(relooks.decide(100, { exists, inside, budget }).moved).toEqual([])
-      // Its next wait (200 ms, as long as it has waited) would end past the patience: moved now.
-      expect(relooks.decide(200, { exists, inside, budget })).toEqual({ moved: ['held.txt'], movedWhy: ['looked for again 200 ms after the first look: no name left: deleted, still held open'], lookups: 1 })
+      // Its next wait (200 ms, as long as it has waited) would end past the patience: it ends at the patience instead.
+      expect(relooks.decide(200, { exists, inside, budget }).moved).toEqual([])
+      expect(relooks.nextDue()).toBe(350)
+      expect(relooks.decide(350, { exists, inside, budget })).toEqual({ moved: ['held.txt'], movedWhy: ['looked for again 350 ms after the first look: no name left: deleted, still held open'], lookups: 1 })
       expect(relooks.size).toBe(0)
       expect(RELOOK_PATIENCE_MS).toBe(30_000)
     })
@@ -1239,6 +1241,38 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
       expect(decided.moved).toEqual(['x.txt', 'y.txt', 'z.txt', 'w.txt'])
       expect(decided.movedWhy).toEqual(['looked for again 1.5 s after the first look: a name outside it', 'looked for again 1.5 s after the first look: Windows error 1117', 'looked for again 1.5 s after the first look: 2 of its 3 names outside it', 'looked for again 1.5 s after the first look: 1 of its 2 names outside it'])
       expect(relooks.size).toBe(0)
+    })
+
+    it('looked at on late ticks, its last look still comes at the patience, not before it (final pass L-2)', () => {
+      const relooks = new Relooks()
+      const exists = (): Existence => ({ state: 'unknown', why: 'its delete is pending (another program holds it open)', again: true })
+      relooks.add(1n, 'held.txt', 0)
+      const looks: number[] = []
+      // The watch looks on its 500 ms ticks: each look a little after it is due.
+      for (let now = 0; now <= 40_000; now += 500) {
+        const due = relooks.nextDue()
+        if (due === undefined) break
+        if (due > now) continue
+        looks.push(now)
+        const decided = relooks.decide(now, { exists, inside, budget: { left: 100 } })
+        if (decided.moved.length > 0) break
+      }
+      expect(looks.at(-1)).toBeGreaterThanOrEqual(RELOOK_PATIENCE_MS)
+      expect(looks.at(-1)).toBeLessThanOrEqual(RELOOK_PATIENCE_MS + 500)
+      expect(looks.length).toBeLessThanOrEqual(9)
+    })
+
+    it('a name outside with another whose folder refused the supervisor (an unelevated one and $Extend\\$Deleted): moved at once; only refused or inside, it waits (final pass L-3)', () => {
+      const relooks = new Relooks()
+      const found = new Map<bigint, Existence>([[1n, { state: 'names', names: ['C:\\Users\\you\\outside\\x.txt'], refused: 1 }], [2n, { state: 'names', names: [], refused: 1 }], [3n, { state: 'names', names: [`${ROOT}\\z.txt`], refused: 1 }]])
+      relooks.add(1n, 'x.txt', 0)
+      relooks.add(2n, 'y.txt', 0)
+      relooks.add(3n, 'z.txt', 0)
+      const decided = relooks.decide(RELOOK_MS, { exists: (id) => found.get(id) as Existence, inside, budget: { left: 10 } })
+      expect(decided.moved).toEqual(['x.txt'])
+      expect(decided.movedWhy).toEqual(['looked for again 1.5 s after the first look: 1 of its 2 names outside it'])
+      expect(relooks.size).toBe(2)
+      expect(relooks.decide(RELOOK_PATIENCE_MS, { exists: (id) => found.get(id) as Existence, inside, budget: { left: 10 }, all: true }).movedWhy).toEqual(['looked for again 30.0 s after the first look: the folder of its one name refused (Windows error 5)', 'looked for again 30.0 s after the first look: the folders of 1 of its 2 names refused (Windows error 5)'])
     })
 
     it('with `all` (a drain\'s deadline) or the budget spent, a held one is moved at once, saying so', () => {
