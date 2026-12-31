@@ -934,6 +934,7 @@ Set-Content -LiteralPath 'inplace-result.txt' -Value ($made + ' ' + $link + ' ' 
   New-Item -ItemType Directory -Force -Path $psProject | Out-Null
   $psResult = Join-Path $psProject 'policy-result.txt'
   Set-Content -LiteralPath (Join-Path $psProject 'probe.ps1') -Value "'RAN'"
+  Set-Content -LiteralPath (Join-Path $psProject 'probe.psm1') -Value 'function Invoke-PolicyProbe { "RAN" }; Export-ModuleMember -Function Invoke-PolicyProbe'
   Set-Content -LiteralPath (Join-Path $psProject 'policy.ps1') -Value @'
 # One entry a line, each built in parentheses (a comma binds before +), written with no line joined to another.
 $r = [System.Collections.Generic.List[string]]::new()
@@ -942,9 +943,24 @@ $r.Add(('variable: ' + $env:PSExecutionPolicyPreference))
 $r.Add(('policy: ' + (Get-ExecutionPolicy)))
 $p = Join-Path (Get-Location) 'probe.ps1'
 try { $null = . $p; $r.Add('dot-source: RAN') } catch { $r.Add(('dot-source: REFUSED: ' + ($_.Exception.Message -replace '\s+', ' '))) }
+try { $null = Invoke-Expression ([IO.File]::ReadAllText($p)); $r.Add('Invoke-Expression from file: RAN') } catch { $r.Add(('Invoke-Expression from file: REFUSED: ' + ($_.Exception.Message -replace '\s+', ' '))) }
+$module = Join-Path (Get-Location) 'probe.psm1'
+try { Import-Module $module -Force -ErrorAction Stop; $r.Add('Import-Module: RAN') } catch { $r.Add(('Import-Module: REFUSED: ' + ($_.Exception.Message -replace '\s+', ' '))) }
+try { $block = [ScriptBlock]::Create([IO.File]::ReadAllText($p)); $null = & $block; $r.Add('ScriptBlock from file: RAN') } catch { $r.Add(('ScriptBlock from file: REFUSED: ' + ($_.Exception.Message -replace '\s+', ' '))) }
 $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $out = @(& $ps51 -NoProfile -NonInteractive -File $p 2>&1 | ForEach-Object { "$_" })
 $r.Add(('5.1 -File: ' + (($out -join ' ') -replace '\s+', ' ')))
+# Process-scope -ExecutionPolicy may override local policy; this is a diagnostic because execution policy is not a sandbox boundary.
+$override = @(& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $p 2>&1 | ForEach-Object { "$_" })
+$r.Add(('5.1 -ExecutionPolicy Bypass -File: ' + (($override -join ' ') -replace '\s+', ' ')))
+$pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+if ($null -eq $pwsh) { $r.Add('pwsh -ExecutionPolicy Bypass -File: UNAVAILABLE') }
+else {
+  $coreInherited = @(& $pwsh.Source -NoProfile -NonInteractive -File $p 2>&1 | ForEach-Object { "$_" })
+  $r.Add(('pwsh -File: ' + (($coreInherited -join ' ') -replace '\s+', ' ')))
+  $core = @(& $pwsh.Source -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $p 2>&1 | ForEach-Object { "$_" })
+  $r.Add(('pwsh -ExecutionPolicy Bypass -File: ' + (($core -join ' ') -replace '\s+', ' ')))
+}
 [IO.File]::WriteAllLines((Join-Path (Get-Location) 'policy-result.txt'), $r)
 '@
   $psShellKey = 'SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell'
