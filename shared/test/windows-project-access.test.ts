@@ -1205,7 +1205,10 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
       expect(relooks.size).toBe(1)
       expect(relooks.nextDue()).toBe(2 * RELOOK_MS)
       expect(relooks.decide(2 * RELOOK_MS, { exists, inside, budget: { left: 10 } })).toEqual({ moved: [], lookups: 1 })
-      expect(relooks.decide(3 * RELOOK_MS, { exists, inside, budget: { left: 10 } })).toEqual({ moved: [], lookups: 1 })
+      // Each wait as long as it has waited so far: the third look two RELOOK_MS after the second.
+      expect(relooks.nextDue()).toBe(4 * RELOOK_MS)
+      expect(relooks.decide(3 * RELOOK_MS, { exists, inside, budget: { left: 10 } })).toEqual({ moved: [], lookups: 0 })
+      expect(relooks.decide(4 * RELOOK_MS, { exists, inside, budget: { left: 10 } })).toEqual({ moved: [], lookups: 1 })
       expect(relooks.size).toBe(0)
       expect(looks).toHaveLength(3)
     })
@@ -1218,21 +1221,23 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
       relooks.add(1n, 'held.txt', 50)
       const budget = { left: 10 }
       expect(relooks.decide(100, { exists, inside, budget }).moved).toEqual([])
-      expect(relooks.decide(200, { exists, inside, budget }).moved).toEqual([])
-      expect(relooks.decide(300, { exists, inside, budget })).toEqual({ moved: ['held.txt'], movedWhy: ['looked for again 300 ms after the first look: no name left: deleted, still held open'], lookups: 1 })
+      // Its next wait (200 ms, as long as it has waited) would end past the patience: moved now.
+      expect(relooks.decide(200, { exists, inside, budget })).toEqual({ moved: ['held.txt'], movedWhy: ['looked for again 200 ms after the first look: no name left: deleted, still held open'], lookups: 1 })
       expect(relooks.size).toBe(0)
       expect(RELOOK_PATIENCE_MS).toBe(30_000)
     })
 
     it('a name outside the folder, or an error that does not pass, at the look again: moved at once, no patience', () => {
       const relooks = new Relooks()
-      const found = new Map<bigint, Existence>([[1n, { state: 'names', names: ['C:\\Users\\you\\outside\\x.txt'] }], [2n, { state: 'unknown', why: 'Windows error 1117' }], [3n, { state: 'names', names: [`${ROOT}\\a`, 'D:\\b', 'E:\\c'] }]])
+      const found = new Map<bigint, Existence>([[1n, { state: 'names', names: ['C:\\Users\\you\\outside\\x.txt'] }], [2n, { state: 'unknown', why: 'Windows error 1117' }], [3n, { state: 'names', names: [`${ROOT}\\a`, 'D:\\b', 'E:\\c'] }], [4n, { state: 'names', names: ['C:\\$Extend\\$Deleted\\0012', 'C:\\Users\\you\\outside\\w.txt'] }]])
       relooks.add(1n, 'x.txt', 0)
       relooks.add(2n, 'y.txt', 0)
       relooks.add(3n, 'z.txt', 0)
+      // One name deleted while held and another outside: moved at once, the deleted one does not make it wait (adversarial L-2).
+      relooks.add(4n, 'w.txt', 0)
       const decided = relooks.decide(RELOOK_MS, { exists: (id) => found.get(id) as Existence, inside, budget: { left: 10 } })
-      expect(decided.moved).toEqual(['x.txt', 'y.txt', 'z.txt'])
-      expect(decided.movedWhy).toEqual(['looked for again 1.5 s after the first look: a name outside it', 'looked for again 1.5 s after the first look: Windows error 1117', 'looked for again 1.5 s after the first look: a name outside it, of its 3'])
+      expect(decided.moved).toEqual(['x.txt', 'y.txt', 'z.txt', 'w.txt'])
+      expect(decided.movedWhy).toEqual(['looked for again 1.5 s after the first look: a name outside it', 'looked for again 1.5 s after the first look: Windows error 1117', 'looked for again 1.5 s after the first look: 2 of its 3 names outside it', 'looked for again 1.5 s after the first look: 1 of its 2 names outside it'])
       expect(relooks.size).toBe(0)
     })
 
@@ -1283,8 +1288,9 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
       for (clock.now = 1000; clock.now <= 5000; clock.now += 1000) watch.due(false)
       expect(told).toEqual([])
       expect(watch.undecided).toBe(1)
-      // Let go: the timer's next look finds it gone (a delete).
+      // Let go: the timer's next look (at 8 s: the waits grow, 1, 2, then 4 s) finds it gone (a delete).
       held = false
+      clock.now = 8000
       watch.due(false)
       expect(told).toEqual([])
       expect(watch.undecided).toBe(0)

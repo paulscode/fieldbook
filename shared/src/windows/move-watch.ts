@@ -17,8 +17,8 @@
 // open: measured on GitHub's Server 2022 runners, for DeleteFileW and for a rename over a file), or with a folder of
 // one of its names refused (an unelevated supervisor may be refused $Extend\$Deleted: not seen on CI, where the
 // delete-pending check came first under a filtered token too). Gone by then, it was deleted;
-// every name of it in the folder, nothing; still deleted and held (any of those reasons again), it waits once more,
-// RELOOK_MS at a time, until RELOOK_PATIENCE_MS after its first look (a desktop's indexer or Defender can hold a file
+// every name of it in the folder, nothing; still deleted and held (any of those reasons again), it waits again (as
+// long as it has waited so far, RELOOK_MS to four times it), until RELOOK_PATIENCE_MS after its first look (a desktop's indexer or Defender can hold a file
 // just saved over for longer than RELOOK_MS: on Windows 11, an editor's save while idle was taken for a move out,
 // security review 8, F-R8-ROTATE-1); anything else (still there under a name outside the folder, an error that does
 // not pass, the budget spent, still held past the patience), moved out. Never taken as deleted at the first look, nor
@@ -136,7 +136,7 @@ export const GUARDED_ARRIVALS_PER_MINUTE = 10_000
  * name left: deleted while another program holds it open) is looked for again (ms): an antivirus's or an indexer's
  * look at a file just written takes milliseconds to a few hundred; the watch reads every 500 ms, so it is decided
  * 1.5 to 2 s after it left (well within MOVE_SETTLE_MS, so an idle renewal is not put off by it), or, still held,
- * looked for again each RELOOK_MS until RELOOK_PATIENCE_MS. A session that
+ * looked for again (RELOOK_MS to four times it apart) until RELOOK_PATIENCE_MS. A session that
  * starts meanwhile waits that long at most for it (one drain that waits at a session's start: the later ones there,
  * around a renewal, do not wait again).
  */
@@ -259,7 +259,7 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
       if (verdict === 'again' && relook) deferred.push({ fileId, name })
       else {
         moved.push(name)
-        movedWhy.push(foundWhy(found, deletedArea))
+        movedWhy.push(foundWhy(found, inside, deletedArea))
       }
     }
   }
@@ -293,7 +293,13 @@ function leftVerdict(found: Existence, inside: (path: string) => boolean, delete
   if (found.state === 'gone') return 'stays'
   // No name, or one in its volume's $Extend\$Deleted (where NTFS keeps a file deleted with POSIX semantics while it is
   // held open): deleted, still held.
-  if (found.state === 'names') return found.names.length === 0 || found.names.some((name) => deletedArea(name)) ? 'again' : found.names.every(inside) ? 'stays' : 'moved'
+  if (found.state === 'names') {
+    if (found.names.length === 0) return 'again'
+    // A name outside (neither in the folder nor in $Deleted) is a move out at once, whatever its other names are: one
+    // of them deleted while held does not make it wait.
+    if (found.names.some((name) => !inside(name) && !deletedArea(name))) return 'moved'
+    return found.names.some((name) => deletedArea(name)) ? 'again' : 'stays'
+  }
   return found.again === true ? 'again' : 'moved'
 }
 
@@ -301,12 +307,14 @@ function leftVerdict(found: Existence, inside: (path: string) => boolean, delete
  * What a look that did not find an object gone or inside found, in a few words for the supervisor's log: never a name
  * it found (one outside the folder is the person's own business), only what kind of answer it was.
  */
-function foundWhy(found: Existence, deletedArea: (path: string) => boolean): string {
+function foundWhy(found: Existence, inside: (path: string) => boolean, deletedArea: (path: string) => boolean): string {
   if (found.state === 'gone') return 'gone'
   if (found.state === 'names') {
     if (found.names.length === 0) return 'no name left: deleted, still held open'
+    const outside = found.names.filter((name) => !inside(name) && !deletedArea(name)).length
+    if (outside > 0) return found.names.length === 1 ? 'a name outside it' : `${String(outside)} of its ${String(found.names.length)} names outside it`
     if (found.names.some((name) => deletedArea(name))) return found.names.length === 1 ? 'its one name in $Extend\\$Deleted: deleted, still held open' : 'a name of it in $Extend\\$Deleted: deleted, still held open'
-    return found.names.length === 1 ? 'a name outside it' : `a name outside it, of its ${String(found.names.length)}`
+    return 'every name of it inside'
   }
   const why = found.why.length > 200 ? `${found.why.slice(0, 200)}...` : found.why
   return why
@@ -346,7 +354,8 @@ interface Waiting {
  * The objects that left a watched folder and could not be told for a reason that may pass, and those that came into it
  * whose open was refused (`arrival`), each waiting RELOOK_MS from when it was first looked at, then looked at once more
  * and decided. One that left: gone, or every name of it in the folder, nothing; still deleted and held (refused, a
- * delete pending, no name, its name in $Extend\$Deleted: leftVerdict's `again`), waiting RELOOK_MS more, until
+ * delete pending, no name, its name in $Extend\$Deleted: leftVerdict's `again`), waiting again as long as it has
+ * waited so far (RELOOK_MS to four times it), until
  * `patienceMs` (RELOOK_PATIENCE_MS) after it was first looked at, unless decided with `all` (a drain's deadline);
  * anything else (still there outside, an error, the budget spent, still held past the patience or with `all`) moved
  * out, with what the look found (`movedWhy`). One that came: gone, or as the folder gives (inherits), nothing; anything
@@ -444,13 +453,16 @@ export class Relooks {
       const found = safely<Existence>(() => exists(fileId), (why) => ({ state: 'unknown', why }))
       const verdict = leftVerdict(found, inside, deletedArea)
       if (verdict === 'stays') continue
-      // Still deleted and held: once more, within its patience (a drain's deadline, `all`, decides it now).
-      if (verdict === 'again' && !all && now + this.#delayMs - first <= this.#patienceMs) {
-        again.push([key, { ...waiting, due: now + this.#delayMs }])
+      // Still deleted and held: looked for again, within its patience (a drain's deadline, `all`, decides it now).
+      // Each wait as long as it has waited so far, from RELOOK_MS up to four times it: about seven looks in the half
+      // minute, not twenty (a flood of held files would otherwise spend the budget of looks).
+      const wait = Math.min(Math.max(this.#delayMs, now - first), 4 * this.#delayMs)
+      if (verdict === 'again' && !all && now + wait - first <= this.#patienceMs) {
+        again.push([key, { ...waiting, due: now + wait }])
         continue
       }
       moved.push(name)
-      movedWhy.push(`looked for again ${seconds(now - first)} after the first look: ${foundWhy(found, deletedArea)}`)
+      movedWhy.push(`looked for again ${seconds(now - first)} after the first look: ${foundWhy(found, inside, deletedArea)}`)
     }
     // Put back after the loop (a Map's loop would come to them again), each where its time falls.
     for (const [key, waiting] of again) this.#inOrder(key, waiting)

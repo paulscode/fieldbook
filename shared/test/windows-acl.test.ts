@@ -2651,7 +2651,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     await drained()
     closeSync(holder)
     expect(moved).toEqual(['unelevated-kept.txt'])
-    expect(whys.at(-1)).toMatch(/^looked for again /)
+    expect(whys.at(-1)).toMatch(/^looked for again .*: (its delete is pending|no name left|its one name in \$Extend|a name of it in \$Extend|Windows error 5|the folder of one of its names refused)/)
     expect(unknown).toEqual([])
     results.push(`which check said what (first look, look again): ${[...said].map(([name, looks]) => `${name}: ${looks.join(' / ')}`).join('; ')}; moved out with: ${whys.join(' / ')}`)
     console.log(`move watch, looked for again: ${results.join('; ')}`)

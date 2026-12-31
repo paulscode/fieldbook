@@ -224,17 +224,17 @@ What is different on Windows:
   to the Recycle Bin, as Explorer and VS Code do by default, moves the file into the drive's Recycle Bin), and when
   thousands of files go at once (an install) Fieldbook cannot look at each and counts that as a move too. A file
   deleted or saved over while another program still has it open (an antivirus scanning new files, an indexer) is still
-  there for a moment: Fieldbook looks for it again about two seconds later, and counts it as deleted only if it is
-  gone by then, or as nothing if every name of it is back inside the folder; one there under another name outside the
-  folder counts as moved. One still held open then is looked for again every second and a half for up to half a
-  minute (an indexer or Defender can hold a file just saved over that long), and counts as moved if it is still held
-  after that, or when a turn starts or ends in the folder first. When something counts as moved, the agent's log says
+  there for a moment: Fieldbook looks for it again about two seconds later: gone, it was deleted; every name of it
+  back inside the folder, nothing; a name outside the folder, moved. One still held open then is looked for again,
+  less often each time, for up to half a minute (an indexer or Defender can hold a file just saved over that long),
+  and counts as deleted once it is gone, or as moved if it is still held after that, or when a turn starts or ends
+  in the folder first. When something counts as moved, the agent's log says
   what Fieldbook found (a name outside the folder, a delete still pending, a Windows error). A file that comes into
   the folder and cannot be opened is looked at again once (on Windows Server 2019, a file whose delete is still pending cannot be: an editor's save over a file another
   program holds can leave one): Fieldbook looks at it again about two seconds later, and it counts as moved in (a
   renewal) unless it is gone or has the folder's permissions by then; under `.git` or another protected name it is not
-  waited for, and gets its deny at once. A turn
-  that starts in the folder within those two seconds waits up to a second and a half for that second look. So
+  waited for, and gets its deny at once. A turn that starts in the folder while any of these waits waits up to a
+  second and a half for them. So
   **files and folders you move out of a folder stay writable by that folder's commands until its permissions are
   next renewed**: what you move out while a turn is working there, until that turn ends and
   Fieldbook has renewed the folder (seconds; under a minute for 100,000 files on a small Windows Server); what you
