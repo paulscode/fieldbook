@@ -61,8 +61,11 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   out of it: I watch the folder for what leaves it and look each object up by its file ID, so a move out renews the
   folder and a delete, a rename inside it or an editor's save does not (a delete to the Recycle Bin is a move, and
   thousands at once count as a move; a file deleted or saved over while another program, such as an antivirus, still
-  holds it open is looked for again about two seconds later, and counts as moved unless it is gone, or back inside
-  the folder, by then; so is one that comes in and cannot be opened, as on Windows Server 2019 a file whose delete is
+  holds it open is looked for again about two seconds later, and counts as moved if it is there under a name outside
+  the folder; one still held is looked for again every second and a half for up to half a minute, as an indexer or
+  Defender can hold a file just saved over on Windows 11, and counts as moved unless it is gone, or back inside the
+  folder, by then, or when a turn starts or ends there before that (so no turn's commands run with it undecided);
+  the agent's log says what the look found when something counts as moved; so is one that comes in and cannot be opened, as on Windows Server 2019 a file whose delete is
   still pending cannot, unless it comes under `.git` or another protected name: it counts as moved in unless it is
   gone, or has the folder's permissions, by then); files and
   folders moved out of a folder stay writable by that folder's commands until its permissions are next renewed: what

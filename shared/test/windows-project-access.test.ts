@@ -9,7 +9,7 @@ import type { RunningCommand, WindowsProjectAccessOptions } from '../src/windows
 import { WindowsCommandNotes } from '../src/windows/older-commands.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import type { MoveEvents } from '../src/windows/acl-native.ts'
-import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, deniedBeforeWrites, FILE_ACTION, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, RELOOK_MS, RELOOKS_MOST, Relooks, RelookWatch, inDeletedArea, wantedWhileDue } from '../src/windows/move-watch.ts'
+import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, deniedBeforeWrites, FILE_ACTION, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, RELOOK_MS, RELOOK_PATIENCE_MS, RELOOKS_MOST, Relooks, RelookWatch, inDeletedArea, wantedWhileDue } from '../src/windows/move-watch.ts'
 import type { Arrival, Existence, NameChange } from '../src/windows/move-watch.ts'
 import type { FolderEntry } from '../src/windows/project-access.ts'
 import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MOVE_SETTLE_MS, WATCH_IDLE_MS, MOVE_SETTLE_MOST_MS, BACKSTOP_MS, BACKSTOP_IDLE_MS, HELD_BACKOFF_MOST_MS, heldBackoffMs, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
@@ -1096,7 +1096,7 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(classify([change(FILE_ACTION.removed, 14, 'held.txt')], { 14: { state: 'unknown', why: 'Windows error 5' } }).moved).toEqual(['held.txt'])
     // A lookup that throws (a Windows call failing in a way not foreseen) is that too, never an error out of the batch.
     const throwing = classifyChanges([change(FILE_ACTION.removed, 15, 'odd.txt'), change(FILE_ACTION.added, 16, 'odd-in.txt', NOW)], { exists: () => { throw new Error('koffi: bad handle') }, inside: () => true, budget: { left: 100 }, arrival: () => { throw new Error('koffi: bad handle') } })
-    expect(throwing).toEqual({ moved: ['odd.txt'], arrived: ['odd-in.txt'], lookups: 2 })
+    expect(throwing).toEqual({ moved: ['odd.txt'], movedWhy: ['koffi: bad handle'], arrived: ['odd-in.txt'], lookups: 2 })
     const budget = { left: 2 }
     const lookups: bigint[] = []
     const many = classifyChanges([1, 2, 3].map((id) => change(FILE_ACTION.removed, 100 + id, `f${String(id)}`)), { exists: (id) => (lookups.push(id), { state: 'gone' }), inside: () => true, budget })
@@ -1120,7 +1120,7 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(classifyChanges(batch, { exists: exists(found), inside: (path) => insideFolder(ROOT, path), budget: { left: 100 } }).moved).toEqual(['edited.txt', 'held.txt', 'links.txt', 'out.txt', 'posix.txt'])
   })
 
-  it('looked for again RELOOK_MS later: gone by then, a delete; still held (a command keeping its delete pending), there outside the folder (the delete cleared after the first look), no name or an error: moved out', () => {
+  it('looked for again RELOOK_MS later: gone by then, a delete; there outside the folder (the delete cleared after the first look) or an error: moved out, saying what was found; still held (delete pending, no name, $Deleted): waits again, then moved past RELOOK_PATIENCE_MS', () => {
     const relooks = new Relooks()
     const state = new Map<bigint, Existence>()
     const looks: bigint[] = []
@@ -1142,9 +1142,28 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(relooks.decide(1000 + RELOOK_MS - 1, { exists, inside, budget })).toEqual({ moved: [], lookups: 0 })
     expect(looks).toEqual([])
     const decided = relooks.decide(1000 + RELOOK_MS, { exists, inside, budget })
-    expect(decided).toEqual({ moved: ['kept-pending.txt', 'cleared.txt', 'nameless.txt', 'odd.txt', 'still-posix.txt'], lookups: 7 })
-    expect(relooks.size).toBe(0)
+    expect(decided).toEqual({ moved: ['cleared.txt', 'odd.txt'], movedWhy: ['looked for again 1.5 s after the first look: a name outside it', 'looked for again 1.5 s after the first look: its names could not be read'], lookups: 7 })
     expect(budget.left).toBe(93)
+    // Still deleted but held: they wait again, RELOOK_MS at a time, until RELOOK_PATIENCE_MS after the first look.
+    expect(relooks.size).toBe(3)
+    expect(relooks.nextDue()).toBe(1000 + 2 * RELOOK_MS)
+    let at = 1000 + RELOOK_MS
+    const later: string[] = []
+    const why: string[] = []
+    while (relooks.size > 0) {
+      at = relooks.nextDue() as number
+      const each = relooks.decide(at, { exists, inside, budget })
+      later.push(...each.moved)
+      why.push(...(each.movedWhy ?? []))
+    }
+    expect(later).toEqual(['kept-pending.txt', 'nameless.txt', 'still-posix.txt'])
+    expect(at - 1000).toBeLessThanOrEqual(RELOOK_PATIENCE_MS)
+    expect(at - 1000).toBeGreaterThan(RELOOK_PATIENCE_MS - RELOOK_MS)
+    expect(why).toEqual([
+      'looked for again 30.0 s after the first look: Windows error 5',
+      'looked for again 30.0 s after the first look: no name left: deleted, still held open',
+      'looked for again 30.0 s after the first look: its one name in $Extend\\$Deleted: deleted, still held open',
+    ])
   })
 
   it('looks again are bounded: in the order they are due, every one at once with `all`, out of the lookups budget (none left: moved, not looked for), at most RELOOKS_MOST waiting', () => {
@@ -1161,7 +1180,7 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(relooks.decide(100, { exists, inside: () => true, budget: { left: 10 } })).toEqual({ moved: [], lookups: 1 })
     expect(looks).toEqual([1n])
     const empty = { left: 1 }
-    expect(relooks.decide(100, { exists, inside: () => true, budget: empty, all: true })).toEqual({ moved: ['c'], lookups: 1 })
+    expect(relooks.decide(100, { exists, inside: () => true, budget: empty, all: true })).toEqual({ moved: ['c'], movedWhy: ['not looked for again: the budget for looks was spent'], lookups: 1 })
     expect(looks).toEqual([1n, 2n])
     expect(empty.left).toBe(0)
     expect(relooks.nextDue()).toBeUndefined()
@@ -1171,6 +1190,114 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
     expect(RELOOK_MS).toBeGreaterThanOrEqual(1000)
     expect(RELOOK_MS).toBeLessThan(MOVE_SETTLE_MS)
     expect(RELOOKS_MOST).toBeLessThanOrEqual(10_000)
+  })
+
+  describe('patience for an object deleted and still held (security review 8, F-R8-ROTATE-1: an indexer or Defender holding an editor\'s old file past RELOOK_MS on Windows 11)', () => {
+    const inside = (path: string): boolean => insideFolder(ROOT, path)
+
+    it('still held at the look again, gone at the third look: nothing moved (a delete), no renewal', () => {
+      const relooks = new Relooks()
+      const looks: string[] = []
+      let held = 2
+      const exists = (): Existence => (looks.push('look'), held-- > 0 ? { state: 'unknown', why: 'its delete is pending (another program holds it open)', again: true } : { state: 'gone' })
+      relooks.add(1n, 'edited.txt', 0)
+      expect(relooks.decide(RELOOK_MS, { exists, inside, budget: { left: 10 } })).toEqual({ moved: [], lookups: 1 })
+      expect(relooks.size).toBe(1)
+      expect(relooks.nextDue()).toBe(2 * RELOOK_MS)
+      expect(relooks.decide(2 * RELOOK_MS, { exists, inside, budget: { left: 10 } })).toEqual({ moved: [], lookups: 1 })
+      expect(relooks.decide(3 * RELOOK_MS, { exists, inside, budget: { left: 10 } })).toEqual({ moved: [], lookups: 1 })
+      expect(relooks.size).toBe(0)
+      expect(looks).toHaveLength(3)
+    })
+
+    it('still held past RELOOK_PATIENCE_MS: moved out, saying what the last look found; the patience counts from the first look, and leaving again keeps it', () => {
+      const relooks = new Relooks({ delayMs: 100, patienceMs: 350 })
+      const exists = (): Existence => ({ state: 'names', names: [] })
+      relooks.add(1n, 'held.txt', 0)
+      // Leaving again keeps its first time.
+      relooks.add(1n, 'held.txt', 50)
+      const budget = { left: 10 }
+      expect(relooks.decide(100, { exists, inside, budget }).moved).toEqual([])
+      expect(relooks.decide(200, { exists, inside, budget }).moved).toEqual([])
+      expect(relooks.decide(300, { exists, inside, budget })).toEqual({ moved: ['held.txt'], movedWhy: ['looked for again 300 ms after the first look: no name left: deleted, still held open'], lookups: 1 })
+      expect(relooks.size).toBe(0)
+      expect(RELOOK_PATIENCE_MS).toBe(30_000)
+    })
+
+    it('a name outside the folder, or an error that does not pass, at the look again: moved at once, no patience', () => {
+      const relooks = new Relooks()
+      const found = new Map<bigint, Existence>([[1n, { state: 'names', names: ['C:\\Users\\you\\outside\\x.txt'] }], [2n, { state: 'unknown', why: 'Windows error 1117' }], [3n, { state: 'names', names: [`${ROOT}\\a`, 'D:\\b', 'E:\\c'] }]])
+      relooks.add(1n, 'x.txt', 0)
+      relooks.add(2n, 'y.txt', 0)
+      relooks.add(3n, 'z.txt', 0)
+      const decided = relooks.decide(RELOOK_MS, { exists: (id) => found.get(id) as Existence, inside, budget: { left: 10 } })
+      expect(decided.moved).toEqual(['x.txt', 'y.txt', 'z.txt'])
+      expect(decided.movedWhy).toEqual(['looked for again 1.5 s after the first look: a name outside it', 'looked for again 1.5 s after the first look: Windows error 1117', 'looked for again 1.5 s after the first look: a name outside it, of its 3'])
+      expect(relooks.size).toBe(0)
+    })
+
+    it('with `all` (a drain\'s deadline) or the budget spent, a held one is moved at once, saying so', () => {
+      const relooks = new Relooks()
+      const exists = (): Existence => ({ state: 'unknown', why: 'Windows error 5', again: true })
+      relooks.add(1n, 'a.txt', 0)
+      expect(relooks.decide(10, { exists, inside, budget: { left: 10 }, all: true })).toEqual({ moved: ['a.txt'], movedWhy: ['looked for again 10 ms after the first look: Windows error 5'], lookups: 1 })
+      relooks.add(2n, 'b.txt', 0)
+      expect(relooks.decide(RELOOK_MS, { exists, inside, budget: { left: 10 } }).moved).toEqual([])
+      expect(relooks.decide(2 * RELOOK_MS, { exists, inside, budget: { left: 0 } })).toEqual({ moved: ['b.txt'], movedWhy: ['not looked for again: the budget for looks was spent'], lookups: 0 })
+    })
+
+    it('one waiting again keeps the order they are due: it does not hold up one due before it, and one added with an earlier time goes before it', () => {
+      const relooks = new Relooks({ delayMs: 100 })
+      const held = new Set([1n])
+      const looks: bigint[] = []
+      const exists = (id: bigint): Existence => (looks.push(id), held.has(id) ? { state: 'unknown', why: 'Windows error 5', again: true } : { state: 'gone' })
+      relooks.add(1n, 'held.txt', 0)
+      relooks.add(2n, 'other.txt', 80)
+      // held.txt waits again, due at 200; other.txt is due at 180, before it.
+      expect(relooks.decide(100, { exists, inside, budget: { left: 10 } }).moved).toEqual([])
+      expect(relooks.nextDue()).toBe(180)
+      expect(relooks.decide(180, { exists, inside, budget: { left: 10 } }).moved).toEqual([])
+      expect(looks).toEqual([1n, 2n])
+      // A clock that went back (one added with an earlier time) is put where it falls, not behind held.txt.
+      relooks.add(3n, 'early.txt', 50)
+      expect(relooks.nextDue()).toBe(150)
+      held.clear()
+      expect(relooks.decide(150, { exists, inside, budget: { left: 10 } }).lookups).toBe(1)
+      expect(looks).toEqual([1n, 2n, 3n])
+      expect(relooks.nextDue()).toBe(200)
+    })
+
+    it("through RelookWatch: the watch's timer keeps looking while it is held, and a drain ('wait') decides it at its deadline at once, with what was found told to `moved`", async () => {
+      const clock = { now: 0 }
+      const told: [string, string | undefined][] = []
+      let held = true
+      const watch = new RelookWatch({
+        delayMs: 1000,
+        now: () => clock.now,
+        sleep: async (ms) => void (clock.now += ms),
+        round: () => ({ exists: () => (held ? { state: 'unknown', why: 'its delete is pending (another program holds it open)', again: true } : { state: 'gone' }), inside, budget: { left: 100 } }),
+        moved: (path, why) => void told.push([path, why]),
+        undecided: () => undefined,
+      })
+      watch.defer([{ fileId: 1n, name: 'edited.txt' }])
+      for (clock.now = 1000; clock.now <= 5000; clock.now += 1000) watch.due(false)
+      expect(told).toEqual([])
+      expect(watch.undecided).toBe(1)
+      // Let go: the timer's next look finds it gone (a delete).
+      held = false
+      watch.due(false)
+      expect(told).toEqual([])
+      expect(watch.undecided).toBe(0)
+      // Held again, and a session starts: its drain decides it at its deadline, moved, saying why.
+      held = true
+      clock.now = 10_000
+      watch.defer([{ fileId: 2n, name: 'kept.txt' }])
+      clock.now = 10_500
+      await watch.drain(async () => undefined)
+      expect(clock.now).toBe(11_500)
+      expect(told).toEqual([['kept.txt', 'looked for again 1.5 s after the first look: its delete is pending (another program holds it open)']])
+      expect(watch.undecided).toBe(0)
+    })
   })
 
   it("$Extend\\$Deleted counts only at a volume's root (a drive letter's, a volume GUID's, or where the folder's volume is mounted), in every form Windows gives a path back; a folder of that name elsewhere is any other (adversarial L1)", () => {
@@ -1213,7 +1340,7 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
       return { watch, clock, told, held }
     }
 
-    it('waits for each until it is due, then decides it: let go by then, nothing; still held, moved', async () => {
+    it("waits for each until it is due, then decides it: let go by then, nothing; still held, waiting again, and moved at the drain's deadline", async () => {
       const { watch, clock, told, held } = make()
       watch.defer([{ fileId: 1n, name: 'gone.txt' }, { fileId: 2n, name: 'held.txt' }])
       held.add(2n)
@@ -1221,11 +1348,13 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
       clock.now = 300
       let reads = 0
       await watch.drain(async () => void (reads += 1))
-      expect(told.slept).toEqual([700])
+      // Due at 1000: gone.txt gone; held.txt still held, so it waits again (due at 2000), and the drain's deadline
+      // (1300) decides it at once: moved.
+      expect(told.slept).toEqual([700, 300])
       expect(told.moved).toEqual(['held.txt'])
       expect(watch.undecided).toBe(0)
-      expect(told.spent).toBe(2)
-      expect(reads).toBe(2)
+      expect(told.spent).toBe(3)
+      expect(reads).toBe(3)
     })
 
     it('a drain ends at its deadline: what left during it is looked for at once then (moved unless gone already), so a flood cannot keep a session waiting', async () => {
@@ -1424,7 +1553,7 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
       expect(relooks.add(1n, 'out', 0)).toBe(true)
       expect(relooks.add(1n, 'in', 0, true)).toBe(true)
       expect(relooks.size).toBe(2)
-      expect(relooks.decide(10, { exists: () => ({ state: 'names', names: ['C:\\elsewhere\\out'] }), inside: (path) => insideFolder(ROOT, path), budget: { left: 10 } })).toEqual({ moved: ['out'], arrived: [{ name: 'in', protectedHere: false }], lookups: 1 })
+      expect(relooks.decide(10, { exists: () => ({ state: 'names', names: ['C:\\elsewhere\\out'] }), inside: (path) => insideFolder(ROOT, path), budget: { left: 10 } })).toEqual({ moved: ['out'], movedWhy: ['looked for again 10 ms after the first look: a name outside it'], arrived: [{ name: 'in', protectedHere: false }], lookups: 1 })
     })
   })
 
@@ -1658,6 +1787,17 @@ describe('renewal for what is moved out, and nothing for deletes (F-R5-ROTATE-1)
     clock += 60 * 60_000
     await access.rotateIdle()
     expect(generation(access)).toBe(two)
+    access.close()
+  })
+
+  it("the log line of a move out says what the watch's look found (F-R8-ROTATE-1), the path relative as before", async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access, watches, logs } = keeper(backend, { runningCommands: async () => [] })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.stopped(PROJECT, 's1')
+    watches.events(PROJECT)?.moved('edited.txt', 'looked for again 30.0 s after the first look: its delete is pending (another program holds it open)')
+    expect(logs).toContain(`windows access: ${PROJECT}: edited.txt was moved out of it (looked for again 30.0 s after the first look: its delete is pending (another program holds it open)), so its permissions are renewed again (before its next session's commands run, at the latest)`)
     access.close()
   })
 

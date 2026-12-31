@@ -76,8 +76,9 @@
 // works there is renewed away before the next session's commands run. A plain delete never renews a folder; a delete
 // to the Recycle Bin is a move, and a flood of deletes counts as one. One of a file another program still holds open (an
 // antivirus, an indexer: Windows says the delete is pending, or the file has no name left) is looked for again
-// RELOOK_MS later (move-watch.ts Relooks): gone by then, a delete; still held, or there under a name outside the
-// folder, a move. Everything that left before a session's start was drained is decided before its commands start
+// RELOOK_MS later (move-watch.ts Relooks): gone by then, a delete; there under a name outside the folder, a move;
+// still held, looked for again each RELOOK_MS until RELOOK_PATIENCE_MS, then a move (and at a session's start or end
+// at once, a move: the drain below). The log line of a move out says what the look found. Everything that left before a session's start was drained is decided before its commands start
 // (#drain, the one drain there that waits: RELOOK_MS at most), and counts as moved where it cannot be. A command can
 // make the folder due after its turn this way (moving its own file to its temporary folder):
 // that costs a renewal in the background, which the next turn waits for only if it starts before it is done. Never
@@ -1213,7 +1214,7 @@ export class WindowsProjectAccess {
     }
     try {
       state.watch = open(state.real, {
-        moved: (path) => this.#moved(state, path, `${path.slice(0, 200)} was moved out of it`),
+        moved: (path, why) => this.#moved(state, path, `${path.slice(0, 200)} was moved out of it${why === undefined ? '' : ` (${why.slice(0, 300)})`}`),
         arrived: (path, protectedHere) => {
           this.#moved(state, path, `${path.slice(0, 200)} came into it with permissions of its own (moved in from elsewhere)`)
           // Into a recorded project inside this one: that one is due too (what Windows carries down from here stops at

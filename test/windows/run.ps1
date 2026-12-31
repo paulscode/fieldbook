@@ -682,7 +682,7 @@ if ($live) {
   $t4TurnResult = @(Get-Content -LiteralPath (Join-Path $t4 't4-turn-results.txt') -ErrorAction SilentlyContinue)
   if ($t4TurnResult.Count -ne 1 -or $t4TurnResult[0] -notlike 'refused *') { Fail "T4: the next session's command was not refused a file moved out during the turn before ($($t4TurnResult -join '; '))" }
   $t4TurnLog = Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue
-  if ($t4TurnLog -notmatch [regex]::Escape("$t4") + ': during-turn\.txt was moved out of it, so its permissions are renewed once the session there ends') { Fail 'T4: the supervisor did not say it saw the move out during the turn' }
+  if ($t4TurnLog -notmatch [regex]::Escape("$t4") + ': during-turn\.txt was moved out of it( \(.*\))?, so its permissions are renewed once the session there ends') { Fail 'T4: the supervisor did not say it saw the move out during the turn' }
   if ($t4During -eq $t4Before) { Fail 'T4: the folder was not renewed after the turn during which a file was moved out of it' }
   Note "T4 (moved out during a turn): $(if ($t4During -ne $t4Before) { 'renewed after the turn ended' } else { 'NOT renewed after the turn' }); the next session's command $($t4TurnResult -join '; ')"
   # Moved inside the folder into a protected path while idle (a project file into .git\hooks keeps the project's

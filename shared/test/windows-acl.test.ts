@@ -2535,7 +2535,8 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     const unknown: string[] = []
     const names = new Map<bigint, string>()
     const said = new Map<string, string[]>()
-    const watch = watchMoves(KOFFI as string, project, { moved: (path) => void moved.push(path), unknown: (why) => void unknown.push(why), failed: (why) => void unknown.push(`failed: ${why}`) }, {
+    const whys: string[] = []
+    const watch = watchMoves(KOFFI as string, project, { moved: (path, why) => void (moved.push(path), whys.push(why ?? '')), unknown: (why) => void unknown.push(why), failed: (why) => void unknown.push(`failed: ${why}`) }, {
       pollMs: 60_000,
       raw: (changes) => {
         for (const change of changes) if (change.action === 2 || change.action === 4) names.set(change.fileId, change.name)
@@ -2606,7 +2607,8 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect(unknown).toEqual([])
 
     // Held through the look again (as a command could keep a file it moved out delete pending): moved by the look
-    // again itself (not by an error), and the drain that decides it ends within RELOOK_MS of its start (and a little).
+    // again itself (not by an error), and the drain that decides it ends within RELOOK_MS of its start (and a little):
+    // its deadline decides it at once, whatever patience it had left (RELOOK_PATIENCE_MS).
     made('kept.txt')
     holder = openSync(join(project, 'kept.txt'), 'r')
     rmSync(join(project, 'kept.txt'))
@@ -2635,7 +2637,8 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect(moved).toEqual([])
     expect(unknown).toEqual([])
     expect(watch.undecided).toBe(0)
-    // And held through the look again, unelevated: moved.
+    // And held through the look again, unelevated: still deleted and held, so it waits again (RELOOK_PATIENCE_MS, F-R8-
+    // ROTATE-1), and a drain (a session's start) decides it at once while it is held: moved, saying what was found.
     made('unelevated-kept.txt')
     holder = openSync(join(project, 'unelevated-kept.txt'), 'r')
     rmSync(join(project, 'unelevated-kept.txt'))
@@ -2643,10 +2646,14 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     expect(watch.undecided).toBe(1)
     await new Promise((resolve) => setTimeout(resolve, 1_800))
     check(true)
+    expect(moved).toEqual([])
+    expect(watch.undecided).toBe(1)
+    await drained()
     closeSync(holder)
     expect(moved).toEqual(['unelevated-kept.txt'])
+    expect(whys.at(-1)).toMatch(/^looked for again /)
     expect(unknown).toEqual([])
-    results.push(`which check said what (first look, look again): ${[...said].map(([name, looks]) => `${name}: ${looks.join(' / ')}`).join('; ')}`)
+    results.push(`which check said what (first look, look again): ${[...said].map(([name, looks]) => `${name}: ${looks.join(' / ')}`).join('; ')}; moved out with: ${whys.join(' / ')}`)
     console.log(`move watch, looked for again: ${results.join('; ')}`)
     watch.close()
   }, 60_000)

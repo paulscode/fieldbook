@@ -225,9 +225,12 @@ What is different on Windows:
   thousands of files go at once (an install) Fieldbook cannot look at each and counts that as a move too. A file
   deleted or saved over while another program still has it open (an antivirus scanning new files, an indexer) is still
   there for a moment: Fieldbook looks for it again about two seconds later, and counts it as deleted only if it is
-  gone by then, or as nothing if every name of it is back inside the folder; one still held open then (or there under
-  another name outside the folder) counts as moved. The same goes for a file that comes into the folder and cannot be
-  opened (on Windows Server 2019, a file whose delete is still pending cannot be: an editor's save over a file another
+  gone by then, or as nothing if every name of it is back inside the folder; one there under another name outside the
+  folder counts as moved. One still held open then is looked for again every second and a half for up to half a
+  minute (an indexer or Defender can hold a file just saved over that long), and counts as moved if it is still held
+  after that, or when a turn starts or ends in the folder first. When something counts as moved, the agent's log says
+  what Fieldbook found (a name outside the folder, a delete still pending, a Windows error). A file that comes into
+  the folder and cannot be opened is looked at again once (on Windows Server 2019, a file whose delete is still pending cannot be: an editor's save over a file another
   program holds can leave one): Fieldbook looks at it again about two seconds later, and it counts as moved in (a
   renewal) unless it is gone or has the folder's permissions by then; under `.git` or another protected name it is not
   waited for, and gets its deny at once. A turn

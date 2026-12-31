@@ -1204,8 +1204,12 @@ export interface NestedProject {
 
 /** What a folder's watch tells (watchMoves). */
 export interface MoveEvents {
-  /** An object whose name left the folder (relative to it) is still on the volume under a name outside it. */
-  moved(path: string): void
+  /**
+   * An object whose name left the folder (relative to it) is still on the volume under a name outside it, or could not
+   * be told (taken as moved out). `why`: what looking for it found (a name outside it, a delete pending, no name left,
+   * a Windows error, the budget spent...), for the log; never a name outside the folder.
+   */
+  moved(path: string, why?: string): void
   /**
    * An object came into the folder (relative to it) with permissions other than the folder gives (inheritsHere: moved
    * in from elsewhere, or given entries of its own), or to a name under a protected path (`protectedHere`, by the object's own names: its deny to be given now).
@@ -1488,7 +1492,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
       folders = new Map()
       return { exists: lookup, inside: (path) => insideFolder(final as string, path), budget, deletedArea, arrival }
     },
-    moved: (path) => events.moved(path),
+    moved: (path, why) => events.moved(path, why),
     arrived: (path, protectedHere) => events.arrived?.(path, protectedHere),
     undecided: (why) => (events.undecided === undefined ? events.unknown(why) : events.undecided(why)),
     // A renewal is due and none has begun (one begun takes what is due first): it begins after now, and covers them.
@@ -1596,7 +1600,7 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         const region = nested.length === 0 ? undefined : (name: string): string => deepestNested(nested, [win32.join(final as string, name)])?.root ?? ''
         const outcome = classifyChanges(looked, { exists: lookup, inside: (path) => insideFolder(final as string, path), budget, arrivalBudget, guardedBudget, arrival, region, relook: true, deletedArea, ...(events.protectedName === undefined ? {} : { protectedName: events.protectedName }) })
         cost.lookups += outcome.lookups
-        for (const path of outcome.moved) events.moved(path)
+        outcome.moved.forEach((path, index) => events.moved(path, outcome.movedWhy?.[index]))
         relooks.defer(outcome.deferred ?? [])
         relooks.deferArrivals(outcome.deferredArrivals ?? [])
         for (const path of outcome.arrived) events.arrived?.(path, outcome.protectedArrivals?.includes(path) === true)
