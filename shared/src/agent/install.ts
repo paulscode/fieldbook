@@ -102,12 +102,11 @@ export const DSH_DOWNLOAD = 'about 160 MB to download, under 1 GB on disk, under
  * (tarball-install.ts) takes 30 to 42 s for them on GitHub's runners, the download 2 to 5 s of it (CI 52562901576,
  * 52567418491, Defender off there), where npm ci took 5 to 7.5 minutes; the list of its files, their stats and the
  * sandbox's read access add under 10 s. With Defender looking at each file, and over a slower line (229 MB on Windows),
- * it takes longer: npm ci
- * took 3.5 minutes on a Windows Server 2019 VM with Defender on (the owner's run, 2026-12-29), where the installer has
- * not been measured yet. So it says one to four minutes there.
+ * it takes longer: on a Windows Server 2019 VM with Defender on (the owner's run, 2026-12-29), the installer took
+ * 194 s, 152 to 155 s of it unpacking, where npm ci took 3.5 minutes. So it says two to five minutes there.
  */
 export function dshDownload(platform: NodeJS.Platform = process.platform): string {
-  return platform === 'win32' ? 'about 230 MB to download, under 1 GB on disk, one to four minutes' : DSH_DOWNLOAD
+  return platform === 'win32' ? 'about 230 MB to download, under 1 GB on disk, two to five minutes' : DSH_DOWNLOAD
 }
 
 /**

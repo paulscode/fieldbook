@@ -29,8 +29,8 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   so and installs with `npm ci` as before; `FIELDBOOK_DSH_INSTALLER=npm` always does. A proxy is followed as npm
   follows it (`https-proxy`, `proxy`, `HTTPS_PROXY`, `NO_PROXY`). The tarballs are kept in Fieldbook's cache folder,
   only the current pin's, checked again each time they are used, and uninstall removes them. Windows' estimate is now
-  one to four minutes (it was four to eight); the upper end is not yet measured with Defender on (npm ci took 3.5
-  minutes on a Windows Server 2019 VM with it). Elsewhere it is now under a minute (it was about two). Found on the way: the tar library npm uses writes each file under
+  two to five minutes (it was four to eight): on a Windows Server 2019 VM with Defender on, my installer took 3.2
+  minutes, 2.5 of them unpacking while Defender looked at each file, where npm ci took 3.5. Elsewhere it is now under a minute (it was about two). Found on the way: the tar library npm uses writes each file under
   512 KB on Windows through a file mapping, which libuv flushes to disk at each write; written that way, my installer's
   unpacking took 210 to 363 s on CI, and written plainly, 24 to 46 s.
 - **Faster checks and installs on Windows:** setup run again and doctor tell that DeepSeek Harness is whole by each

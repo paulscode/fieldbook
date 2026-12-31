@@ -139,8 +139,8 @@ describe('the first run: installing', () => {
     expect(firstRun.view().install.doing).toBeUndefined()
   })
 
-  it('says how long the install takes on this system: one to four minutes on Windows, under one elsewhere', async () => {
-    for (const [platform, size, minutes] of [['win32', 'about 230 MB', 'one to four minutes'], ['linux', 'about 160 MB', 'under a minute']] as const) {
+  it('says how long the install takes on this system: two to five minutes on Windows, under one elsewhere', async () => {
+    for (const [platform, size, minutes] of [['win32', 'about 230 MB', 'two to five minutes'], ['linux', 'about 160 MB', 'under a minute']] as const) {
       const { firstRun, runs } = setup({ platform })
       expect(firstRun.view().install.where.size).toMatch(new RegExp(`${minutes}$`))
       const installing = firstRun.install()
