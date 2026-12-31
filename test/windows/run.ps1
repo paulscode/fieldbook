@@ -964,7 +964,19 @@ else {
 [IO.File]::WriteAllLines((Join-Path (Get-Location) 'policy-result.txt'), $r)
 '@
   $psShellKey = 'SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell'
-  $psMachineConfig = Join-Path $PSHOME 'powershell.config.json'
+  # PowerShell 7's machine policy is in the powershell.config.json of the pwsh the command runs: dsh picks it by the
+  # person's PATH, which need not be this one (a pwsh installed in Program Files, on the machine's PATH, while this test
+  # runs in another: found on the owner's Server 2019 run, 2026-12-31). Each set-up is written into every PowerShell 7
+  # found: this one's and each pwsh.exe (with pwsh.dll beside it) on the person's and the machine's PATH.
+  $psHomes = [Collections.Generic.List[string]]::new()
+  $psHomes.Add($PSHOME)
+  foreach ($psPathEntry in (([Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')) -split ';')) {
+    if ([string]::IsNullOrWhiteSpace($psPathEntry)) { continue }
+    $psFolder = [Environment]::ExpandEnvironmentVariables($psPathEntry).TrimEnd('\')
+    if ((Test-Path -LiteralPath (Join-Path $psFolder 'pwsh.exe') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $psFolder 'pwsh.dll') -PathType Leaf) -and -not ($psHomes | Where-Object { $_.TrimEnd('\') -ieq $psFolder })) { $psHomes.Add($psFolder) }
+  }
+  $psMachineConfigs = @($psHomes | ForEach-Object { Join-Path $_ 'powershell.config.json' })
+  Note "F-PS1-POLICY: PowerShell 7's machine policy set in $($psMachineConfigs -join ', ')"
   $psUserFolder = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell'
   $psUserConfig = Join-Path $psUserFolder 'powershell.config.json'
   function PsSaveValue([Microsoft.Win32.RegistryKey]$Hive) {
@@ -991,7 +1003,8 @@ else {
   }
   $psSavedLm = PsSaveValue ([Microsoft.Win32.Registry]::LocalMachine)
   $psSavedCu = PsSaveValue ([Microsoft.Win32.Registry]::CurrentUser)
-  $psSavedMachineConfig = PsReadFile $psMachineConfig
+  $psSavedMachineConfigs = @{}
+  foreach ($psConfig in $psMachineConfigs) { $psSavedMachineConfigs[$psConfig] = PsReadFile $psConfig }
   $psSavedUserConfig = PsReadFile $psUserConfig
   $psUserFolderMade = -not (Test-Path -LiteralPath $psUserFolder)
   $psDisabled = '*running scripts is disabled*'
@@ -1005,7 +1018,7 @@ else {
     try {
       PsSetValue ([Microsoft.Win32.Registry]::LocalMachine) (PsPolicyValue $psSetup.lm)
       PsSetValue ([Microsoft.Win32.Registry]::CurrentUser) (PsPolicyValue $psSetup.cu)
-      PsWriteConfig $psMachineConfig $psSavedMachineConfig $psSetup.pwshLm
+      foreach ($psConfig in $psMachineConfigs) { PsWriteConfig $psConfig $psSavedMachineConfigs[$psConfig] $psSetup.pwshLm }
       if ($psSetup.pwshCu -ne '') { New-Item -ItemType Directory -Force -Path $psUserFolder | Out-Null }
       PsWriteConfig $psUserConfig $psSavedUserConfig $psSetup.pwshCu
       Remove-Item -LiteralPath $psResult -Force -ErrorAction SilentlyContinue
@@ -1028,7 +1041,7 @@ else {
     } finally {
       try { PsSetValue ([Microsoft.Win32.Registry]::LocalMachine) $psSavedLm } catch { Fail "F-PS1-POLICY: could not put Windows PowerShell's machine policy back ($($_.Exception.Message))" }
       try { PsSetValue ([Microsoft.Win32.Registry]::CurrentUser) $psSavedCu } catch { Fail "F-PS1-POLICY: could not put Windows PowerShell's CurrentUser policy back ($($_.Exception.Message))" }
-      try { PsWriteConfig $psMachineConfig $psSavedMachineConfig '' } catch { Fail "F-PS1-POLICY: could not put PowerShell 7's machine policy back ($($_.Exception.Message))" }
+      foreach ($psConfig in $psMachineConfigs) { try { PsWriteConfig $psConfig $psSavedMachineConfigs[$psConfig] '' } catch { Fail "F-PS1-POLICY: could not put PowerShell 7's machine policy back in $psConfig ($($_.Exception.Message))" } }
       try { PsWriteConfig $psUserConfig $psSavedUserConfig '' } catch { Fail "F-PS1-POLICY: could not put PowerShell 7's CurrentUser policy back ($($_.Exception.Message))" }
     }
   }
