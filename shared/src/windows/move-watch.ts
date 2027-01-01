@@ -21,10 +21,10 @@
 // long as it has waited so far, RELOOK_MS to four times it), until RELOOK_PATIENCE_MS after its first look (another program can hold a
 // file just saved over for longer than RELOOK_MS: on Windows 11, an editor's save while idle was taken for a move out,
 // security review 8, F-R8-ROTATE-1); anything else (still there under a name outside the folder, an error that does
-// not pass, the budget spent, still held past the patience), moved out. Never taken as deleted while it is still held,
-// but for one case: a command could set a classic delete pending on a file it moved out just as it is looked for, and
-// clear it after, and the file would stay outside, still writable by its project's SID; so the patience ends in a move
-// out, never in a delete. The one case (acl-native.ts exists()): a file deleted with POSIX semantics, no name left but
+// not pass, the budget spent, still held past the patience), moved out. Never taken as deleted while it is still held
+// (a command could set a classic delete pending on a file it moved out just as it is looked for, and clear it after,
+// and the file would stay outside, still writable by its project's SID), so the patience ends in a move out, never in
+// a delete. One exception (acl-native.ts exists()): a file deleted with POSIX semantics, no name left but
 // its one in $Extend\$Deleted, which no handle, held or opened anew, can rename or link out or undelete (measured,
 // F-R8-ROTATE-1): gone at once. A classic delete pending cleared meanwhile shows the file's name outside (moved,
 // at once). The patience adds no exposure: while no session runs there, no command runs that could write what
@@ -343,6 +343,15 @@ function seconds(ms: number): string {
  * in a folder: GetVolumePathNameW's). Only there: `$Extend` is reserved at a volume's root alone, and a folder of that
  * name elsewhere is any other folder.
  */
+export function inDeletedArea(path: string, volumeRoots: readonly string[] = []): boolean {
+  const plain = (each: string): string => each.replace(/\//g, '\\').replace(/^\\\\\?\\/, '').toLowerCase()
+  const it = plain(path)
+  const roots = volumeRoots.map((root) => plain(root).replace(/\\*$/, '\\'))
+  const own = /^(?:[a-z]:|volume\{[^}\\]+\})\\/.exec(it)
+  if (own !== null) roots.push(own[0])
+  return roots.some((root) => it.startsWith(`${root}$extend\\$deleted\\`))
+}
+
 /**
  * Whether a file whose delete is pending, as read from a handle to it, was deleted with POSIX semantics and can never
  * come back (acl-native.ts exists(), F-R8-ROTATE-1): not a folder, NumberOfLinks 0, its path in its volume's
@@ -356,15 +365,6 @@ export function goneForGood(file: { readonly links: number; readonly directory: 
   if (only === undefined || only === '') return false
   const leaf = file.path.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) ?? ''
   return only.toLowerCase() === leaf.toLowerCase()
-}
-
-export function inDeletedArea(path: string, volumeRoots: readonly string[] = []): boolean {
-  const plain = (each: string): string => each.replace(/\//g, '\\').replace(/^\\\\\?\\/, '').toLowerCase()
-  const it = plain(path)
-  const roots = volumeRoots.map((root) => plain(root).replace(/\\*$/, '\\'))
-  const own = /^(?:[a-z]:|volume\{[^}\\]+\})\\/.exec(it)
-  if (own !== null) roots.push(own[0])
-  return roots.some((root) => it.startsWith(`${root}$extend\\$deleted\\`))
 }
 
 /** One waiting to be looked at again (Relooks). */

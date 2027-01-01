@@ -356,7 +356,7 @@ public static class T4Holders {
     try {
       FID f = new FID(); f.dwSize = 24; f.Type = 0; f.Id = id;
       mine = OpenFileById(v, ref f, 0x80, 7, IntPtr.Zero, 0x02200000);
-      if (mine == BAD) return "scan: gone";
+      if (mine == BAD) { int error = Marshal.GetLastWin32Error(); return "scan: not made, the file not opened by its ID (error " + error + ")"; }
       int length = 1 << 24, needed; IntPtr table = IntPtr.Zero;
       for (int tries = 0; ; tries++) {
         table = Marshal.AllocHGlobal(length);
@@ -376,27 +376,38 @@ public static class T4Holders {
         }
         if (fileType == 0) return "scan: own handle not found";
         List<string> found = new List<string>();
+        List<string> unopened = new List<string>();
         Dictionary<long, IntPtr> processes = new Dictionary<long, IntPtr>();
-        int asked = 0;
-        for (long i = 0; i < count; i++) {
-          IntPtr e = new IntPtr(table.ToInt64() + 16 + i * 40);
-          long pid = Marshal.ReadInt64(e, 8);
-          if (pid == self || (ushort)Marshal.ReadInt16(e, 30) != fileType) continue;
-          IntPtr process;
-          if (!processes.TryGetValue(pid, out process)) { process = OpenProcess(0x40, false, (int)pid); processes[pid] = process; }
-          if (process == IntPtr.Zero) continue;
-          IntPtr dup;
-          if (!DuplicateHandle(process, new IntPtr(Marshal.ReadInt64(e, 16)), GetCurrentProcess(), out dup, 0, false, 2)) continue;
-          try {
-            if (GetFileType(dup) != 1) continue;
-            asked++;
+        int asked = 0, timedOut = 0;
+        bool stopped = false;
+        try {
+          for (long i = 0; i < count; i++) {
+            IntPtr e = new IntPtr(table.ToInt64() + 16 + i * 40);
+            long pid = Marshal.ReadInt64(e, 8);
+            if (pid == self || (ushort)Marshal.ReadInt16(e, 30) != fileType) continue;
+            IntPtr process;
+            if (!processes.TryGetValue(pid, out process)) {
+              process = OpenProcess(0x40, false, (int)pid);
+              processes[pid] = process;
+              if (process == IntPtr.Zero) unopened.Add(pid.ToString());
+            }
+            if (process == IntPtr.Zero) continue;
+            IntPtr dup;
+            if (!DuplicateHandle(process, new IntPtr(Marshal.ReadInt64(e, 16)), GetCurrentProcess(), out dup, 0, false, 2)) continue;
+            // Asked on a thread of its own, 100 ms at most (a folder's handle with a synchronous ReadDirectoryChangesW
+            // pending blocks every query until the folder changes); one that does not answer is left, with its handle.
+            long answer = -2;
             IntPtr d = dup;
-            Task<long> look = Task.Run(() => InternalId(d));
-            if (look.Wait(100) && look.Result == id) found.Add(pid + ":0x" + ((uint)Marshal.ReadInt32(e, 24)).ToString("x"));
-          } finally { CloseHandle(dup); }
-        }
-        foreach (IntPtr process in processes.Values) if (process != IntPtr.Zero) CloseHandle(process);
-        return "scan of " + asked + " disk-file handles: " + (found.Count == 0 ? "none to it" : string.Join(",", found.ToArray()));
+            System.Threading.Thread look = new System.Threading.Thread(() => { answer = GetFileType(d) == 1 ? InternalId(d) : -3; CloseHandle(d); });
+            look.IsBackground = true;
+            look.Start();
+            if (!look.Join(100)) { timedOut++; if (timedOut >= 5) { stopped = true; break; } continue; }
+            if (answer == -3) continue;
+            asked++;
+            if (answer == id) found.Add(pid + ":0x" + ((uint)Marshal.ReadInt32(e, 24)).ToString("x"));
+          }
+        } finally { foreach (IntPtr process in processes.Values) if (process != IntPtr.Zero) CloseHandle(process); }
+        return "scan of " + asked + " disk-file handles" + (stopped ? " (stopped: 5 did not answer)" : timedOut > 0 ? " (" + timedOut + " did not answer)" : "") + (unopened.Count > 0 ? " (processes not opened: " + string.Join(",", unopened.ToArray()) + ")" : "") + ": " + (found.Count == 0 ? "none to it" : string.Join(",", found.ToArray()));
       } finally { Marshal.FreeHGlobal(table); }
     } finally { if (mine != IntPtr.Zero && mine != BAD) CloseHandle(mine); CloseHandle(v); }
   }
@@ -413,7 +424,7 @@ public static class T4Holders {
     try {
       FID f = new FID(); f.dwSize = 24; f.Type = 0; f.Id = id;
       IntPtr h = OpenFileById(v, ref f, 0x80, 7, IntPtr.Zero, 0x02200000);
-      if (h == BAD) return "gone (error " + Marshal.GetLastWin32Error() + ")";
+      if (h == BAD) { int error = Marshal.GetLastWin32Error(); return (error == 2 || error == 3 || error == 87 ? "gone" : "not opened, still there (a classic delete pending, or refused)") + " (error " + error + ")"; }
       try {
         byte[] iosb = new byte[16];
         byte[] standard = new byte[24];
@@ -439,8 +450,11 @@ public static class T4Holders {
   function T4HoldersNow([string]$Folder, [long]$Id, [switch]$Scan) {
     $seen = [T4Holders]::Look($Folder, $Id)
     if ($seen -like 'gone*' -or $seen -like 'folder*') { return $seen }
-    $listed = if ($seen -match 'pids=([\d,]*)') { @($Matches[1] -split ',' | Where-Object { $_ -and [int]$_ -ne $PID } | ForEach-Object { T4ProcessName ([int]$_) }) } else { @() }
-    $text = ($seen -replace ' pids=[\d,]*', '') + "; with data access: $(if ($listed.Count -gt 0) { $listed -join ', ' } else { 'no other process' })"
+    if ($seen -like 'not opened*') { $text = $seen }
+    elseif ($seen -match 'pids=([\d,]*)$') {
+      $listed = @($Matches[1] -split ',' | Where-Object { $_ -and [int]$_ -ne $PID } | ForEach-Object { T4ProcessName ([int]$_) })
+      $text = ($seen -replace ' pids=[\d,]*$', '') + "; with data access: $(if ($listed.Count -gt 0) { $listed -join ', ' } else { 'no other process' })"
+    } else { $text = ($seen -replace ' pids=.*$', '') + '; with data access: not read' + $(if ($seen -match '\(status [^)]*\)') { " $($Matches[0])" } else { '' }) }
     if ($Scan) {
       $scanned = try { [T4Holders]::Scan($Folder, $Id) } catch { "scan failed: $($_.Exception.Message)" }
       if ($scanned -match ': ((\d+:0x[0-9a-f]+,?)+)$') { $scanned = $scanned -replace [regex]::Escape($Matches[1]), (($Matches[1] -split ',' | ForEach-Object { $pidAt, $access = $_ -split ':'; "$(T4ProcessName ([int]$pidAt)) access $access" }) -join ', ') }

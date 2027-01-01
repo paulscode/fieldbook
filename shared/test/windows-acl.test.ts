@@ -2624,19 +2624,26 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
 
     // A folder removed while held open is not such a file: looked for again, still waiting after the first look, and a
     // drain (a session's start) decides it at once while it is held: moved, saying what was found (the patience,
-    // RELOOK_PATIENCE_MS); the same as an unelevated supervisor first sees it.
+    // RELOOK_PATIENCE_MS); the same as an unelevated supervisor first sees it. (It relies on Node's rmSync deleting the
+    // folder with POSIX semantics, as on GitHub's runners: with a classic delete, Windows tells of its removal only once
+    // the last handle closes, after the drain, and this fails loudly, nothing waiting.)
     for (const unelevated of [false, true]) {
       const name = unelevated ? 'held-folder-unelevated' : 'held-folder'
       mkdirSync(join(project, name))
       watch.check()
       const folderHandle = handleOf(CreateFileW(join(project, name), 0x80, 7, null, 3, 0x02000000, null))
       expect(folderHandle !== 0xffffffffffffffffn, `CreateFileW (${name}): ${String(GetLastError())}`).toBe(true)
-      rmSync(join(project, name), { recursive: true })
-      const folderAtOnce = await firstLook(unelevated)
-      expect(moved, `${name}: ${folderAtOnce}`).toEqual([])
-      expect(watch.undecided, `${name}: ${folderAtOnce}`).toBe(1)
-      const folderTook = await drained()
-      CloseHandle(folderHandle)
+      let folderAtOnce = ''
+      let folderTook = 0
+      try {
+        rmSync(join(project, name), { recursive: true })
+        folderAtOnce = await firstLook(unelevated)
+        expect(moved, `${name}: ${folderAtOnce}`).toEqual([])
+        expect(watch.undecided, `${name}: ${folderAtOnce}`).toBe(1)
+        folderTook = await drained()
+      } finally {
+        CloseHandle(folderHandle)
+      }
       results.push(`${name}, removed while held, still held at a drain: ${folderAtOnce}; after drain (${folderTook.toFixed(0)} ms): moved ${JSON.stringify(moved)}`)
       expect(moved).toEqual([name])
       expect(unknown).toEqual([])
