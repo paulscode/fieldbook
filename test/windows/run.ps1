@@ -328,7 +328,9 @@ if ($connected) {
   if (-not ('T4Holders' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 public static class T4Holders {
   [StructLayout(LayoutKind.Sequential)] public struct FID { public int dwSize; public int Type; public long Id; public long Pad; }
   [StructLayout(LayoutKind.Sequential, Pack = 4)] public struct BHFI { public uint a; public long c, l, w; public uint vsn, sh, sl, links, ih, il; }
@@ -337,7 +339,67 @@ public static class T4Holders {
   [DllImport("kernel32", SetLastError = true)] static extern bool GetFileInformationByHandle(IntPtr h, out BHFI i);
   [DllImport("ntdll")] static extern int NtQueryInformationFile(IntPtr h, byte[] iosb, byte[] info, int length, int cls);
   [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("ntdll")] static extern int NtQuerySystemInformation(int cls, IntPtr info, int length, out int needed);
+  [DllImport("kernel32", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32", SetLastError = true)] static extern bool DuplicateHandle(IntPtr sp, IntPtr sh, IntPtr tp, out IntPtr th, uint access, bool inherit, uint options);
+  [DllImport("kernel32")] static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32")] static extern uint GetFileType(IntPtr h);
   static readonly IntPtr BAD = new IntPtr(-1);
+  static long InternalId(IntPtr h) { byte[] b = new byte[8]; return NtQueryInformationFile(h, new byte[16], b, 8, 6) == 0 ? BitConverter.ToInt64(b, 0) : -1; }
+  // Every handle in any process this one can open that is to the file of this ID, whatever its access (the systematic
+  // review's M-3: FileProcessIdsUsingFileInformation lists only handles with data access): "pid:access" each. Only disk
+  // files' handles are asked their ID, each with a 100 ms limit, so a handle busy with I/O cannot stop the test.
+  public static string Scan(string folder, long id) {
+    IntPtr v = CreateFileW(folder, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+    if (v == BAD) return "scan: folder not opened";
+    IntPtr mine = IntPtr.Zero;
+    try {
+      FID f = new FID(); f.dwSize = 24; f.Type = 0; f.Id = id;
+      mine = OpenFileById(v, ref f, 0x80, 7, IntPtr.Zero, 0x02200000);
+      if (mine == BAD) return "scan: gone";
+      int length = 1 << 24, needed; IntPtr table = IntPtr.Zero;
+      for (int tries = 0; ; tries++) {
+        table = Marshal.AllocHGlobal(length);
+        int status = NtQuerySystemInformation(64, table, length, out needed);
+        if (status == 0) break;
+        Marshal.FreeHGlobal(table); table = IntPtr.Zero;
+        if (tries > 4) return "scan: handle table not read (0x" + status.ToString("x") + ")";
+        length = Math.Max(length * 2, needed + (1 << 20));
+      }
+      try {
+        long count = Marshal.ReadInt64(table);
+        int self = System.Diagnostics.Process.GetCurrentProcess().Id;
+        ushort fileType = 0;
+        for (long i = 0; i < count; i++) {
+          IntPtr e = new IntPtr(table.ToInt64() + 16 + i * 40);
+          if (Marshal.ReadInt64(e, 8) == self && Marshal.ReadInt64(e, 16) == mine.ToInt64()) { fileType = (ushort)Marshal.ReadInt16(e, 30); break; }
+        }
+        if (fileType == 0) return "scan: own handle not found";
+        List<string> found = new List<string>();
+        Dictionary<long, IntPtr> processes = new Dictionary<long, IntPtr>();
+        int asked = 0;
+        for (long i = 0; i < count; i++) {
+          IntPtr e = new IntPtr(table.ToInt64() + 16 + i * 40);
+          long pid = Marshal.ReadInt64(e, 8);
+          if (pid == self || (ushort)Marshal.ReadInt16(e, 30) != fileType) continue;
+          IntPtr process;
+          if (!processes.TryGetValue(pid, out process)) { process = OpenProcess(0x40, false, (int)pid); processes[pid] = process; }
+          if (process == IntPtr.Zero) continue;
+          IntPtr dup;
+          if (!DuplicateHandle(process, new IntPtr(Marshal.ReadInt64(e, 16)), GetCurrentProcess(), out dup, 0, false, 2)) continue;
+          try {
+            if (GetFileType(dup) != 1) continue;
+            asked++;
+            IntPtr d = dup;
+            Task<long> look = Task.Run(() => InternalId(d));
+            if (look.Wait(100) && look.Result == id) found.Add(pid + ":0x" + ((uint)Marshal.ReadInt32(e, 24)).ToString("x"));
+          } finally { CloseHandle(dup); }
+        }
+        foreach (IntPtr process in processes.Values) if (process != IntPtr.Zero) CloseHandle(process);
+        return "scan of " + asked + " disk-file handles: " + (found.Count == 0 ? "none to it" : string.Join(",", found.ToArray()));
+      } finally { Marshal.FreeHGlobal(table); }
+    } finally { if (mine != IntPtr.Zero && mine != BAD) CloseHandle(mine); CloseHandle(v); }
+  }
   public static long IdOf(string path) {
     IntPtr h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
     if (h == BAD) throw new Exception("open " + Marshal.GetLastWin32Error());
@@ -370,14 +432,21 @@ public static class T4Holders {
 }
 '@
   }
-  function T4HoldersNow([string]$Folder, [long]$Id) {
+  function T4ProcessName([int]$Id) {
+    try { $p = Get-Process -Id $Id -IncludeUserName -ErrorAction Stop; return "$($p.ProcessName) ($Id, $($p.UserName))" }
+    catch { try { return "$((Get-Process -Id $Id -ErrorAction Stop).ProcessName) ($Id)" } catch { return "process $Id (ended)" } }
+  }
+  function T4HoldersNow([string]$Folder, [long]$Id, [switch]$Scan) {
     $seen = [T4Holders]::Look($Folder, $Id)
-    if ($seen -notmatch 'pids=([\d,]+)') { return $seen }
-    $named = @($Matches[1] -split ',' | Where-Object { $_ -and [int]$_ -ne $PID } | ForEach-Object {
-        $p = Get-Process -Id ([int]$_) -IncludeUserName -ErrorAction SilentlyContinue
-        if ($null -eq $p) { "process $_ (ended)" } else { "$($p.ProcessName) ($_, $($p.UserName))" }
-      })
-    return ($seen -replace 'pids=[\d,]+', '') + "held by: $(if ($named.Count -gt 0) { $named -join ', ' } else { 'no other process' })"
+    if ($seen -like 'gone*' -or $seen -like 'folder*') { return $seen }
+    $listed = if ($seen -match 'pids=([\d,]*)') { @($Matches[1] -split ',' | Where-Object { $_ -and [int]$_ -ne $PID } | ForEach-Object { T4ProcessName ([int]$_) }) } else { @() }
+    $text = ($seen -replace ' pids=[\d,]*', '') + "; with data access: $(if ($listed.Count -gt 0) { $listed -join ', ' } else { 'no other process' })"
+    if ($Scan) {
+      $scanned = try { [T4Holders]::Scan($Folder, $Id) } catch { "scan failed: $($_.Exception.Message)" }
+      if ($scanned -match ': ((\d+:0x[0-9a-f]+,?)+)$') { $scanned = $scanned -replace [regex]::Escape($Matches[1]), (($Matches[1] -split ',' | ForEach-Object { $pidAt, $access = $_ -split ':'; "$(T4ProcessName ([int]$pidAt)) access $access" }) -join ', ') }
+      $text += "; $scanned"
+    }
+    return $text
   }
   # Wait (at most -Seconds) for a folder's generation to change from -From; returns the one it has then.
   function WaitGeneration([string]$Folder, [string]$From, [int]$Seconds) {
@@ -725,7 +794,7 @@ if ($live) {
     foreach ($at in 200, 2000, 5000, 7500) {
       $left = $at - $t4Wait.ElapsedMilliseconds
       if ($left -gt 0) { Start-Sleep -Milliseconds $left }
-      $t4HolderNotes += "$($t4Wait.ElapsedMilliseconds) ms: $(T4HoldersNow $t4 $t4EditedId)"
+      $t4HolderNotes += "$($t4Wait.ElapsedMilliseconds) ms: $(T4HoldersNow $t4 $t4EditedId -Scan:($at -in 2000, 7500))"
     }
   }
   $left = 8000 - $t4Wait.ElapsedMilliseconds

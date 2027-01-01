@@ -224,12 +224,12 @@ What is different on Windows:
   to the Recycle Bin, as Explorer and VS Code do by default, moves the file into the drive's Recycle Bin), and when
   thousands of files go at once (an install) Fieldbook cannot look at each and counts that as a move too. A file
   deleted or saved over while another program still has it open (an antivirus scanning new files, an indexer) counts
-  as deleted at once where Windows has already taken its last name, as Windows 11 and Server 2022 do: nothing, not even
-  the program holding it, can bring it back out then. Where it is still there under its name for a moment (Windows
-  Server 2019), and for a folder, Fieldbook looks for it again about two seconds later: gone, it was deleted; every name of it
+  as deleted at once where Windows has already taken its last name (a delete with POSIX semantics, as an editor's save
+  on Windows 11 makes): nothing, not even the program holding it, can bring it back out then. Where it is still there
+  under its name for a moment (as on Windows Server 2019), and for a folder, Fieldbook looks for it again about two
+  seconds later: gone, it was deleted; every name of it
   back inside the folder, nothing; a name outside the folder, moved. One still held open then is looked for again,
-  less often each time (at most six seconds apart), for up to half a minute (an indexer or Defender can hold a file
-  just saved over that long), and counts as deleted once it is gone, as nothing once every name of it is back
+  less often each time (at most six seconds apart), for up to half a minute, and counts as deleted once it is gone, as nothing once every name of it is back
   inside, or as moved if it is still held after that, or when a turn starts or ends in the folder first. When
   something counts as moved, the agent's log says what Fieldbook found (a name outside the folder, a delete still pending, a Windows error). A file that comes into
   the folder and cannot be opened is looked at again once (on Windows Server 2019, a file whose delete is still pending cannot be: an editor's save over a file another

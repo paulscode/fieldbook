@@ -18,14 +18,16 @@
 // one of its names refused (an unelevated supervisor may be refused $Extend\$Deleted: not seen on CI, where the
 // delete-pending check came first under a filtered token too). Gone by then, it was deleted;
 // every name of it in the folder, nothing; still deleted and held (any of those reasons again), it waits again (as
-// long as it has waited so far, RELOOK_MS to four times it), until RELOOK_PATIENCE_MS after its first look (a desktop's indexer or Defender can hold a file
-// just saved over for longer than RELOOK_MS: on Windows 11, an editor's save while idle was taken for a move out,
+// long as it has waited so far, RELOOK_MS to four times it), until RELOOK_PATIENCE_MS after its first look (another program can hold a
+// file just saved over for longer than RELOOK_MS: on Windows 11, an editor's save while idle was taken for a move out,
 // security review 8, F-R8-ROTATE-1); anything else (still there under a name outside the folder, an error that does
-// not pass, the budget spent, still held past the patience), moved out. Never taken as deleted at the first look, nor
-// at any look while it is still held: a command could set the delete pending on a file it moved out just as it is
-// looked for, and clear it after, and the file would stay outside, still writable by its project's SID; so the
-// patience ends in a move out, never in a delete, and a delete pending cleared meanwhile shows the file's name outside
-// (moved, at once). The patience adds no exposure: while no session runs there, no command runs that could write what
+// not pass, the budget spent, still held past the patience), moved out. Never taken as deleted while it is still held,
+// but for one case: a command could set a classic delete pending on a file it moved out just as it is looked for, and
+// clear it after, and the file would stay outside, still writable by its project's SID; so the patience ends in a move
+// out, never in a delete. The one case (acl-native.ts exists()): a file deleted with POSIX semantics, no name left but
+// its one in $Extend\$Deleted, which no handle, held or opened anew, can rename or link out or undelete (measured,
+// F-R8-ROTATE-1): gone at once. A classic delete pending cleared meanwhile shows the file's name outside (moved,
+// at once). The patience adds no exposure: while no session runs there, no command runs that could write what
 // left, and the next session's start decides every one still waiting before its commands start (MoveWatch.drain
 // 'wait': at its deadline, RELOOK_MS at most, each one waiting is decided at once, still held counting as moved);
 // while a session runs, a move out's renewal waits for the session's end anyway, and its end's drain decides them the
@@ -85,7 +87,10 @@ export interface NameChange {
 
 /** What looking for an object by its ID found. */
 export type Existence =
-  /** No object of that ID on the volume: it was deleted. */
+  /**
+   * No object of that ID on the volume: it was deleted. Or (acl-native.ts exists()) a file deleted with POSIX semantics
+   * and still held open, its one name in $Extend\$Deleted, which cannot come back out.
+   */
   | { readonly state: 'gone' }
   /**
    * It is there, with these names (absolute paths), all of them but `refused` (where any: names whose folder refused
@@ -93,7 +98,7 @@ export type Existence =
    */
   | { readonly state: 'names'; readonly names: readonly string[]; readonly refused?: number }
   /**
-   * It could not be told (refused, deleted but still held open, its names not read whole, an error): taken as moved
+   * It could not be told (refused, deleted but still held open in any other way, its names not read whole, an error): taken as moved
    * out. `again`: for a reason that may pass (refused: a delete pending while another program holds it), looked for
    * again later (Relooks) where the watch does that.
    */
@@ -288,7 +293,8 @@ export function classifyChanges(changes: readonly NameChange[], { exists, inside
 }
 
 /**
- * What an object that left a name comes to by what looking for it found: `stays` (gone: deleted; or every name of it
+ * What an object that left a name comes to by what looking for it found: `stays` (gone: deleted, or deleted with POSIX
+ * semantics and unable to come back (Existence); or every name of it
  * in the folder: a rename there, one of its hard links' names removed), `again` (not to be told now, for a reason that
  * may pass: refused, a delete pending; or no name left, deleted while held open), or `moved`.
  */
@@ -337,6 +343,21 @@ function seconds(ms: number): string {
  * in a folder: GetVolumePathNameW's). Only there: `$Extend` is reserved at a volume's root alone, and a folder of that
  * name elsewhere is any other folder.
  */
+/**
+ * Whether a file whose delete is pending, as read from a handle to it, was deleted with POSIX semantics and can never
+ * come back (acl-native.ts exists(), F-R8-ROTATE-1): not a folder, NumberOfLinks 0, its path in its volume's
+ * $Extend\$Deleted, and its list of names that one name alone (NumberOfLinks leaves out a name whose classic delete is
+ * pending, which stays in its folder and can be undone; adversarial review M-1). `names`: the leaf names its list of
+ * names gives, undefined where it was not read.
+ */
+export function goneForGood(file: { readonly links: number; readonly directory: boolean; readonly path: string | undefined; readonly names: readonly string[] | undefined }, deletedArea: (path: string) => boolean): boolean {
+  if (file.directory || file.links !== 0 || file.path === undefined || !deletedArea(file.path)) return false
+  const only = file.names?.length === 1 ? file.names[0] : undefined
+  if (only === undefined || only === '') return false
+  const leaf = file.path.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) ?? ''
+  return only.toLowerCase() === leaf.toLowerCase()
+}
+
 export function inDeletedArea(path: string, volumeRoots: readonly string[] = []): boolean {
   const plain = (each: string): string => each.replace(/\//g, '\\').replace(/^\\\\\?\\/, '').toLowerCase()
   const it = plain(path)

@@ -9,7 +9,7 @@ import type { RunningCommand, WindowsProjectAccessOptions } from '../src/windows
 import { WindowsCommandNotes } from '../src/windows/older-commands.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import type { MoveEvents } from '../src/windows/acl-native.ts'
-import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, deniedBeforeWrites, FILE_ACTION, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, RELOOK_MS, RELOOK_PATIENCE_MS, RELOOKS_MOST, Relooks, RelookWatch, inDeletedArea, wantedWhileDue } from '../src/windows/move-watch.ts'
+import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, deniedBeforeWrites, FILE_ACTION, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, RELOOK_MS, RELOOK_PATIENCE_MS, RELOOKS_MOST, Relooks, RelookWatch, goneForGood, inDeletedArea, wantedWhileDue } from '../src/windows/move-watch.ts'
 import type { Arrival, Existence, NameChange } from '../src/windows/move-watch.ts'
 import type { FolderEntry } from '../src/windows/project-access.ts'
 import { accessLockFile, accessMarkersDir, commandsRunning, HELD_CHECK_MS, IDLE_BACKOFF_MOST, MOVE_SETTLE_MS, WATCH_IDLE_MS, MOVE_SETTLE_MOST_MS, BACKSTOP_MS, BACKSTOP_IDLE_MS, HELD_BACKOFF_MOST_MS, heldBackoffMs, MAX_HELD, ROTATE_EVERY_MS, ROTATE_RETRY_MS, SHORTER_TIMER_FLOORS, SHORTER_TIMERS_VARIABLE, shorterTimers, runningCommands, accessRecordFile, linkedLookups, openUnderAccessLock, withAccessLock, LINKED_RECORDS_NAME, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess, writeAccessRecord } from '../src/windows/project-access.ts'
@@ -1338,6 +1338,24 @@ describe('what leaves a folder and what comes into it: moved out, deleted, moved
       expect(told).toEqual([['kept.txt', 'looked for again 1.5 s after the first look: its delete is pending (another program holds it open)']])
       expect(watch.undecided).toBe(0)
     })
+  })
+
+  it('a file whose delete is pending is gone for good only with no name left, not a folder, its path in $Extend\\$Deleted and its list of names that one name alone (F-R8-ROTATE-1; adversarial M-1: a classic delete pending leaves a name NumberOfLinks does not count)', () => {
+    const deleted = 'C:\\$Extend\\$Deleted\\00120000000170C571341270'
+    const file = { links: 0, directory: false, path: `\\\\?\\${deleted}`, names: ['00120000000170C571341270'] }
+    expect(goneForGood(file, (path) => inDeletedArea(path))).toBe(true)
+    expect(goneForGood({ ...file, names: ['00120000000170c571341270'] }, (path) => inDeletedArea(path))).toBe(true)
+    // A name left that NumberOfLinks does not count (a classic delete pending on it): its list of names has it.
+    expect(goneForGood({ ...file, names: ['00120000000170C571341270', 'f.txt'] }, (path) => inDeletedArea(path))).toBe(false)
+    expect(goneForGood({ ...file, names: ['f.txt'] }, (path) => inDeletedArea(path))).toBe(false)
+    expect(goneForGood({ ...file, names: [] }, (path) => inDeletedArea(path))).toBe(false)
+    expect(goneForGood({ ...file, names: undefined }, (path) => inDeletedArea(path))).toBe(false)
+    // Its path a name outside (the measured attack: the path is the Desktop name whose classic delete is pending).
+    expect(goneForGood({ ...file, path: 'C:\\Users\\you\\Desktop\\f.txt', names: ['f.txt'] }, (path) => inDeletedArea(path))).toBe(false)
+    expect(goneForGood({ ...file, path: undefined }, (path) => inDeletedArea(path))).toBe(false)
+    expect(goneForGood({ ...file, links: 1 }, (path) => inDeletedArea(path))).toBe(false)
+    expect(goneForGood({ ...file, directory: true }, (path) => inDeletedArea(path))).toBe(false)
+    expect(goneForGood({ ...file, path: 'C:\\Temp\\$Extend\\$Deleted\\00120000000170C571341270' }, (path) => inDeletedArea(path))).toBe(false)
   })
 
   it("$Extend\\$Deleted counts only at a volume's root (a drive letter's, a volume GUID's, or where the folder's volume is mounted), in every form Windows gives a path back; a folder of that name elsewhere is any other (adversarial L1)", () => {

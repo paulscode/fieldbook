@@ -11,7 +11,7 @@
 import { createRequire } from 'node:module'
 import { win32 } from 'node:path'
 import type { AclBackend, AclTarget, LinkAction, LinkOutcome, NameLook } from './acl.ts'
-import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, RELOOK_MS, RelookWatch, inDeletedArea, wantedWhileDue } from './move-watch.ts'
+import { ARRIVALS_PER_MINUTE, changedUnderProtected, classifyChanges, GUARDED_ARRIVALS_PER_MINUTE, inheritsHere, insideFolder, LOOKUPS_PER_MINUTE, RELOOK_MS, RelookWatch, goneForGood, inDeletedArea, wantedWhileDue } from './move-watch.ts'
 import type { Expected } from './move-watch.ts'
 import type { DrainRelooks, Arrival, Existence, NameChange } from './move-watch.ts'
 
@@ -1276,7 +1276,7 @@ const ERROR_INVALID_PARAMETER = 87
 const ERROR_IO_INCOMPLETE = 996
 const ERROR_NOTIFY_ENUM_DIR = 1022
 const FileHardLinkInformation = 46
-/** FILE_STANDARD_INFORMATION: its DeletePending byte at 20. */
+/** FILE_STANDARD_INFORMATION: NumberOfLinks (u32) at 16, DeletePending at 20, Directory at 21. */
 const FileStandardInformation = 5
 const FileFsDeviceInformation = 4
 const FILE_REMOTE_DEVICE = 0x10
@@ -1395,7 +1395,8 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         if (path === undefined) {
           const parent = openById(parentId, FILE_READ_ATTRIBUTES)
           // Refused: an unelevated supervisor may be refused its volume's $Extend\$Deleted, where a file deleted with POSIX
-          // semantics and still held open has its one name. Looked for again (it only ever waits: never taken as gone);
+          // semantics and still held open has its one name. Looked for again (it only ever waits here; exists() takes such a
+          // file as gone before its names are read, by its path and its list of names alone);
           // with `refused`, counted, and the other names still read.
           if (parent === ERROR_ACCESS_DENIED && refused !== undefined) {
             refused.count += 1
@@ -1444,16 +1445,37 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
         // its volume's $Extend\$Deleted.
         const standard = Buffer.alloc(24)
         if ((native.NtQueryInformationFile(found, Buffer.alloc(16), standard, standard.length, FileStandardInformation) as number) >>> 0 === STATUS_SUCCESS && standard.readUInt8(20) !== 0) {
-          // A file (not a folder) with no name left (NumberOfLinks 0) and its path in $Extend\$Deleted: deleted, and it
-          // cannot come back. Measured on Windows 11 and Server 2019 (F-R8-ROTATE-1, 2027-01-01), the handle holding it
-          // open, even an administrator's, is refused a rename out (0xC0000022), a hard link out (0xC0000022) and an undo
-          // of the delete (STATUS_FILE_DELETED); no one can open it anew. What its holder still reads or writes through its
-          // handle a renewal would not take from it either. Gone, then, at once: an editor's save over a file another
-          // program holds for a while (as on the owner's Windows 11, 10 s and more) does not renew the folder. Anything
-          // else with its delete pending (a folder; a name left; its path not read) is looked for again.
-          if (standard.readUInt32LE(16) === 0 && standard.readUInt8(21) === 0) {
-            const path = ops.finalPath(found)
-            if (typeof path === 'string' && deletedArea(path)) return { state: 'gone' }
+          // A file (not a folder) with no name left: NumberOfLinks 0, its path in $Extend\$Deleted, and its list of names
+          // that one name alone (NumberOfLinks leaves out a name whose classic delete is pending, which stays in its folder
+          // and can be undone: its list of names still has it, and its path may be it; adversarial review M-1). Deleted
+          // with POSIX semantics, and it cannot come back: measured on Windows 11 and Server 2019 (F-R8-ROTATE-1,
+          // 2027-01-01), a handle holding it open, or one opened anew by its ID (even an administrator's, with DELETE and
+          // write), is refused a rename out (0xC0000022, 0xC000000D), a hard link out (0xC0000022) and an undo of the
+          // delete (STATUS_FILE_DELETED, 0xC000000D), and no name leads to it. What its holder still reads or writes
+          // through its handle a renewal would not take from it either. Gone, then, at once: an editor's save over a file
+          // another program holds for a while (as on the owner's Windows 11, 10 s and more) does not renew the folder.
+          // Anything else with its delete pending (a folder; a name left; its path or names not read) is looked for again.
+          const links = standard.readUInt32LE(16)
+          const directory = standard.readUInt8(21) !== 0
+          if (links === 0 && !directory) {
+            const read = ops.finalPath(found)
+            const path = typeof read === 'string' ? read : undefined
+            let names: string[] | undefined
+            if (path !== undefined && deletedArea(path)) {
+              const list = Buffer.alloc(1024)
+              if ((native.NtQueryInformationFile(found, Buffer.alloc(16), list, list.length, FileHardLinkInformation) as number) >>> 0 === STATUS_SUCCESS) {
+                names = []
+                for (let at = 8, index = 0; index < list.readUInt32LE(4) && at + 20 <= list.length; index += 1) {
+                  names.push(list.toString('utf16le', at + 20, Math.min(list.length, at + 20 + list.readUInt32LE(at + 16) * 2)))
+                  const next = list.readUInt32LE(at)
+                  if (next === 0) break
+                  at += next
+                }
+                // Not read whole: not told.
+                if (names.length !== list.readUInt32LE(4)) names = undefined
+              }
+            }
+            if (goneForGood({ links, directory, path, names }, deletedArea)) return { state: 'gone' }
           }
           return { state: 'unknown', why: 'its delete is pending (another program holds it open)', again: true }
         }
