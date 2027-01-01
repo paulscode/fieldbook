@@ -223,8 +223,10 @@ What is different on Windows:
   file (it writes a new one and renames it over the old) do not cause a renewal; but some deletes are moves (a delete
   to the Recycle Bin, as Explorer and VS Code do by default, moves the file into the drive's Recycle Bin), and when
   thousands of files go at once (an install) Fieldbook cannot look at each and counts that as a move too. A file
-  deleted or saved over while another program still has it open (an antivirus scanning new files, an indexer) is still
-  there for a moment: Fieldbook looks for it again about two seconds later: gone, it was deleted; every name of it
+  deleted or saved over while another program still has it open (an antivirus scanning new files, an indexer) counts
+  as deleted at once where Windows has already taken its last name, as Windows 11 and Server 2022 do: nothing, not even
+  the program holding it, can bring it back out then. Where it is still there under its name for a moment (Windows
+  Server 2019), and for a folder, Fieldbook looks for it again about two seconds later: gone, it was deleted; every name of it
   back inside the folder, nothing; a name outside the folder, moved. One still held open then is looked for again,
   less often each time (at most six seconds apart), for up to half a minute (an indexer or Defender can hold a file
   just saved over that long), and counts as deleted once it is gone, as nothing once every name of it is back

@@ -61,7 +61,8 @@ preview (Windows 10 1809 or later too, tested through Windows Server 2019), with
   out of it: I watch the folder for what leaves it and look each object up by its file ID, so a move out renews the
   folder and a delete, a rename inside it or an editor's save does not (a delete to the Recycle Bin is a move, and
   thousands at once count as a move; a file deleted or saved over while another program, such as an antivirus, still
-  holds it open is looked for again about two seconds later, and counts as moved if it is there under a name outside
+  holds it open counts as deleted at once where Windows has already taken its last name, as Windows 11 and Server 2022
+  do, since nothing can bring it back out then, and otherwise is looked for again about two seconds later, and counts as moved if it is there under a name outside
   the folder; one still held is looked for again, less often each time (at most six seconds apart), for up to half
   a minute, as an indexer or Defender can hold a file just saved over on Windows 11, and counts as moved unless it is gone, or back inside the
   folder, by then, or when a turn starts or ends there before that (so no turn's commands run with it undecided),

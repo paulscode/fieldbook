@@ -2524,7 +2524,7 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     rmSync(`${parent}-after`, { recursive: true })
   }, 120_000)
 
-  it('looks again for a file deleted or replaced while another program holds it open (a delete pending): deferred at once; gone by then, nothing; still held through the look again (a command keeping it pending), moved; the same under an unelevated (filtered) token; which check said so, in the log', async () => {
+  it('takes a file deleted or replaced while another program holds it open (a delete pending, its one name in $Extend\\$Deleted, none left) as gone at once, held through a drain too, elevated or not (F-R8-ROTATE-1); which check said so, in the log', async () => {
     const { CreateFileW, SetFileInformationByHandle, CloseHandle, GetLastError, handleOf, elevated, asLua } = nativeLooks(KOFFI as string)
 
     const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-relook-')))
@@ -2583,76 +2583,39 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative
     const renameError = renamed ? 0 : (GetLastError() as number)
     CloseHandle(source)
     expect(renamed, `FileRenameInfoEx (POSIX, replace) over a file held open: Windows error ${String(renameError)}`).toBe(true)
+    // Its one name in $Extend\$Deleted and none left: gone at the first look, held or not (F-R8-ROTATE-1: it cannot come
+    // back out, acl-native.ts exists()), so nothing waits and nothing is moved.
     const replacedAtOnce = await firstLook()
+    closeSync(holder)
+    results.push(`replaced (POSIX rename) while held: ${replacedAtOnce}`)
     expect(moved, replacedAtOnce).toEqual([])
-    expect(watch.undecided, replacedAtOnce).toBe(1)
-    closeSync(holder)
-    let took = await drained()
-    results.push(`replaced (POSIX rename) while held, let go before the look again: ${replacedAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}, cannot tell ${String(unknown.length)}`)
-    expect(moved).toEqual([])
-    expect(unknown).toEqual([])
-    expect(watch.undecided).toBe(0)
+    expect(unknown, replacedAtOnce).toEqual([])
+    expect(watch.undecided ?? 0, replacedAtOnce).toBe(0)
 
-    // A plain delete of a file held open, let go soon after: nothing either.
-    made('deleted.txt')
-    holder = openSync(join(project, 'deleted.txt'), 'r')
-    rmSync(join(project, 'deleted.txt'))
-    const deletedAtOnce = await firstLook()
-    expect(moved, deletedAtOnce).toEqual([])
-    expect(watch.undecided, deletedAtOnce).toBe(1)
-    closeSync(holder)
-    took = await drained()
-    results.push(`deleted while held, let go: ${deletedAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}`)
-    expect(moved).toEqual([])
-    expect(unknown).toEqual([])
-
-    // Held through the look again (as a command could keep a file it moved out delete pending): moved by the look
-    // again itself (not by an error), and the drain that decides it ends within RELOOK_MS of its start (and a little):
-    // its deadline decides it at once, whatever patience it had left (RELOOK_PATIENCE_MS).
+    // A plain delete of a file held open, still held through a drain (a session's start): gone at once, nothing moved.
     made('kept.txt')
     holder = openSync(join(project, 'kept.txt'), 'r')
     rmSync(join(project, 'kept.txt'))
     const keptAtOnce = await firstLook()
-    expect(watch.undecided, keptAtOnce).toBe(1)
-    took = await drained()
+    const took = await drained()
     closeSync(holder)
-    results.push(`deleted while held, still held at the look again: ${keptAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}, cannot tell ${String(unknown.length)}`)
-    expect(moved).toEqual(['kept.txt'])
-    expect(unknown).toEqual([])
-    expect(watch.undecided).toBe(0)
-    expect(took).toBeLessThan(5_000)
-    moved.length = 0
+    results.push(`deleted while held, still held at a drain: ${keptAtOnce}; after drain (${took.toFixed(0)} ms): moved ${JSON.stringify(moved)}`)
+    expect(moved, keptAtOnce).toEqual([])
+    expect(unknown, keptAtOnce).toEqual([])
+    expect(watch.undecided ?? 0, keptAtOnce).toBe(0)
 
-    // The same as an unelevated supervisor sees it (systematic review M1): both looks made as the filtered token.
-    made('unelevated.txt')
-    holder = openSync(join(project, 'unelevated.txt'), 'r')
-    rmSync(join(project, 'unelevated.txt'))
-    const unelevatedAtOnce = await firstLook(true)
-    expect(moved, unelevatedAtOnce).toEqual([])
-    expect(watch.undecided, unelevatedAtOnce).toBe(1)
-    closeSync(holder)
-    await new Promise((resolve) => setTimeout(resolve, 1_800))
-    check(true)
-    results.push(`unelevated, deleted while held, let go: ${unelevatedAtOnce}; looked for again: moved ${JSON.stringify(moved)}, waiting ${String(watch.undecided ?? 0)}`)
-    expect(moved).toEqual([])
-    expect(unknown).toEqual([])
-    expect(watch.undecided).toBe(0)
-    // And held through the look again, unelevated: still deleted and held, so it waits again (RELOOK_PATIENCE_MS, F-R8-
-    // ROTATE-1), and a drain (a session's start) decides it at once while it is held: moved, saying what was found.
+    // The same as an unelevated supervisor sees it (systematic review M1): the look made as the filtered token.
     made('unelevated-kept.txt')
     holder = openSync(join(project, 'unelevated-kept.txt'), 'r')
     rmSync(join(project, 'unelevated-kept.txt'))
-    await firstLook(true)
-    expect(watch.undecided).toBe(1)
-    await new Promise((resolve) => setTimeout(resolve, 1_800))
-    check(true)
-    expect(moved).toEqual([])
-    expect(watch.undecided).toBe(1)
+    const unelevatedAtOnce = await firstLook(true)
     await drained()
     closeSync(holder)
-    expect(moved).toEqual(['unelevated-kept.txt'])
-    expect(whys.at(-1)).toMatch(/^looked for again .*: (its delete is pending|no name left|its one name in \$Extend|a name of it in \$Extend|Windows error 5|the folders? of .* refused)/)
-    expect(unknown).toEqual([])
+    results.push(`unelevated, deleted while held, still held at a drain: ${unelevatedAtOnce}; after drain: moved ${JSON.stringify(moved)}`)
+    expect(moved, unelevatedAtOnce).toEqual([])
+    expect(unknown, unelevatedAtOnce).toEqual([])
+    expect(watch.undecided ?? 0, unelevatedAtOnce).toBe(0)
+    for (const name of ['edited.txt', 'kept.txt', 'unelevated-kept.txt']) expect(said.get(name), `${name}: ${JSON.stringify(said.get(name))}`).toContain('gone')
     results.push(`which check said what (first look, look again): ${[...said].map(([name, looks]) => `${name}: ${looks.join(' / ')}`).join('; ')}; moved out with: ${whys.join(' / ')}`)
     console.log(`move watch, looked for again: ${results.join('; ')}`)
     watch.close()

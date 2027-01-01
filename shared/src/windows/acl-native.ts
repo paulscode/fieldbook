@@ -1425,6 +1425,13 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
     }
     throw new Error('more names than Fieldbook reads')
   }
+  /** Where the watched folder's volume is mounted (GetVolumePathNameW: `C:\`, or a folder), for its $Extend\$Deleted. */
+  const volumeRoots: string[] = []
+  {
+    const mount = Buffer.alloc(2 * 1024)
+    if ((native.GetVolumePathNameW((final as string).replace(/^\\\\\?\\/, ''), mount, 1024) as number) !== 0) volumeRoots.push(mount.toString('utf16le').replace(/\0.*$/s, ''))
+  }
+  const deletedArea = (path: string): boolean => inDeletedArea(path, volumeRoots)
   const exists = (fileId: bigint): Existence => {
     try {
       const found = openById(fileId, FILE_READ_ATTRIBUTES)
@@ -1433,10 +1440,23 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
       if (typeof found === 'number') return missing(found) ? { state: 'gone' } : { state: 'unknown', why: `Windows error ${String(found)}`, ...(found === ERROR_ACCESS_DENIED ? { again: true } : {}) }
       try {
         // Deleted while another program holds it open, with POSIX semantics (DeleteFileW's, and a rename over it's, as
-        // measured on GitHub's Server 2022 runners): it opens, its delete pending, and its one name is in its volume's
-        // $Extend\$Deleted. Looked for again.
+        // measured on GitHub's Server 2022 runners and on Windows 11): it opens, its delete pending, and its one name is in
+        // its volume's $Extend\$Deleted.
         const standard = Buffer.alloc(24)
-        if ((native.NtQueryInformationFile(found, Buffer.alloc(16), standard, standard.length, FileStandardInformation) as number) >>> 0 === STATUS_SUCCESS && standard.readUInt8(20) !== 0) return { state: 'unknown', why: 'its delete is pending (another program holds it open)', again: true }
+        if ((native.NtQueryInformationFile(found, Buffer.alloc(16), standard, standard.length, FileStandardInformation) as number) >>> 0 === STATUS_SUCCESS && standard.readUInt8(20) !== 0) {
+          // A file (not a folder) with no name left (NumberOfLinks 0) and its path in $Extend\$Deleted: deleted, and it
+          // cannot come back. Measured on Windows 11 and Server 2019 (F-R8-ROTATE-1, 2027-01-01), the handle holding it
+          // open, even an administrator's, is refused a rename out (0xC0000022), a hard link out (0xC0000022) and an undo
+          // of the delete (STATUS_FILE_DELETED); no one can open it anew. What its holder still reads or writes through its
+          // handle a renewal would not take from it either. Gone, then, at once: an editor's save over a file another
+          // program holds for a while (as on the owner's Windows 11, 10 s and more) does not renew the folder. Anything
+          // else with its delete pending (a folder; a name left; its path not read) is looked for again.
+          if (standard.readUInt32LE(16) === 0 && standard.readUInt8(21) === 0) {
+            const path = ops.finalPath(found)
+            if (typeof path === 'string' && deletedArea(path)) return { state: 'gone' }
+          }
+          return { state: 'unknown', why: 'its delete is pending (another program holds it open)', again: true }
+        }
         const refused = { count: 0 }
         const names = namesOf(found, refused)
         return { state: 'names', names, ...(refused.count === 0 ? {} : { refused: refused.count }) }
@@ -1447,13 +1467,6 @@ export function watchMoves(koffiFolder: string, folder: string, events: MoveEven
       return { state: 'unknown', why: error instanceof Error ? error.message : String(error), ...(error instanceof LookAgain ? { again: true } : {}) }
     }
   }
-  /** Where the watched folder's volume is mounted (GetVolumePathNameW: `C:\`, or a folder), for its $Extend\$Deleted. */
-  const volumeRoots: string[] = []
-  {
-    const mount = Buffer.alloc(2 * 1024)
-    if ((native.GetVolumePathNameW((final as string).replace(/^\\\\\?\\/, ''), mount, 1024) as number) !== 0) volumeRoots.push(mount.toString('utf16le').replace(/\0.*$/s, ''))
-  }
-  const deletedArea = (path: string): boolean => inDeletedArea(path, volumeRoots)
   /** A lookup by ID, told to `looked` (tests: which check said what). */
   const lookup = looked === undefined ? exists : (fileId: bigint): Existence => {
     const found = exists(fileId)

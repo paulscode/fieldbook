@@ -323,6 +323,62 @@ if ($connected) {
     $kept = Get-Content -LiteralPath (Join-Path $root 'state\windows-access.json') -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
     return @($kept.projects | Where-Object { $_.real -eq $Folder } | ForEach-Object { $_.generation }) | Select-Object -First 1
   }
+  # T4's diagnostic: a file's ID, and later, opened by that ID, whether its delete is pending and which processes hold it
+  # open (FileProcessIdsUsingFileInformation; this script's own process left out).
+  if (-not ('T4Holders' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class T4Holders {
+  [StructLayout(LayoutKind.Sequential)] public struct FID { public int dwSize; public int Type; public long Id; public long Pad; }
+  [StructLayout(LayoutKind.Sequential, Pack = 4)] public struct BHFI { public uint a; public long c, l, w; public uint vsn, sh, sl, links, ih, il; }
+  [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string p, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t);
+  [DllImport("kernel32", SetLastError = true)] static extern IntPtr OpenFileById(IntPtr v, ref FID id, uint a, uint s, IntPtr sa, uint f);
+  [DllImport("kernel32", SetLastError = true)] static extern bool GetFileInformationByHandle(IntPtr h, out BHFI i);
+  [DllImport("ntdll")] static extern int NtQueryInformationFile(IntPtr h, byte[] iosb, byte[] info, int length, int cls);
+  [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+  static readonly IntPtr BAD = new IntPtr(-1);
+  public static long IdOf(string path) {
+    IntPtr h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+    if (h == BAD) throw new Exception("open " + Marshal.GetLastWin32Error());
+    try { BHFI i; if (!GetFileInformationByHandle(h, out i)) throw new Exception("info " + Marshal.GetLastWin32Error()); return ((long)i.ih << 32) | i.il; }
+    finally { CloseHandle(h); }
+  }
+  // "gone (error N)", or "pending=0|1 pids=a,b" (every process holding it, this one included).
+  public static string Look(string folder, long id) {
+    IntPtr v = CreateFileW(folder, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+    if (v == BAD) return "folder not opened (error " + Marshal.GetLastWin32Error() + ")";
+    try {
+      FID f = new FID(); f.dwSize = 24; f.Type = 0; f.Id = id;
+      IntPtr h = OpenFileById(v, ref f, 0x80, 7, IntPtr.Zero, 0x02200000);
+      if (h == BAD) return "gone (error " + Marshal.GetLastWin32Error() + ")";
+      try {
+        byte[] iosb = new byte[16];
+        byte[] standard = new byte[24];
+        int s1 = NtQueryInformationFile(h, iosb, standard, 24, 5);
+        string pending = s1 == 0 ? standard[20].ToString() : "?";
+        byte[] ids = new byte[8 + 8 * 256];
+        int s2 = NtQueryInformationFile(h, iosb, ids, ids.Length, 47);
+        if (s2 != 0) return "pending=" + pending + " pids=? (status 0x" + s2.ToString("x") + ")";
+        int count = BitConverter.ToInt32(ids, 0);
+        string[] list = new string[Math.Min(count, 256)];
+        for (int i = 0; i < list.Length; i++) list[i] = BitConverter.ToInt64(ids, 8 + 8 * i).ToString();
+        return "pending=" + pending + " pids=" + string.Join(",", list);
+      } finally { CloseHandle(h); }
+    } finally { CloseHandle(v); }
+  }
+}
+'@
+  }
+  function T4HoldersNow([string]$Folder, [long]$Id) {
+    $seen = [T4Holders]::Look($Folder, $Id)
+    if ($seen -notmatch 'pids=([\d,]+)') { return $seen }
+    $named = @($Matches[1] -split ',' | Where-Object { $_ -and [int]$_ -ne $PID } | ForEach-Object {
+        $p = Get-Process -Id ([int]$_) -IncludeUserName -ErrorAction SilentlyContinue
+        if ($null -eq $p) { "process $_ (ended)" } else { "$($p.ProcessName) ($_, $($p.UserName))" }
+      })
+    return ($seen -replace 'pids=[\d,]+', '') + "held by: $(if ($named.Count -gt 0) { $named -join ', ' } else { 'no other process' })"
+  }
   # Wait (at most -Seconds) for a folder's generation to change from -From; returns the one it has then.
   function WaitGeneration([string]$Folder, [string]$From, [int]$Seconds) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -638,10 +694,15 @@ if ($live) {
   Remove-Item -LiteralPath (Join-Path $t4 'scratch.txt') -Force
   Rename-Item -LiteralPath (Join-Path $t4 't4-own.txt') -NewName 't4-own-renamed.txt'
   Set-Content -LiteralPath (Join-Path $t4 'edited.txt.tmp') -Value 'two'
+  # Diagnostic (the owner's Windows 11 run, 2027-01-01: the old edited.txt's delete still pending 9.9 s after this save,
+  # with Fieldbook there; gone at once without it): which processes hold the old file open, looked at during the wait.
+  $t4EditedId = try { [T4Holders]::IdOf((Join-Path $t4 'edited.txt')) } catch { $null }
   Move-Item -LiteralPath (Join-Path $t4 'edited.txt.tmp') -Destination (Join-Path $t4 'edited.txt') -Force
   # The same save while another program still holds the old file open (sharing its delete), as an antivirus or an
-  # indexer holds a file just written: the old file's delete is pending when the watch first looks for it, and it is
-  # gone when the watch looks again (move-watch.ts Relooks), so no renewal either. Held here for half a second, well inside the look again's 1.5 s.
+  # indexer holds a file just written: the old file's delete is pending when the watch first looks for it. Where Windows
+  # has taken its last name (Windows 11: it is in $Extend\$Deleted, no name left) it is gone at once (acl-native.ts
+  # exists()); where its name stays until it is let go (Server 2019), it is gone when the watch looks again (move-watch.ts
+  # Relooks). No renewal either way. Held here for half a second, well inside the look again's 1.5 s.
   Set-Content -LiteralPath (Join-Path $t4 'held-edit.txt') -Value 'one'
   $t4Held = [IO.File]::Open((Join-Path $t4 'held-edit.txt'), 'Open', 'Read', 'ReadWrite, Delete')
   $t4HeldHow = 'replaced while held'
@@ -658,7 +719,18 @@ if ($live) {
     Start-Sleep -Milliseconds 500
   } finally { $t4Held.Close() }
   Remove-Item -LiteralPath (Join-Path $t4 'held-edit.txt.tmp') -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 8
+  $t4Wait = [Diagnostics.Stopwatch]::StartNew()
+  $t4HolderNotes = @()
+  if ($null -ne $t4EditedId) {
+    foreach ($at in 200, 2000, 5000, 7500) {
+      $left = $at - $t4Wait.ElapsedMilliseconds
+      if ($left -gt 0) { Start-Sleep -Milliseconds $left }
+      $t4HolderNotes += "$($t4Wait.ElapsedMilliseconds) ms: $(T4HoldersNow $t4 $t4EditedId)"
+    }
+  }
+  $left = 8000 - $t4Wait.ElapsedMilliseconds
+  if ($left -gt 0) { Start-Sleep -Milliseconds $left }
+  Note "T4 diagnostic: the old edited.txt after the save, looked at by its ID: $(if ($null -eq $t4EditedId) { 'its ID not read' } else { $t4HolderNotes -join ' / ' })"
   SandboxSession 't4-after-deletes' $t4 'Set-Content -LiteralPath t4-after-deletes.txt -Value own'
   Written (Join-Path $t4 't4-after-deletes.txt') 'T4, the session after deletes'
   # Every line the supervisor said of the folder since (so a renewal always says why), and of those, the ones that make
